@@ -36,9 +36,6 @@ Entries before the rename below shipped under the project's former name, Conduit
   `skills tap remove` refuses while a tap is linked, `skills tap ls` shows the marketplace and each
   plugin, and the sources list counts the plugins' skills and agents. Before, a marketplace
   repository read as a tap with no skills.
-- Command Code is a supported client. Toolport finds it, connects it through
-  `~/.commandcode/mcp.json`, imports the servers already set up there, and keeps
-  agent rules in `~/.commandcode/AGENTS.md` and project `AGENTS.md` files.
 - Plugin updates can be seen and run in the app. `toolportctl cc list --refresh` asks the plugin
   marketplaces what is new; Library > Plugins and System > Updates do that when they open and on
   "Check for updates" (before, a plugin read as up to date until an update was run). The scheduled
@@ -103,6 +100,30 @@ Entries before the rename below shipped under the project's former name, Conduit
 - A folder pasted with its flag or half its quotes (`--cwd '/a b/`) is read as the plain path, and a
   fragment an earlier version stored is repaired. The Context tabs no longer fail on it with "is not
   a folder". A missing folder, one macOS keeps private, and a file are now told apart.
+
+## [1.24.2] - 2026-10-15
+
+A security update for the 1.24 line.
+
+### Security
+
+- rustls 0.23.46. (#1185)
+
+## [1.24.1] - 2026-10-14
+
+The last planned 1.x feature release before Toolport 2.0. The 1.24 line keeps
+getting security fixes for three months after 2.0.0.
+
+### Added
+
+- Command Code is a supported client. Toolport finds it, connects it through
+  `~/.commandcode/mcp.json`, imports the servers already set up there, and keeps
+  agent rules in `~/.commandcode/AGENTS.md` and project `AGENTS.md` files. (#1136)
+
+### Fixed
+
+- The Linux app starts in the tray after login instead of opening its window when it
+  starts before the desktop's tray is ready. (#1011)
 
 ## [1.24.0] - 2026-10-06
 
