@@ -9,7 +9,12 @@ pub(crate) fn egress_check(uri: &ureq::http::Uri) -> Result<(), ureq::Error> {
     if let Some(host) = uri.host() {
         egress::check(host).map_err(|message| ureq::Error::Other(message.into()))?;
     }
-    #[cfg(not(feature = "plus"))]
+    #[cfg(feature = "plus-a")]
+    if let Some(host) = uri.host() {
+        toolport_plus_logic::egress::check(host)
+            .map_err(|message| ureq::Error::Other(message.into()))?;
+    }
+    #[cfg(not(any(feature = "plus", feature = "plus-a")))]
     let _ = uri;
     Ok(())
 }

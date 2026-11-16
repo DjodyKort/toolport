@@ -47,6 +47,8 @@ pub mod observability_controller;
 pub mod personal_sync;
 pub mod pii;
 pub mod playground;
+#[cfg(feature = "plus-a")]
+pub mod plus_adapter;
 pub mod purge;
 pub mod rate_limits;
 pub mod registry;

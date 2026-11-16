@@ -1,0 +1,8 @@
+[package]
+name = "toolport-plus-api"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Traits and plain data types the fork logic uses to reach upstream Toolport"
+
+[dependencies]

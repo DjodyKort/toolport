@@ -1,0 +1,9 @@
+[package]
+name = "toolport-plus-logic"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+toolport-plus-api = { path = "../toolport-plus-api" }
+serde_json = "1"

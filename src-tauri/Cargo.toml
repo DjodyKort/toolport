@@ -34,6 +34,8 @@ required-features = ["test-support"]
 default = ["desktop", "search-static", "plus"]
 # Fork hook points in `seam`; every one is a no-op without it.
 plus = []
+# Layout A sketch: the fork logic is a dependency of conduit, reached through the api traits.
+plus-a = ["dep:toolport-plus-api", "dep:toolport-plus-logic"]
 # Required by every gateway build, including headless and bundled sidecars.
 search-static = ["dep:tokenizers", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:rayon"]
 desktop = [
@@ -143,6 +145,8 @@ httpdate = "1"
 # Minimal synchronous HTTP server for the gateway's native HTTP/OpenAPI mode
 # (first-class Open WebUI and any OpenAPI tool client, no external bridge).
 tiny_http = "0.12"
+toolport-plus-api = { path = "../plus-a/toolport-plus-api", optional = true }
+toolport-plus-logic = { path = "../plus-a/toolport-plus-logic", optional = true }
 tauri-plugin-deep-link = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
 

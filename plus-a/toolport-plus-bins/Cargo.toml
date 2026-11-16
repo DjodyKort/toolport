@@ -1,0 +1,13 @@
+[package]
+name = "toolport-plus-bins"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+conduit = { path = "../../src-tauri", default-features = false, features = ["plus-a"] }
+toolport-plus-logic = { path = "../toolport-plus-logic" }
+
+[[bin]]
+name = "toolportctl-a"
+path = "src/bin/toolportctl.rs"
