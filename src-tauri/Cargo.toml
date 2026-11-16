@@ -31,7 +31,9 @@ required-features = ["test-support"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["desktop", "search-static"]
+default = ["desktop", "search-static", "plus"]
+# Fork hook points in `seam`; every one is a no-op without it.
+plus = []
 # Required by every gateway build, including headless and bundled sidecars.
 search-static = ["dep:tokenizers", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:rayon"]
 desktop = [

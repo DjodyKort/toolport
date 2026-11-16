@@ -61,6 +61,7 @@ pub mod secret_normalize;
 pub mod secret_redact;
 pub mod secret_refs;
 pub mod secrets;
+pub mod seam;
 pub mod semantic;
 pub mod server_runtime;
 pub mod session_observability;
