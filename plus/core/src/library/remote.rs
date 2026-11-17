@@ -14,7 +14,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const NET_TIMEOUT: Duration = Duration::from_secs(60);
-const SYNC_CONFIG: &str = "skills_sync.json";
+pub(super) const SYNC_CONFIG: &str = "skills_sync.json";
 const CONTENT_DIRS: [&str; 6] = [
     "skills", "rules", "agents", "commands", "styles", "profiles",
 ];

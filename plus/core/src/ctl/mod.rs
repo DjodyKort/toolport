@@ -499,6 +499,21 @@ pub const COMMANDS: &[Command] = &[
         library::pull,
     ),
     cmd(
+        &["library", "connect"],
+        "Clone a repository as the skills library and point Toolport at it; refuses while a library is connected (<url>, --clone-to <dir>, --dry-run)",
+        library::connect,
+    ),
+    cmd(
+        &["library", "remote", "add"],
+        "Give a library without a remote its origin; nothing is fetched or pushed (<url>, --dry-run)",
+        library::remote_add,
+    ),
+    cmd(
+        &["library", "commit"],
+        "Secret-scan the uncommitted work and commit it with a message; never pushes (-m <message>, --dry-run)",
+        library::commit,
+    ),
+    cmd(
         &["library", "push"],
         "Audit and secret-scan, then push the skills library; never forces (--dry-run)",
         library::push,

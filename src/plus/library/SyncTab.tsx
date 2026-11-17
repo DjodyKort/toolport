@@ -19,9 +19,16 @@ import {
 import PlanPanel from "./PlanPanel";
 import StatusArea from "./StatusArea";
 import { useLibraryData } from "./useLibrary";
-import { InitDialog, PullDialog, PushDialog, UndoDialog } from "./writes";
+import {
+  AddRemoteDialog,
+  ConnectDialog,
+  InitDialog,
+  PullDialog,
+  PushDialog,
+  UndoDialog,
+} from "./writes";
 
-type Dialog = "undo" | "pull" | "push" | "init" | null;
+type Dialog = "undo" | "pull" | "push" | "init" | "remote" | "connect" | null;
 
 const AUTO_DONE: Record<AutoAction["id"], string> = {
   on: "Auto-sync is on",
@@ -132,6 +139,8 @@ export default function SyncTab({
         onApply={() => void apply()}
         onPull={() => setDialog("pull")}
         onPush={() => setDialog("push")}
+        onAddRemote={() => setDialog("remote")}
+        onConnect={() => setDialog("connect")}
         onFetch={() => lib.reloadRemote(true)}
         onUndo={() => setDialog("undo")}
         onRetry={fresh}
@@ -188,7 +197,17 @@ export default function SyncTab({
       {dialog === "undo" && <UndoDialog onClose={() => setDialog(null)} onDone={fresh} />}
       {dialog === "pull" && <PullDialog onClose={() => setDialog(null)} onDone={fresh} />}
       {dialog === "push" && (
-        <PushDialog onClose={() => setDialog(null)} onDone={() => lib.reloadRemote()} />
+        <PushDialog
+          uncommitted={lib.remote?.uncommitted ?? 0}
+          onClose={() => setDialog(null)}
+          onDone={() => lib.reloadRemote()}
+        />
+      )}
+      {dialog === "remote" && (
+        <AddRemoteDialog onClose={() => setDialog(null)} onDone={fresh} />
+      )}
+      {dialog === "connect" && (
+        <ConnectDialog onClose={() => setDialog(null)} onDone={fresh} />
       )}
       {dialog === "init" && <InitDialog onClose={() => setDialog(null)} onDone={fresh} />}
     </div>
