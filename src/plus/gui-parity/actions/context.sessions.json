@@ -1,0 +1,5 @@
+{
+  "route": "context",
+  "status": "planned",
+  "summary": "The Sessions tab: size, age and expiry of a repository's sessions, clear to trash or archive with Undo, restore, the global retention (sessions ls|clear|undo|restore|retention)"
+}

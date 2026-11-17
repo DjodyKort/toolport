@@ -1,0 +1,5 @@
+{
+  "route": "context",
+  "status": "planned",
+  "summary": "The Memory and history card in This folder: the auto memory switch with who set it, the memory files, the global default (memory ls|status|set, memory_ls, memory_status, memory_set)"
+}
