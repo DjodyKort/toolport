@@ -24,6 +24,9 @@ pub const MASKED_KEYS: &[&str] = &[
     "lastProbe",
     "since",
     "expiresAt",
+    "fileSize",
+    "totalSize",
+    "machine",
 ];
 
 /// A masked value keeps its JSON type, so the TS shape of the field stays honest.
@@ -79,6 +82,7 @@ pub fn normalize(world: &World, envelope: &Value) -> Value {
     let time =
         Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?").unwrap();
     let backup_stamp = Regex::new(r"/\d{13}-").unwrap();
+    let setup_name = Regex::new(r"toolport-setup-\d{4}-\d{2}-\d{2}\.zip").unwrap();
     let stamp = Regex::new(r"\b\d{8}-\d{6}\b").unwrap();
     let run_id = Regex::new(r"run-\d{10}-[0-9a-f]{8}").unwrap();
     let loopback_port = Regex::new(r"(?i)(127\.0\.0\.1(?::|%3A))\d+").unwrap();
@@ -100,6 +104,9 @@ pub fn normalize(world: &World, envelope: &Value) -> Value {
     for dir in bin_dirs() {
         text = text.replace(&dir, "<BIN>");
     }
+    let text = setup_name
+        .replace_all(&text, "toolport-setup-<DATE>.zip")
+        .into_owned();
     let text = time.replace_all(&text, "<TIME>").into_owned();
     let text = stamp.replace_all(&text, "<STAMP>").into_owned();
     let text = run_id.replace_all(&text, "run-<RUN>").into_owned();

@@ -22,6 +22,7 @@ mod plugins;
 mod policy;
 mod secret;
 mod server;
+mod setup;
 mod skills;
 mod skills_checks;
 mod skills_repo;
@@ -687,6 +688,16 @@ pub const COMMANDS: &[Command] = &[
         &["task", "disable"],
         "Turn a task off; nothing runs it until it is turned on (<id>, --dry-run)",
         task::disable,
+    ),
+    cmd(
+        &["setup", "parts"],
+        "List what a setup file can hold, with counts and sizes: repositories, servers, access sets, skills library, tasks, settings, Claude Code user files, memory, sessions, secrets (--roots <dir>...)",
+        setup::parts,
+    ),
+    cmd(
+        &["setup", "export"],
+        "Write one zip with a manifest holding the parts you tick; secrets and sessions only sealed with a passphrase from stdin (--parts, --out, --name, --secrets, --sessions, --passphrase-stdin, --roots, --no-worktrees, --skip-no-remote, --library-zip, --without, --session-repo, --peek, --dry-run)",
+        setup::export,
     ),
     cmd(
         &["mcp"],

@@ -2,7 +2,8 @@ use serde_json::{json, Map, Value};
 use toolport_plus_api::Host;
 
 use super::{
-    backend, compression, content, context, library, servers, skills, sources, tasks, ToolError,
+    backend, compression, content, context, library, servers, setup, skills, sources, tasks,
+    ToolError,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -974,6 +975,33 @@ pub const TOOLS: &[ToolDef] = &[
         "Everything Toolport knows about a folder's context, read only: the applied bundle, what is left out, which plugins are switched off, the estimate of the instruction rows and the last measurement with its calibration factor. Starts nothing and costs no tokens",
         [CWD],
         context::context_status
+    ),
+    tool!(
+        "setup_parts",
+        1,
+        None,
+        "List what a setup file can hold with counts and sizes: repositories (path, remote, branch, unpushed commits, changes, worktrees), servers, access sets, the skills library, tasks, settings, Claude Code user files, memory, sessions and secrets, and the last export. Reads only local git state; sessions and secrets are sized, never read",
+        [p("roots", Ty::StrList, false, "Folders to search for repositories")],
+        setup::parts
+    ),
+    tool!(
+        "setup_export",
+        3,
+        UnlessDryRun,
+        "Write one setup zip with the readable parts: dry_run is on by default and only lists what would go in (apply with dry_run=false and confirm=true). Secrets and sessions are sealed with a passphrase and are never exported through this tool; a person does that in the app or with toolportctl",
+        [
+            p("parts", Ty::Str, false, "all, or a comma separated list of repos, servers, access, library, tasks, settings, claudeUser, memory"),
+            p("out", Ty::Str, false, "File to write, or a folder to get toolport-setup-<date>.zip in; an existing file is never replaced"),
+            p("name", Ty::Str, false, "File name for a folder in out, ending in .zip"),
+            p("roots", Ty::StrList, false, "Folders to search for repositories"),
+            p("no_worktrees", Ty::Bool, false, "Leave the linked worktrees out of the repository list"),
+            p("skip_no_remote", Ty::Bool, false, "Leave out repositories without a remote"),
+            p("library_zip", Ty::Bool, false, "Also zip the uncommitted skills and rules of the library"),
+            p("without", Ty::StrList, false, "Sub-choices to leave out: claude-instructions, claude-settings, claude-plugins, claude-own, memory-auto, memory-switches, memory-instructions"),
+            p("peek", Ty::Str, false, "With dry_run: show what one part would hold"),
+            DRY_ON
+        ],
+        setup::export
     ),
     tool!(
         "tasks_list",

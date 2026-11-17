@@ -120,6 +120,13 @@ const fn case(tool: &'static str, calls: &'static [Call]) -> Case {
     }
 }
 
+const fn setup_case(tool: &'static str, calls: &'static [Call]) -> Case {
+    Case {
+        prepare: Some(common::setup_world::setup_home),
+        ..case(tool, calls)
+    }
+}
+
 /// A case whose world first gets the skills repository, CLAUDE.md files and project folder.
 const fn context_case(tool: &'static str, calls: &'static [Call]) -> Case {
     Case {
@@ -1203,6 +1210,42 @@ const CASES: &[Case] = &[
                 "invalid_arguments",
                 "skills_install",
                 r#"{"spec":"no-owner-or-repo"}"#,
+            ),
+        ],
+    ),
+    setup_case(
+        "setup_parts",
+        &[read("roots", "setup_parts", r#"{"roots":["{home}/code"]}"#)],
+    ),
+    setup_case(
+        "setup_export",
+        &[
+            read(
+                "preview",
+                "setup_export",
+                r#"{"out":"{base}/out","roots":["{home}/code"]}"#,
+            ),
+            refused(
+                "refused",
+                "setup_export",
+                r#"{"out":"{base}/out/a.zip","roots":["{home}/code"],"dry_run":false}"#,
+            ),
+            fails(
+                "sealed_parts",
+                "refused",
+                "setup_export",
+                r#"{"parts":"all,secrets","out":"{base}/out","dry_run":true}"#,
+            ),
+            write(
+                "apply",
+                "setup_export",
+                r#"{"out":"{base}/out/a.zip","roots":["{home}/code"],"dry_run":false,"confirm":true}"#,
+            ),
+            fails(
+                "exists",
+                "conflict",
+                "setup_export",
+                r#"{"out":"{base}/out/a.zip","roots":["{home}/code"],"dry_run":false,"confirm":true}"#,
             ),
         ],
     ),
