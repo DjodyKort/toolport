@@ -1,0 +1,37 @@
+{
+  "argv": ["plugins", "uninstall", "ecc@ecc", "--yes"],
+  "envelope": {
+    "command": "plugins uninstall",
+    "data": {
+      "dryRun": false,
+      "id": "ecc@ecc",
+      "installed": false,
+      "nothingToDo": true,
+      "otherScopes": [],
+      "plan": {
+        "effects": {},
+        "steps": [],
+        "summary": "Nothing to do: ecc@ecc is not installed",
+        "undo": "",
+        "warnings": []
+      },
+      "removes": {
+        "agents": [],
+        "commands": [],
+        "hooks": 0,
+        "mcpServers": [],
+        "skills": []
+      },
+      "result": {
+        "applied": false,
+        "backups": [],
+        "changed": [],
+        "undo": ""
+      },
+      "scope": "user"
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

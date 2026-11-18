@@ -1,0 +1,15 @@
+{
+  "arguments": {
+    "dry_run": false,
+    "id": "ecc@ecc"
+  },
+  "isError": true,
+  "result": {
+    "error": {
+      "kind": "refused",
+      "message": "Refused: plugins_uninstall (tier 4). Pass confirm=true to proceed. WARNING: this modifies remote state or removes entries."
+    }
+  },
+  "text": "refused: Refused: plugins_uninstall (tier 4). Pass confirm=true to proceed. WARNING: this modifies remote state or removes entries.",
+  "tool": "plugins_uninstall"
+}

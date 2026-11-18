@@ -11,6 +11,7 @@ use super::leave_out::{self, Op, Target};
 use super::loads::{InstructionLoads, LoadSource, POLICY_CLAUDE_MD};
 use super::plugin_adapters::Registry;
 use super::plugin_switch::{self, Switch};
+use super::plugin_uninstall;
 use super::Roots;
 use crate::op::OpError;
 use serde_json::{json, Value};
@@ -335,6 +336,23 @@ pub fn plugin_switch(
             cwd: Path::new(cwd),
             dry_run,
         },
+    )
+}
+
+pub fn plugin_uninstall(host: &dyn Host, id: &str, apply: bool) -> Result<Value, OpError> {
+    let home = host
+        .home_dir()
+        .ok_or_else(|| OpError::failed("no_home", "home directory could not be resolved"))?;
+    let data = host.data_dir().ok_or_else(|| {
+        OpError::failed("no_data_dir", "the data directory could not be resolved")
+    })?;
+    plugin_uninstall::run(
+        &plugin_uninstall::World {
+            claude_home: &home.join(".claude"),
+            data_dir: &data,
+        },
+        &plugin_uninstall::Args { id, apply },
+        &plugin_uninstall::SystemClaude::from_env(&home),
     )
 }
 

@@ -298,6 +298,7 @@ export function createCtlWorld(options: WorldOptions = {}) {
       if (first === "secret") return serverWorld.secret(key, stdin);
       if (first === "auth") return serverWorld.auth(key);
       if (first === "task") return taskWorld.run(key.slice(1), stdin);
+      if (first === "plugins" && second === "uninstall") return libraryWorld.run(key);
       if (first === "context" || first === "plugins") return contextWorld.run(key);
       if (first === "compression") return compressionWorld.run(key);
       if (["skills", "library", "sources", "agents", "styles"].includes(first ?? ""))

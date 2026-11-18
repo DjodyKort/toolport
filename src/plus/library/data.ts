@@ -480,6 +480,31 @@ export interface UninstallData {
   sourcePath: string;
 }
 
+export interface PluginUninstallData {
+  id: string;
+  scope: string;
+  dryRun: boolean;
+  installed: boolean;
+  nothingToDo: boolean;
+  version?: string | null;
+  installPath?: string | null;
+  cachePath?: string;
+  /** The plugin's persistent data folder, when it has one: Claude Code deletes it with the plugin. */
+  dataPath?: string | null;
+  /** After an apply: whether the plugin's cache folder is still on disk. */
+  cacheLeft?: boolean | null;
+  plan: WritePlan;
+  result: { applied: boolean; changed: string[]; undo: string; backups: string[] } | null;
+  removes: {
+    skills: string[];
+    agents: string[];
+    commands: string[];
+    hooks: number;
+    mcpServers: string[];
+  };
+  otherScopes: string[];
+}
+
 export interface AddData {
   dryRun: boolean;
   name: string;

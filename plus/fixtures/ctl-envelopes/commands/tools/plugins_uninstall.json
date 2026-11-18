@@ -1,0 +1,7 @@
+{
+  "command": "plugins uninstall",
+  "dryRun": "default-on",
+  "name": "plugins_uninstall",
+  "tier": "destructive",
+  "toolTier": 4
+}

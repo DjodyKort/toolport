@@ -1,0 +1,13 @@
+{
+  "argv": ["plugins", "uninstall", "ecc@ecc", "--yes"],
+  "envelope": {
+    "command": "plugins uninstall",
+    "error": {
+      "code": "claude_failed",
+      "message": "claude plugin uninstall ecc@ecc --scope user: claude was not found (<WORLD>/home/no-claude); install Claude Code or point TOOLPORT_CLAUDE_BIN at it"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

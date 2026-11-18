@@ -345,6 +345,8 @@ pub(super) const META: &[(&str, Meta)] = &[
     ("context leave-out", m("--memory", Bool, "Act on auto memory (autoMemoryEnabled) instead of a file")),
     ("plugins off", m("--cwd", Path, "Folder whose .claude/settings.local.json gets enabledPlugins.<id> = false (required)")),
     ("plugins on", m("--cwd", Path, "Folder whose .claude/settings.local.json loses the entry `plugins off` wrote (required)")),
+    ("plugins uninstall", m("--yes", Bool, "Run `claude plugin uninstall <id> --scope user`; without it the command only shows the plan")),
+    ("plugins uninstall", m("--dry-run", Bool, "Show the plan and change nothing, also with --yes")),
     ("plugins off", m("--dry-run", Bool, "Show the plan and change nothing")),
     ("plugins on", m("--dry-run", Bool, "Show the plan and change nothing")),
     ("context bundle apply", m("--cwd", Path, "Folder where Claude Code starts (default: the current folder)")),

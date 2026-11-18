@@ -15,6 +15,7 @@ import type {
   InitData,
   InstallData,
   LintData,
+  PluginUninstallData,
   PullData,
   PushData,
   RemoteStatus,
@@ -136,6 +137,9 @@ export const searchTaps = (query: string) =>
   ctlData<SearchData>(["skills", "search", query]);
 export const installSkill = (spec: string, dryRun: boolean) =>
   ctlData<InstallData>(["skills", "install", spec, ...dry(dryRun)]);
+
+export const uninstallPlugin = (id: string, apply: boolean) =>
+  ctlData<PluginUninstallData>(["plugins", "uninstall", id, ...(apply ? ["--yes"] : [])]);
 
 export const listSources = () => ctlData<SourcesData>(["sources", "ls"]);
 export const listRoots = () => ctlData<RootListData>(["sources", "root", "ls"]);

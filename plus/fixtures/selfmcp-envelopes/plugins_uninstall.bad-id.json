@@ -1,0 +1,14 @@
+{
+  "arguments": {
+    "id": "ecc"
+  },
+  "isError": true,
+  "result": {
+    "error": {
+      "kind": "invalid_arguments",
+      "message": "invalid plugin id: ecc (a plugin id is name@marketplace)"
+    }
+  },
+  "text": "invalid_arguments: invalid plugin id: ecc (a plugin id is name@marketplace)",
+  "tool": "plugins_uninstall"
+}

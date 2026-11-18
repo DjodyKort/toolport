@@ -1,7 +1,8 @@
 //! `context_bundle_ls|status` (tier 1), `context_bundle_apply|undo` and `context_leave_out`
 //! (tier 2): the same operations as `toolportctl context`, over `crate::context::ops`. Calling a
 //! tier 2 tool is the approval; a model that wants the plan first passes `dry_run`, and
-//! `context_leave_out` previews unless told otherwise.
+//! `context_leave_out` previews unless told otherwise. `plugins_uninstall` is tier 4: it previews
+//! unless `dry_run=false` and `confirm=true`.
 
 use serde_json::Value;
 use toolport_plus_api::Host;
@@ -69,6 +70,14 @@ pub(super) fn leave_out(host: &dyn Host, args: &Value) -> Result<Value, ToolErro
         target,
         Some(required(args, "cwd")?),
         flag_or(args, "dry_run", true),
+    )?)
+}
+
+pub(super) fn plugins_uninstall(host: &dyn Host, args: &Value) -> Result<Value, ToolError> {
+    Ok(api::plugin_uninstall(
+        host,
+        required(args, "id")?,
+        !flag_or(args, "dry_run", true),
     )?)
 }
 

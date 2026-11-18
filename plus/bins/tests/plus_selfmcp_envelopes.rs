@@ -893,6 +893,41 @@ const CASES: &[Case] = &[
             ),
         ],
     ),
+    prepared(
+        "plugins_uninstall",
+        World::plugin_install,
+        &[
+            read("preview", "plugins_uninstall", r#"{"id":"ecc@ecc"}"#),
+            refused(
+                "refused",
+                "plugins_uninstall",
+                r#"{"id":"ecc@ecc","dry_run":false}"#,
+            ),
+            fails(
+                "unknown",
+                "not_found",
+                "plugins_uninstall",
+                r#"{"id":"ghost@x"}"#,
+            ),
+            fails(
+                "bad-id",
+                "invalid_arguments",
+                "plugins_uninstall",
+                r#"{"id":"ecc"}"#,
+            ),
+            hook("working-claude", World::claude_uninstalls),
+            write(
+                "apply",
+                "plugins_uninstall",
+                r#"{"id":"ecc@ecc","dry_run":false,"confirm":true}"#,
+            ),
+            read(
+                "again",
+                "plugins_uninstall",
+                r#"{"id":"ecc@ecc","dry_run":false,"confirm":true}"#,
+            ),
+        ],
+    ),
     context_case(
         "context_loads",
         &[

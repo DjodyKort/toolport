@@ -1585,6 +1585,107 @@ export function createLibraryWorld(options: LibraryWorldOptions = {}) {
     });
   }
 
+  const plugins = new Map([["ecc@ecc", "installed"]]);
+
+  function pluginUninstall(argv: string[]): CtlReply {
+    const id = operand(argv, 2) ?? "";
+    if (!/^[^@\s]+@[^@\s]+$/.test(id))
+      return fail("usage", `invalid plugin id: ${id} (a plugin id is name@marketplace)`);
+    const state = plugins.get(id);
+    if (!state)
+      return fail(
+        "not_found",
+        `${id} is not an installed or known plugin; \`claude plugin list\` shows the ids`,
+      );
+    const apply = argv.includes("--yes") && !argv.includes("--dry-run");
+    const cachePath = `${LIBRARY_HOME}/.claude/plugins/cache/ecc/ecc`;
+    const removes = {
+      skills: ["review", "tdd"],
+      agents: ["planner"],
+      commands: ["plan"],
+      hooks: 2,
+      mcpServers: ["docs"],
+    };
+    if (state === "gone") {
+      return ok({
+        id,
+        scope: "user",
+        dryRun: !apply,
+        installed: false,
+        nothingToDo: true,
+        plan: {
+          ...plan(`Nothing to do: ${id} is not installed`, [], ""),
+          steps: [],
+        },
+        result: apply ? { applied: false, changed: [], undo: "", backups: [] } : null,
+        removes: { skills: [], agents: [], commands: [], hooks: 0, mcpServers: [] },
+        otherScopes: [],
+      });
+    }
+    if (apply) plugins.set(id, "gone");
+    const undo = `claude plugin install ${id} --scope user`;
+    return ok({
+      id,
+      scope: "user",
+      dryRun: !apply,
+      installed: true,
+      nothingToDo: false,
+      version: "1.2.0",
+      installPath: `${cachePath}/1.2.0`,
+      cachePath,
+      dataPath: `${LIBRARY_HOME}/.claude/plugins/data/ecc-ecc`,
+      cacheLeft: apply ? false : null,
+      plan: {
+        ...plan(
+          `Uninstall ${id} for your user`,
+          [
+            {
+              op: "run",
+              detail: `claude plugin uninstall ${id} --scope user: Claude Code removes the install record and the plugin's entry in your user settings`,
+            },
+            {
+              op: "note",
+              detail:
+                "goes with it: 2 skills (review, tdd), 1 agent (planner), 1 command (plan), 2 hook handlers, 1 MCP server (docs)",
+              path: `${cachePath}/1.2.0`,
+            },
+            {
+              op: "note",
+              detail:
+                "its cache folder (version 1.2.0) goes; Claude Code removes it, or clears it later as an orphan, and Toolport does not touch it",
+              path: cachePath,
+            },
+            {
+              op: "note",
+              detail:
+                "its persistent data folder goes too; `claude plugin uninstall --keep-data` would keep it, and Toolport does not pass that flag",
+              path: `${LIBRARY_HOME}/.claude/plugins/data/ecc-ecc`,
+            },
+            {
+              op: "note",
+              detail:
+                "stays: your own skills, agents, commands and hooks, every other plugin, the ecc marketplace and the servers behind the Toolport gateway",
+            },
+          ],
+          undo,
+        ),
+        warnings: [
+          "Claude Code reads plugin settings when a session starts: sessions that are already running keep the old state until they restart",
+        ],
+      },
+      result: apply
+        ? {
+            applied: true,
+            changed: [`uninstalled ${id} (scope user)`],
+            undo,
+            backups: [],
+          }
+        : null,
+      removes,
+      otherScopes: [],
+    });
+  }
+
   function resolve(argv: string[]): CtlReply {
     return ok({
       dryRun: argv.includes("--dry-run"),
@@ -1698,6 +1799,8 @@ export function createLibraryWorld(options: LibraryWorldOptions = {}) {
     run(argv: string[]): CtlReply {
       const [first, second] = argv;
       switch (first) {
+        case "plugins":
+          return pluginUninstall(argv);
         case "library":
           return library(argv);
         case "sources":

@@ -2280,6 +2280,33 @@
           "tier": 1
         },
         {
+          "description": "Uninstall a Claude Code plugin for the user by running `claude plugin uninstall <id> --scope user`; Toolport deletes nothing itself. The plan names what goes (the plugin's skills, agents, commands, hooks, MCP servers and its cache folder) and what stays; a plugin that is not installed is reported as nothing to do and an unknown id is an error. dry_run is on by default (apply with dry_run=false and confirm=true)",
+          "dryRunDefault": true,
+          "gate": "unless-dry-run",
+          "name": "plugins_uninstall",
+          "params": [
+            {
+              "description": "Plugin id, name@marketplace",
+              "name": "id",
+              "required": true,
+              "type": "string"
+            },
+            {
+              "description": "Report without writing; true unless you pass false to apply",
+              "name": "dry_run",
+              "required": false,
+              "type": "boolean"
+            },
+            {
+              "description": "Must be true to run this tool",
+              "name": "confirm",
+              "required": false,
+              "type": "boolean"
+            }
+          ],
+          "tier": 4
+        },
+        {
           "description": "List the tasks (named, repeatable jobs of steps) with their triggers, last run, next scheduled run and whether a run waits for the person. Disabled drafts only with all",
           "dryRunDefault": false,
           "gate": "none",

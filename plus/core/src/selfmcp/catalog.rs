@@ -1015,6 +1015,17 @@ pub const TOOLS: &[ToolDef] = &[
         context::context_status
     ),
     tool!(
+        "plugins_uninstall",
+        4,
+        UnlessDryRun,
+        "Uninstall a Claude Code plugin for the user by running `claude plugin uninstall <id> --scope user`; Toolport deletes nothing itself. The plan names what goes (the plugin's skills, agents, commands, hooks, MCP servers and its cache folder) and what stays; a plugin that is not installed is reported as nothing to do and an unknown id is an error. dry_run is on by default (apply with dry_run=false and confirm=true)",
+        [
+            p("id", Ty::Str, true, "Plugin id, name@marketplace"),
+            DRY_ON
+        ],
+        context::plugins_uninstall
+    ),
+    tool!(
         "tasks_list",
         1,
         None,

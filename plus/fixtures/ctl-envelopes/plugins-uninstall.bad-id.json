@@ -1,0 +1,13 @@
+{
+  "argv": ["plugins", "uninstall", "ecc"],
+  "envelope": {
+    "command": "plugins uninstall",
+    "error": {
+      "code": "usage",
+      "message": "invalid plugin id: ecc (a plugin id is name@marketplace)"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 2
+}

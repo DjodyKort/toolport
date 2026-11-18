@@ -126,6 +126,82 @@ impl World {
         std::fs::create_dir_all(world.home.join("proj/.git/info")).unwrap();
     }
 
+    /// The user-level plugin `ecc@ecc` with skills, an agent, commands, hooks and an MCP server,
+    /// its marketplace and a Claude Code that is not there.
+    pub fn plugin_install(&self) {
+        let claude = self.home.join(".claude");
+        let install = claude.join("plugins/cache/ecc/ecc/1.2.0");
+        let put = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put(
+            claude.join("plugins/installed_plugins.json"),
+            &json!({
+                "version": 2,
+                "plugins": {"ecc@ecc": [{
+                    "scope": "user",
+                    "version": "1.2.0",
+                    "installPath": install,
+                }]},
+            })
+            .to_string(),
+        );
+        put(
+            claude.join("settings.json"),
+            &json!({"enabledPlugins": {"ecc@ecc": true}}).to_string(),
+        );
+        put(install.join("skills/tdd/SKILL.md"), "---\nname: tdd\n---\n");
+        put(
+            install.join("skills/review/SKILL.md"),
+            "---\nname: review\n---\n",
+        );
+        put(install.join("agents/planner.md"), "planner\n");
+        put(install.join("commands/plan.md"), "plan\n");
+        put(
+            install.join("hooks/hooks.json"),
+            &json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "a"},
+                {"type": "command", "command": "b"},
+            ]}]}})
+            .to_string(),
+        );
+        put(
+            install.join(".mcp.json"),
+            &json!({"mcpServers": {"docs": {"command": "x"}}}).to_string(),
+        );
+        put(claude.join("plugins/data/ecc-ecc/state.json"), "{}");
+        put(
+            claude.join("plugins/marketplaces/ecc/.claude-plugin/marketplace.json"),
+            &json!({"name": "ecc", "plugins": [{"name": "ecc", "source": "./"}]}).to_string(),
+        );
+    }
+
+    /// A stand-in for `claude` at the path `TOOLPORT_CLAUDE_BIN` names: `body` is its shell script.
+    pub fn fake_claude(&self, body: &str) {
+        let bin = self.home.join("no-claude");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A `claude` that does what `plugin uninstall ecc@ecc --scope user` does to the files.
+    pub fn claude_uninstalls(&self) {
+        self.fake_claude(
+            "[ \"$*\" = \"plugin uninstall ecc@ecc --scope user\" ] || { echo \"unexpected arguments: $*\" >&2; exit 64; }\n\
+             printf '{\"version\": 2, \"plugins\": {}}' > \"$HOME/.claude/plugins/installed_plugins.json\"\n\
+             rm -rf \"$HOME/.claude/plugins/cache/ecc/ecc\" \"$HOME/.claude/plugins/data/ecc-ecc\"",
+        );
+    }
+
+    /// A `claude` that refuses.
+    pub fn claude_fails(&self) {
+        self.fake_claude("echo 'Error: plugin store is locked' >&2\nexit 3");
+    }
+
     /// What the checks of a library report: a skill with `references/`, a top-level `SETUP.md`,
     /// a dotfile in `templates/`, a file the sync leaves out, a dead link, a hook script without
     /// the execute bit and a 1,200 character description, next to a skill whose frontmatter does

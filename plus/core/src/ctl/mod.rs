@@ -272,6 +272,11 @@ pub const COMMANDS: &[Command] = &[
         plugins::on,
     ),
     cmd(
+        &["plugins", "uninstall"],
+        "Uninstall a Claude Code plugin for your user with `claude plugin uninstall`; previews until --yes (<id>, --yes, --dry-run)",
+        plugins::uninstall,
+    ),
+    cmd(
         &["skills", "sync"],
         "Transpile skills to client outputs (--repo, --home, --client, --project, --dry-run, --apply-held)",
         skills::sync,

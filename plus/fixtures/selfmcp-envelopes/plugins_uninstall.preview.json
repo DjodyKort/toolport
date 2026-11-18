@@ -1,0 +1,62 @@
+{
+  "arguments": {
+    "id": "ecc@ecc"
+  },
+  "isError": false,
+  "result": {
+    "cacheLeft": null,
+    "cachePath": "<WORLD>/home/.claude/plugins/cache/ecc/ecc",
+    "dataPath": "<WORLD>/home/.claude/plugins/data/ecc-ecc",
+    "dryRun": true,
+    "id": "ecc@ecc",
+    "installPath": "<WORLD>/home/.claude/plugins/cache/ecc/ecc/1.2.0",
+    "installed": true,
+    "nothingToDo": false,
+    "otherScopes": [],
+    "plan": {
+      "effects": {},
+      "steps": [
+        {
+          "detail": "claude plugin uninstall ecc@ecc --scope user: Claude Code removes the install record and the plugin's entry in your user settings",
+          "op": "run"
+        },
+        {
+          "detail": "goes with it: 2 skills (review, tdd), 1 agent (planner), 1 command (plan), 2 hook handlers, 1 MCP server (docs)",
+          "op": "note",
+          "path": "<WORLD>/home/.claude/plugins/cache/ecc/ecc/1.2.0"
+        },
+        {
+          "detail": "its cache folder (version 1.2.0) goes; Claude Code removes it, or clears it later as an orphan, and Toolport does not touch it",
+          "op": "note",
+          "path": "<WORLD>/home/.claude/plugins/cache/ecc/ecc"
+        },
+        {
+          "detail": "its persistent data folder goes too; `claude plugin uninstall --keep-data` would keep it, and Toolport does not pass that flag",
+          "op": "note",
+          "path": "<WORLD>/home/.claude/plugins/data/ecc-ecc"
+        },
+        {
+          "detail": "stays: your own skills, agents, commands and hooks, every other plugin, the ecc marketplace and the servers behind the Toolport gateway",
+          "op": "note"
+        }
+      ],
+      "summary": "Uninstall ecc@ecc for your user",
+      "undo": "claude plugin install ecc@ecc --scope user",
+      "warnings": [
+        "claude was not found, so applying this would fail; install Claude Code or point TOOLPORT_CLAUDE_BIN at it",
+        "Claude Code reads plugin settings when a session starts: sessions that are already running keep the old state until they restart"
+      ]
+    },
+    "removes": {
+      "agents": ["planner"],
+      "commands": ["plan"],
+      "hooks": 2,
+      "mcpServers": ["docs"],
+      "skills": ["review", "tdd"]
+    },
+    "result": null,
+    "scope": "user",
+    "version": "<masked>"
+  },
+  "tool": "plugins_uninstall"
+}

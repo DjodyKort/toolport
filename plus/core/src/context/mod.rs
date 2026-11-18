@@ -21,6 +21,7 @@ pub mod ops;
 pub mod plan;
 pub mod plugin_adapters;
 pub mod plugin_switch;
+pub mod plugin_uninstall;
 pub mod roots;
 pub mod verify;
 

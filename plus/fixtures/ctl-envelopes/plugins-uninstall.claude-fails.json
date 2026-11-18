@@ -1,0 +1,13 @@
+{
+  "argv": ["plugins", "uninstall", "ecc@ecc", "--yes"],
+  "envelope": {
+    "command": "plugins uninstall",
+    "error": {
+      "code": "claude_failed",
+      "message": "claude plugin uninstall ecc@ecc --scope user exited 3: Error: plugin store is locked; nothing was confirmed removed"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

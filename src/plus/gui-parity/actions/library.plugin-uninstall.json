@@ -1,0 +1,6 @@
+{
+  "route": "library",
+  "status": "built",
+  "summary": "Uninstall a Claude Code plugin for your user, plan first, then Claude Code's own uninstall (plugins uninstall; plugins_uninstall)",
+  "test": "src/plus/library/PluginsTab.test.tsx"
+}

@@ -1200,6 +1200,35 @@ const CASES: &[Case] = &[
         ],
     ),
     case(
+        "plugins uninstall",
+        &[
+            hook("files", World::plugin_install),
+            read("plan-without-claude", &["plugins", "uninstall", "ecc@ecc"]),
+            read("no-claude", &["plugins", "uninstall", "ecc@ecc", "--yes"]).exit(1),
+            hook("refusing-claude", World::claude_fails),
+            read(
+                "claude-fails",
+                &["plugins", "uninstall", "ecc@ecc", "--yes"],
+            )
+            .exit(1),
+            hook("working-claude", World::claude_uninstalls),
+            read("plan", &["plugins", "uninstall", "ecc@ecc"]),
+            read(
+                "plan-dry-run",
+                &["plugins", "uninstall", "ecc@ecc", "--yes", "--dry-run"],
+            ),
+            apply("apply", &["plugins", "uninstall", "ecc@ecc", "--yes"]),
+            read("again", &["plugins", "uninstall", "ecc@ecc", "--yes"]),
+            read(
+                "unknown-plugin",
+                &["plugins", "uninstall", "ghost@x", "--yes"],
+            )
+            .exit(1),
+            usage("usage", &["plugins", "uninstall"]),
+            usage("bad-id", &["plugins", "uninstall", "ecc"]),
+        ],
+    ),
+    case(
         "context loads",
         &[
             hook("files", context_files),

@@ -178,7 +178,7 @@ pub(super) fn plan_text(data: &Value) -> String {
     }
     if data["dryRun"] == Value::Bool(true) {
         human.push_str("(dry run, nothing written)\n");
-    } else if let Some(undo) = data["result"]["undo"].as_str() {
+    } else if let Some(undo) = data["result"]["undo"].as_str().filter(|u| !u.is_empty()) {
         human.push_str(&format!("undo: {undo}\n"));
     }
     let conflicts = texts(&data["conflicts"]);

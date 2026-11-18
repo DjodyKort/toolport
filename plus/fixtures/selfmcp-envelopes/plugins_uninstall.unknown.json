@@ -1,0 +1,14 @@
+{
+  "arguments": {
+    "id": "ghost@x"
+  },
+  "isError": true,
+  "result": {
+    "error": {
+      "kind": "not_found",
+      "message": "ghost@x is not an installed or known plugin; `claude plugin list` shows the ids"
+    }
+  },
+  "text": "not_found: ghost@x is not an installed or known plugin; `claude plugin list` shows the ids",
+  "tool": "plugins_uninstall"
+}

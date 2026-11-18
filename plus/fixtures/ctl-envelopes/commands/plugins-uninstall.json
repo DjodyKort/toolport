@@ -1,0 +1,54 @@
+{
+  "baseTier": "destructive",
+  "cost": false,
+  "dryRun": true,
+  "flags": [
+    {
+      "aliases": [],
+      "effect": "Run `claude plugin uninstall <id> --scope user`; without it the command only shows the plan",
+      "escalates": false,
+      "hidden": false,
+      "name": "--yes",
+      "repeatable": false,
+      "required": false,
+      "sensitive": false,
+      "valueType": "bool"
+    },
+    {
+      "aliases": [],
+      "effect": "Show the plan and change nothing, also with --yes",
+      "escalates": false,
+      "hidden": false,
+      "name": "--dry-run",
+      "repeatable": false,
+      "required": false,
+      "sensitive": false,
+      "valueType": "bool"
+    }
+  ],
+  "group": "plugins",
+  "id": "plugins uninstall",
+  "kind": "command",
+  "maxOperands": 1,
+  "needs": [],
+  "oneOf": [],
+  "operandEscalates": false,
+  "operands": [
+    {
+      "name": "id",
+      "required": true,
+      "variadic": false
+    }
+  ],
+  "parent": null,
+  "path": ["plugins", "uninstall"],
+  "planned": false,
+  "preview": {
+    "flag": "--yes",
+    "mode": "unless-applied"
+  },
+  "summary": "Uninstall a Claude Code plugin for your user with `claude plugin uninstall`; previews until --yes (<id>, --yes, --dry-run)",
+  "surface": "screen",
+  "tier": "destructive",
+  "tools": ["plugins_uninstall"]
+}

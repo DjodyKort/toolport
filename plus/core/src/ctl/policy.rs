@@ -426,6 +426,11 @@ pub(super) const ROWS: &[Row] = &[
         .args(&[req("id")])
         .requires(&["--cwd"])
         .skip("writes a folder's settings; its --dry-run is a golden step"),
+    row("plugins uninstall", D)
+        .unless("--yes")
+        .spec(&[&plugins::UNINSTALL])
+        .args(&[req("id")])
+        .skip("runs claude plugin uninstall; its preview and a stubbed apply are golden steps"),
     row("context bundle apply", W)
         .dry()
         .spec(&[&context::APPLY])
@@ -909,6 +914,7 @@ pub(super) const TOOL_ROWS: &[ToolRow] = &[
     maps("context_loads", R, "context loads"),
     maps("context_measure", W, "context measure"),
     maps("context_status", R, "context status"),
+    maps("plugins_uninstall", D, "plugins uninstall").on(),
     maps("context_compose", R, "context compose"),
     maps("skills_list", R, "skills ls"),
     own("skills_get", R),
