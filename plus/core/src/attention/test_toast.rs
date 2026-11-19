@@ -154,6 +154,11 @@ pub fn answer(host: &dyn Host, notifier: &dyn Notifier) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn request_file(base: &Path) -> PathBuf {
+    file(base, REQUEST)
+}
+
+#[cfg(test)]
 pub(super) fn ask_at(base: &Path, now: i64, wait: Duration) -> Result<Value, OpError> {
     ask(base, KIND_TEST, now, wait)
 }

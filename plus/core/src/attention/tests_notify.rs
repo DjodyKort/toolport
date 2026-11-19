@@ -221,25 +221,38 @@ fn test59_the_test_notification_says_it_is_a_test() {
     assert_eq!(notifier.sent.borrow()[0].0, TEST_TITLE);
 }
 
+/// Far above a normal run (tens of milliseconds); it only bounds a hang.
+const CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn asked_in_thread(
     base: std::path::PathBuf,
     now: i64,
 ) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
-        test_toast::ask_at(&base, now, std::time::Duration::from_secs(5))
+        test_toast::ask_at(&base, now, CEILING)
             .map(|_| ())
             .map_err(|e| e.message)
     })
 }
 
 fn answer_when_asked(host: &MemoryHost, notifier: &FakeNotifier) {
-    for _ in 0..100 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < CEILING {
         if test_toast::answer(host, notifier) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("no request arrived");
+}
+
+fn wait_for_request(dir: &Dir) {
+    let request = test_toast::request_file(&data(dir));
+    let started = std::time::Instant::now();
+    while !request.exists() {
+        assert!(started.elapsed() < CEILING, "no request arrived");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -283,9 +296,10 @@ fn test63_a_request_older_than_thirty_seconds_is_dropped_not_shown_late() {
     let host = host(&dir, Vec::new());
     let notifier = FakeNotifier::default();
     let asked = asked_in_thread(data(&dir), NOW - 120);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    wait_for_request(&dir);
     assert!(!test_toast::answer(&host, &notifier));
     assert!(notifier.sent.borrow().is_empty());
+    assert!(!test_toast::request_file(&data(&dir)).exists());
     drop(asked);
 }
 
