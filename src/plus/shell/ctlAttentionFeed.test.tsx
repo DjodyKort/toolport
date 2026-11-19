@@ -6,11 +6,21 @@ import { PlusFooterBell } from "./PlusFooterBellSlot";
 import { registerAttentionFeed, useAttentionSnapshot } from "./attentionFeed";
 import { startAttentionFeed, toSnapshot } from "./ctlAttentionFeed";
 
+const ipc = vi.hoisted(() => ({ answered: [] as Promise<void>[] }));
+
 vi.mock("@tauri-apps/api/core", async () => {
   const { plusFixtureIpc } = await import("../fixtures/ipc");
   return {
-    invoke: async (command: string, args: Record<string, unknown>) =>
-      plusFixtureIpc(command, args),
+    invoke: (command: string, args: Record<string, unknown>) => {
+      const answer = (async () => plusFixtureIpc(command, args))();
+      ipc.answered.push(
+        answer.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      return answer;
+    },
   };
 });
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -20,7 +30,20 @@ function Probe() {
   return <p>{snapshot ? `${snapshot.items.length} rows` : "no feed"}</p>;
 }
 
-beforeEach(() => registerAttentionFeed(null));
+async function untilQuiet() {
+  await waitFor(() => expect(ipc.answered.length).toBeGreaterThan(0));
+  let seen: number;
+  do {
+    seen = ipc.answered.length;
+    await Promise.all(ipc.answered);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } while (ipc.answered.length !== seen);
+}
+
+beforeEach(() => {
+  ipc.answered.length = 0;
+  registerAttentionFeed(null);
+});
 afterEach(() => registerAttentionFeed(null));
 
 describe("the attention feed read from toolportctl", () => {
@@ -28,7 +51,7 @@ describe("the attention feed read from toolportctl", () => {
     resetPlusFixture({});
     const stop = startAttentionFeed();
     render(<Probe />);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await untilQuiet();
     expect(screen.getByText("no feed")).toBeInTheDocument();
     stop();
   });
