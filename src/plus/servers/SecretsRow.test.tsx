@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -41,6 +41,9 @@ const COVERS = [
 ] as const;
 
 const host = { openServer: vi.fn(), openAccessSets: vi.fn(), closeServer: vi.fn() };
+
+// Far above a normal run; it only bounds a hang, the tests wait for events.
+const HANG_CEILING_MS = 60_000;
 
 const NEW_VALUE = "fresh-demo-value-0001";
 
@@ -99,6 +102,25 @@ const open = async () => {
   return row;
 };
 
+const editSecrets = async (row: HTMLElement) => {
+  const name = { name: "Edit secrets…" };
+  // Until the lazy dialog has loaded, the button is a stand-in that opens nothing; the real
+  // trigger is the one that announces the dialog it opens.
+  await waitFor(
+    () =>
+      expect(within(row).getByRole("button", name)).toHaveAttribute(
+        "aria-haspopup",
+        "dialog",
+      ),
+    { timeout: HANG_CEILING_MS },
+  );
+  await userEvent.click(within(row).getByRole("button", name));
+};
+
+beforeAll(async () => {
+  await import("@/components/SecretsDialog");
+}, HANG_CEILING_MS);
+
 beforeEach(() => {
   getRegistryMock.mockReset();
   invokeLog.length = 0;
@@ -111,7 +133,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("Secrets row", () => {
+describe("Secrets row", { timeout: HANG_CEILING_MS }, () => {
   it("test00_every_covered_parity_action_is_built_and_names_this_file", () => {
     for (const id of COVERS) {
       expect(guiParity.actions[id], id).toMatchObject({
@@ -152,9 +174,7 @@ describe("Secrets row", () => {
   it("test03_servers_secret_set_opens_upstreams_dialog_and_saves_through_its_password_field", async () => {
     const { onRegistryChange } = setup();
     const row = await secretsRow();
-    await userEvent.click(
-      await within(row).findByRole("button", { name: "Edit secrets…" }),
-    );
+    await editSecrets(row);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Secrets for foxtrot-mail")).toBeInTheDocument();
     const field = await within(dialog).findByPlaceholderText("•••••••• (saved)");
@@ -177,9 +197,7 @@ describe("Secrets row", () => {
   it("test04_servers_secret_set_in_the_dialog_gives_a_missing_key_its_first_value", async () => {
     setup({ vault: [] });
     const row = await secretsRow();
-    await userEvent.click(
-      await within(row).findByRole("button", { name: "Edit secrets…" }),
-    );
+    await editSecrets(row);
     const dialog = await screen.findByRole("dialog");
     await userEvent.type(
       await within(dialog).findByPlaceholderText("paste your Mail API key"),
@@ -195,9 +213,7 @@ describe("Secrets row", () => {
   it("test05_servers_secret_set_refuses_a_placeholder_with_the_backends_message", async () => {
     setup();
     const row = await secretsRow();
-    await userEvent.click(
-      await within(row).findByRole("button", { name: "Edit secrets…" }),
-    );
+    await editSecrets(row);
     const dialog = await screen.findByRole("dialog");
     await userEvent.type(
       await within(dialog).findByPlaceholderText("•••••••• (saved)"),
@@ -282,9 +298,7 @@ describe("Secrets row", () => {
   it("test10_servers_secret_remove_asks_first_in_upstreams_dialog_and_then_deletes_the_value", async () => {
     const { onRegistryChange } = setup();
     const row = await secretsRow();
-    await userEvent.click(
-      await within(row).findByRole("button", { name: "Edit secrets…" }),
-    );
+    await editSecrets(row);
     const dialog = await screen.findByRole("dialog");
     await userEvent.click(
       await within(dialog).findByRole("button", { name: "Remove MAIL_TOKEN" }),
@@ -303,9 +317,7 @@ describe("Secrets row", () => {
   it("test11_servers_secret_remove_is_only_offered_for_a_key_the_vault_holds", async () => {
     setup({ vault: [] });
     const row = await secretsRow();
-    await userEvent.click(
-      await within(row).findByRole("button", { name: "Edit secrets…" }),
-    );
+    await editSecrets(row);
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByPlaceholderText("paste your Mail API key");
     expect(
