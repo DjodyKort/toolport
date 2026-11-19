@@ -196,6 +196,13 @@ const CHECKS: AttentionCheckName[] = [
 ];
 const NOTIFIES_BY_DEFAULT: AttentionCheckName[] = ["credentials", "tasks"];
 
+const HIDDEN_STATE = {
+  snooze: "snoozed",
+  skip: "skipped",
+  dismiss: "dismissed",
+} as const;
+const UNDO = ["toolportctl", "attention", "undo"];
+
 const fail = (code: string, message: string): CtlReply => ({
   ok: false,
   error: { code, message },
@@ -223,6 +230,16 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
     },
     staleDays: 30,
   };
+
+  /** What a switch change answers with: the stored switches, without the permission the app
+   * alone learns from the system. */
+  function stored() {
+    const notify = {
+      enabled: settings.notify.enabled,
+      categories: settings.notify.categories,
+    };
+    return { ...settings, notify };
+  }
 
   function rows(now: number): AttentionRow[] {
     if (options.scenario === "clear") return [];
@@ -265,22 +282,25 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
     }
     if (kind === "skip" && !row.skip)
       return fail("usage", `${row.title} cannot be skipped`);
+    const dryRun = argv.includes("--dry-run");
+    const at = iso(Date.now());
     const until =
       kind === "snooze"
         ? (flagValue(argv, "--until") ??
           iso(Date.now() + (flagValue(argv, "--for") === "1h" ? HOUR : 7 * 24 * HOUR)))
         : undefined;
-    undo.push({ id: row.id, previous: hidden.get(row.id) });
-    hidden.set(row.id, {
-      ...row,
-      hidden: { kind, at: iso(Date.now()), ...(until && { until }) },
-    });
+    if (!dryRun) {
+      undo.push({ id: row.id, previous: hidden.get(row.id) });
+      hidden.set(row.id, { ...row, hidden: { kind, at, ...(until && { until }) } });
+    }
     return {
       ok: true,
       data: {
+        dryRun,
         id: row.id,
         title: row.title,
-        hidden: { kind, state: kind, ...(until && { until }) },
+        hidden: { kind, state: HIDDEN_STATE[kind], at, ...(until && { until }) },
+        undo: UNDO,
       },
     };
   }
@@ -296,9 +316,11 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
         return hide(verb, argv);
       }
       if (verb === "restore") {
-        if (!hidden.delete(argv[2] ?? ""))
-          return fail("not_found", `${argv[2]} is not hidden`);
-        return { ok: true, data: { id: argv[2], restored: true } };
+        const row = hidden.get(argv[2] ?? "");
+        if (!row) return fail("not_found", `${argv[2]} is not hidden`);
+        hidden.delete(row.id);
+        undo.push({ id: row.id, previous: row });
+        return { ok: true, data: { id: row.id, restored: true, undo: UNDO } };
       }
       if (verb === "undo") {
         const last = undo.pop();
@@ -314,7 +336,7 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
           return fail("usage", "stale-days is a number of days from 1 to 365");
         }
         settings.staleDays = days;
-        return { ok: true, data: { key: argv[2], days, settings } };
+        return { ok: true, data: { key: argv[2], days, settings: stored() } };
       }
       if (verb === "set") {
         const [scope, name] = (argv[2] ?? "").split(".");
@@ -326,7 +348,7 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
           if (!entry) return fail("usage", `unknown switch ${argv[2]}`);
           entry.on = on;
         }
-        return { ok: true, data: { key: argv[2], on, settings } };
+        return { ok: true, data: { key: argv[2], on, settings: stored() } };
       }
       if (verb === "check") {
         return {
@@ -334,7 +356,7 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
           data: {
             checkedAt: iso(Date.now()),
             off: !settings.checks.find((c) => c.name === "updates")?.on,
-            sources: [{ source: "acme-skills", ok: true }],
+            sources: [{ source: "tap:acme-skills", ok: true }],
           },
         };
       }
@@ -342,10 +364,13 @@ export function createAttentionWorld(options: AttentionWorldOptions = {}) {
         if (argv.includes("--open-settings")) return { ok: true, data: { opened: true } };
         const state = settings.notify.permission.state;
         if (state === "blocked") {
-          return fail(
-            "notifications_blocked",
-            "the system blocks notifications from Toolport+; allow them in System Settings > Notifications > Toolport+",
-          );
+          return {
+            ...fail(
+              "notifications_blocked",
+              "the system blocks notifications from Toolport+; allow them in System Settings > Notifications > Toolport+",
+            ),
+            data: { permission: state, sent: false },
+          };
         }
         const confirmed = state === "allowed";
         return {

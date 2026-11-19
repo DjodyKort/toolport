@@ -29,6 +29,7 @@ import {
   sendTestNotification,
   setStaleDays,
   setSwitch,
+  withPermission,
 } from "./attentionCtl";
 import { NotifyPermission } from "./NotifyPermission";
 import { RowMenu } from "./RowMenu";
@@ -260,14 +261,20 @@ export default function AttentionManage() {
   const flip = (key: Parameters<typeof setSwitch>[0], on: boolean) =>
     run(async () => {
       const { settings } = await setSwitch(key, on);
-      setView((current) => current && { ...current, settings });
+      setView(
+        (current) =>
+          current && { ...current, settings: withPermission(settings, current.settings) },
+      );
       refreshAttention();
     }, "Could not change the setting");
 
   const saveStaleDays = (days: number) =>
     run(async () => {
       const { settings } = await setStaleDays(days);
-      setView((current) => current && { ...current, settings });
+      setView(
+        (current) =>
+          current && { ...current, settings: withPermission(settings, current.settings) },
+      );
       refreshAttention();
     }, "Could not change the setting");
 

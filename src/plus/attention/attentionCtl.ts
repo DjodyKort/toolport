@@ -6,6 +6,7 @@ import type {
   AttentionHideResult,
   AttentionNotifyResult,
   AttentionSettings,
+  AttentionStoredSettings,
 } from "../bridge/data";
 
 export const ATTENTION_REFRESH_EVENT = "plus-attention-refresh";
@@ -99,11 +100,22 @@ export function readSettings() {
   return ctlData<AttentionSettings>(["attention", "settings"]);
 }
 
+/** The settings a change answered with, keeping the permission the screen already read. */
+export function withPermission(
+  stored: AttentionStoredSettings,
+  current: AttentionSettings,
+): AttentionSettings {
+  return {
+    ...stored,
+    notify: { ...stored.notify, permission: current.notify.permission },
+  };
+}
+
 export function setSwitch(
   key: "notify" | `${"check" | "notify"}.${AttentionCheckName}`,
   on: boolean,
 ) {
-  return ctlData<{ settings: AttentionSettings }>([
+  return ctlData<{ settings: AttentionStoredSettings }>([
     "attention",
     "set",
     key,
@@ -112,7 +124,7 @@ export function setSwitch(
 }
 
 export function setStaleDays(days: number) {
-  return ctlData<{ settings: AttentionSettings }>([
+  return ctlData<{ settings: AttentionStoredSettings }>([
     "attention",
     "set",
     "stale-days",

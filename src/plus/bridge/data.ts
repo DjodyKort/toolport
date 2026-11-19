@@ -257,6 +257,12 @@ export interface AttentionSettings {
   staleDays: number;
 }
 
+/** What `attention set` answers with: the stored switches. The permission only the running app
+ * learns from the system comes with `attention settings`. */
+export type AttentionStoredSettings = Omit<AttentionSettings, "notify"> & {
+  notify: Omit<AttentionSettings["notify"], "permission">;
+};
+
 /** `attention notify --test`: the system was handed the notification. `confirmed` is true only
  * when the platform also reports the permission as granted; otherwise `note` says what to check. */
 export interface AttentionNotifyResult {
