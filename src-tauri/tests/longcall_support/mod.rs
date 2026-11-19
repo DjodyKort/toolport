@@ -525,6 +525,25 @@ impl Client {
         }
     }
 
+    /// Reads into `inbox` until `found` holds for it; false when `within` ran out first.
+    pub fn listen_until(
+        &mut self,
+        within: Duration,
+        found: impl Fn(&VecDeque<(Instant, Value)>) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + within;
+        while !found(&self.inbox) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            if let Some(message) = self.pull(left) {
+                self.inbox.push_back(message);
+            }
+        }
+        true
+    }
+
     pub fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = json!(self.next_id);
