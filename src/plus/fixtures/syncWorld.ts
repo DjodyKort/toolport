@@ -31,6 +31,40 @@ const PARTS = [
   ["serverRepos", "Server repositories", true],
 ] as const;
 
+const FILE = "toolport-sync.tpsync";
+
+const NOT_INCLUDED = [
+  "your code and anything uncommitted, stashed or unpushed",
+  "server sign-in sessions (you sign in again)",
+  "Claude Code login, SSH keys and git credentials",
+  "files in .gitignore such as .env",
+];
+
+const partsSent = (ids: string[]) =>
+  PARTS.filter(([id]) => ids.includes(id)).map(([id, label], index) => ({
+    id,
+    label,
+    count: index + 1,
+    error: null,
+    fileSize: 0,
+    flagged: [] as string[],
+    info: {},
+    notes: [] as string[],
+    sealed: false,
+  }));
+
+const treeOf = (parts: ReturnType<typeof partsSent>) => [
+  { fileSize: 0, name: "manifest.json", part: null },
+  ...parts.map((p) => ({
+    count: p.count,
+    fileSize: 0,
+    kind: "file",
+    name: `${p.id}.json`,
+    part: p.id,
+    sealed: false,
+  })),
+];
+
 /** The sync commands against one remote: a server that changed on the other machine, rows both
  * machines changed, a plan hash an apply must name and an undo for the last apply. */
 export function createSyncWorld(options: SyncWorldOptions = {}) {
@@ -117,6 +151,7 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
     const settled = (id: string) => take.includes(id);
     return [
       {
+        hash: "alpha-hash",
         id: "server:alpha",
         label: "alpha",
         part: "servers",
@@ -126,6 +161,7 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
           : "already here, same",
       },
       ...pending.map((id) => ({
+        hash: `${id}-hash`,
         id,
         label: id.slice(id.indexOf(":") + 1),
         part: id.slice(0, id.indexOf(":")),
@@ -198,6 +234,8 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
         return { ok: true, data: status() };
       }
       if (verb === "setup") {
+        const dryRun = key.includes("--dry-run");
+        const before = { ...config, parts: new Set(config.parts) };
         if (key.includes("--passphrase-stdin")) {
           if (!stdin || stdin.length < 12)
             return fail("usage", "the passphrase must be at least 12 characters");
@@ -217,7 +255,9 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
         if (key.includes("--schedule")) config.schedule = flag("--schedule") === "on";
         if (key.includes("--enable")) config.enabled = true;
         if (key.includes("--disable")) config.enabled = false;
-        return { ok: true, data: status() };
+        const answer = { ...status(), dryRun };
+        if (dryRun) Object.assign(config, before);
+        return { ok: true, data: answer };
       }
       if (!config.configured) return fail("failed", "sync is not set up");
       if (verb === "pull" || verb === "plan") {
@@ -232,10 +272,23 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
               dryRun: true,
               note: "nothing is on the remote yet: push from the machine that has the setup",
               rows: [],
+              skipped: [],
             },
           };
         const take = all("--take");
         const keep = all("--keep");
+        if (key.includes("--unattended")) {
+          if (key.includes("--apply"))
+            return fail("usage", "an unattended pull only plans");
+          return {
+            ok: true,
+            data: {
+              applied: false,
+              revision: lastSync?.revision ?? "r1",
+              upToDate: !incoming && pending.length === 0,
+            },
+          };
+        }
         if (!key.includes("--apply")) {
           const list = rows(take);
           return {
@@ -243,13 +296,26 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
             data: {
               applied: false,
               dryRun: true,
+              file: FILE,
+              file_info: partsSent([...config.parts]).map((p) => ({
+                count: p.count,
+                fileSize: 0,
+                id: p.id,
+                label: p.label,
+                sealed: false,
+                standing: "ok",
+              })),
+              locked: false,
               plan: PLAN,
-              rows: list,
-              summary: summary(list),
               remote: { machine: "Laptop", madeAt: new Date().toISOString() },
+              revision: "r2",
+              rows: list,
+              skipped: [],
+              summary: summary(list),
             },
           };
         }
+        if (!key.includes("--plan")) return fail("usage", "--apply needs --plan <hash>");
         if (flag("--plan") !== PLAN)
           return fail("stale_plan", "this machine changed since the plan was made");
         before = { incoming, pending: [...pending] };
@@ -285,20 +351,24 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
         };
       }
       if (verb === "push") {
+        const sent = partsSent([...config.parts]);
+        const common = {
+          file: FILE,
+          notIncluded: NOT_INCLUDED,
+          parts: sent,
+          skipped: [] as string[],
+        };
         if (key.includes("--dry-run"))
           return {
             ok: true,
             data: {
+              ...common,
               dryRun: true,
+              tree: treeOf(sent),
+              name: FILE,
+              plan: { steps: [], summary: `${sent.length} parts, about 3674 bytes` },
               totalSize: 3674,
-              parts: [
-                { id: "servers", label: "Servers", count: 2 },
-                { id: "settings", label: "Toolport settings", count: 9 },
-              ],
-              notIncluded: [
-                "your code and anything uncommitted, stashed or unpushed",
-                "server sign-in sessions (you sign in again)",
-              ],
+              wouldReplace: null,
             },
           };
         if (pending.length > 0 && !key.includes("--keep-mine"))
@@ -315,7 +385,18 @@ export function createSyncWorld(options: SyncWorldOptions = {}) {
         };
         return {
           ok: true,
-          data: { dryRun: false, pushed: true, revision: lastSync.revision },
+          data: {
+            ...common,
+            dryRun: false,
+            fileSize: 3674,
+            madeAt: lastSync.at,
+            name: "push.tpsync",
+            pushed: true,
+            result: { undo: "put the previous version back from the remote's history" },
+            revision: lastSync.revision,
+            sealedFile: true,
+            verified: true,
+          },
         };
       }
       if (verb === "undo") {

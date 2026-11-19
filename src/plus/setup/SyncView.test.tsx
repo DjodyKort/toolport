@@ -250,7 +250,7 @@ describe("SyncView", () => {
     render(<SyncView />);
     await user.click(await screen.findByRole("button", { name: /Sync now/ }));
     const status = await screen.findByRole("status");
-    expect(status).toHaveTextContent("Would push 2 parts");
+    expect(status).toHaveTextContent("Would push 5 parts");
     expect(status).toHaveTextContent("your code and anything uncommitted");
     expect(syncCalls()).toContain("sync push --dry-run");
     expect(syncCalls()).not.toContain("sync push");
@@ -264,7 +264,7 @@ describe("SyncView", () => {
     await user.click(
       await screen.findByRole("button", { name: "Show what would be pushed" }),
     );
-    expect(await screen.findByText(/Would push 2 parts/)).toBeInTheDocument();
+    expect(await screen.findByText(/Would push 5 parts/)).toBeInTheDocument();
     expect(syncCalls()).not.toContain("sync push");
   });
 
