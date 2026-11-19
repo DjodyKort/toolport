@@ -88,21 +88,27 @@ export interface MemoryStatusData {
     root: string;
     worktrees: Array<{ current: boolean; exists: boolean; path: string }>;
   };
-  sessions: { retention: Retention; totals: SessionTotals };
+  sessions: { folders: number; retention: Retention; totals: SessionTotals };
   state: MemoryState;
   trash: TrashEntry[];
 }
 
 export interface MemoryLsData {
   cwd: string;
-  directory: string;
+  directory: { custom: boolean; exists: boolean; path: string };
   files: MemoryFile[];
   sharedBy: string[];
 }
 
 export interface PlanData {
   effects: Record<string, unknown>;
-  steps: Array<{ detail: string; op: string; path: string }>;
+  steps: Array<{
+    detail: string;
+    op: string;
+    path: string;
+    diff?: { after: string; before: string };
+    keys?: string[];
+  }>;
   summary: string;
   undo: string | null;
   warnings: string[];
@@ -133,6 +139,7 @@ export interface SessionRow {
   ageDays: number;
   bytes: number;
   daysLeft: number;
+  expiresAt: string;
   expiring: boolean;
   folder: string;
   id: string;
@@ -205,7 +212,9 @@ export interface OverviewData {
   retention: Retention;
   rows: OverviewRow[];
   totals: {
+    asOf?: string;
     bytes: number;
+    expiringThisWeek?: number;
     memoryBytes: number;
     memoryFiles: number;
     repositories: number;
