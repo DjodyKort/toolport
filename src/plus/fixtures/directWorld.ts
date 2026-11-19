@@ -97,50 +97,61 @@ export function createDirectWorld(
     const line = remote
       ? `{"type":"http","url":"${ctx.server.url}"}`
       : `{"args":["direct","run","${ctx.server.id}"],"command":"/Applications/Toolport.app/Contents/MacOS/toolportctl"}`;
+    const backup = {
+      op: "note",
+      detail:
+        "a backup of the client file is made first; the write goes through the client's own lock and conflict check",
+    };
     const steps =
-      action === "unchanged" || action === "absent"
+      action === "absent"
         ? []
-        : verb === "add"
-          ? [
-              {
-                op: "merge",
-                detail: `${action === "added" ? "add" : "replace"} the entry '${ctx.entry}' and leave every other entry alone`,
-                path: ctx.client.path,
-                diff: {
-                  before:
-                    action === "added" ? "(absent)" : `entry '${ctx.entry}' as it stands`,
-                  after: `+ "${ctx.entry}": ${line}`,
-                },
-              },
-              {
-                op: "note",
-                detail: `record '${ctx.entry}' under plus.directEntries.${ctx.client.id} in the registry`,
-              },
-              {
-                op: "note",
-                detail:
-                  "a backup of the client file is made first; the write goes through the client's own lock and conflict check",
-              },
-            ]
-          : action === "forgotten"
+        : action === "unchanged"
+          ? [backup]
+          : verb === "add"
             ? [
                 {
+                  op: "merge",
+                  detail: `${action === "added" ? "add" : "replace"} the entry '${ctx.entry}' and leave every other entry alone`,
+                  path: ctx.client.path,
+                  keys: ["entry"],
+                  diff: {
+                    before:
+                      action === "added"
+                        ? "(absent)"
+                        : `entry '${ctx.entry}' as it stands`,
+                    after: `+ "${ctx.entry}": ${line}`,
+                  },
+                },
+                {
                   op: "note",
-                  detail: `drop the record of '${ctx.entry}' under plus.directEntries.${ctx.client.id}`,
+                  detail: `record '${ctx.entry}' under plus.directEntries.${ctx.client.id} in the registry`,
+                },
+                {
+                  op: "note",
+                  detail:
+                    "a backup of the client file is made first; the write goes through the client's own lock and conflict check",
                 },
               ]
-            : [
-                {
-                  op: "merge",
-                  detail: `remove the entry '${ctx.entry}' and leave every other entry alone`,
-                  path: ctx.client.path,
-                  diff: { before: `entry '${ctx.entry}'`, after: "(absent)" },
-                },
-                {
-                  op: "note",
-                  detail: `drop the record of '${ctx.entry}' under plus.directEntries.${ctx.client.id}`,
-                },
-              ];
+            : action === "forgotten"
+              ? [
+                  {
+                    op: "note",
+                    detail: `drop the record of '${ctx.entry}' under plus.directEntries.${ctx.client.id}`,
+                  },
+                ]
+              : [
+                  {
+                    op: "merge",
+                    detail: `remove the entry '${ctx.entry}' and leave every other entry alone`,
+                    path: ctx.client.path,
+                    keys: ["entry"],
+                    diff: { before: `entry '${ctx.entry}'`, after: "(absent)" },
+                  },
+                  {
+                    op: "note",
+                    detail: `drop the record of '${ctx.entry}' under plus.directEntries.${ctx.client.id}`,
+                  },
+                ];
     return {
       action,
       changed: steps.length > 0,
@@ -150,6 +161,7 @@ export function createDirectWorld(
       entry: ctx.entry,
       path: ctx.client.path,
       plan: {
+        effects: {},
         summary:
           verb === "add"
             ? `Give ${ctx.client.name} a direct entry '${ctx.entry}' for ${ctx.server.name}`
@@ -196,7 +208,9 @@ export function createDirectWorld(
     if (!key || !clientId) return fail("usage", `usage: client direct ${verb}`);
     const client = clients.find((c) => c.id === clientId);
     const recorded = entries.find(
-      (e) => e.client === clientId && (e.server === key || e.entry === key),
+      (e) =>
+        e.client === clientId &&
+        (e.server === key || e.entry === key || e.server === find(key)?.id),
     );
     const server = find(key) ?? servers().find((s) => s.id === recorded?.server);
     if (!server && !recorded) return fail("not_found", `Server '${key}' not found`);

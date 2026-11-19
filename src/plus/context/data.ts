@@ -324,8 +324,10 @@ export interface LaunchProfilesData {
 export interface LaunchProfileWriteData {
   dryRun: boolean;
   name: string;
-  clientId: string;
+  /** Not in the answer of `policy`, which writes a folder's settings and not the profile. */
+  clientId?: string;
   created?: boolean;
+  conflicts?: string[];
   plan: Plan;
   result: WriteResult | null;
   profile?: LaunchProfileRow | null;

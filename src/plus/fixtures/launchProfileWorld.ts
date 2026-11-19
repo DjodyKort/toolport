@@ -112,6 +112,13 @@ export function createLaunchProfileWorld(
     return { ok: true, data };
   }
 
+  /** The answer of `policy`: the profile's name and the folder's settings, no client id. */
+  function folderAnswer(reply: CtlReply): CtlReply {
+    const data = { ...(reply.data as LaunchProfileWriteData), conflicts: [] };
+    delete data.clientId;
+    return { ok: true, data };
+  }
+
   function flag(argv: string[], name: string) {
     const at = argv.indexOf(name);
     return at >= 0 ? (argv[at + 1] ?? null) : null;
@@ -187,13 +194,15 @@ export function createLaunchProfileWorld(
         if (!existing) return fail("not_found", `no launch profile called ${operand}`);
         const cwd = flag(argv, "--cwd") ?? "";
         const keys = (options.directLeftOut ?? []).map((serverName) => ({ serverName }));
-        return answer(
-          operand,
-          dryRun,
-          `Keep ${keys.length} direct entries out of ${cwd}`,
-          "deniedMcpServers in .claude/settings.local.json",
-          `toolportctl context launch-profile add ${operand} --deny-direct off`,
-          { keys, cwd, denyDirect: existing.denyDirect },
+        return folderAnswer(
+          answer(
+            operand,
+            dryRun,
+            `Keep ${keys.length} direct entries out of ${cwd}`,
+            "deniedMcpServers in .claude/settings.local.json",
+            `toolportctl context launch-profile add ${operand} --deny-direct off`,
+            { keys, cwd, denyDirect: existing.denyDirect },
+          ),
         );
       }
       return fail("usage", `unknown launch-profile command ${verb}`);

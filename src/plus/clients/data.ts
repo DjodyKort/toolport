@@ -31,9 +31,11 @@ export interface PlanStep {
   detail: string;
   path?: string;
   diff?: { before: string; after: string };
+  keys?: string[];
 }
 
 export interface DirectPlan {
+  effects?: Record<string, unknown>;
   summary: string;
   steps: PlanStep[];
   warnings: string[];
