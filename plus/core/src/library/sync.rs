@@ -262,13 +262,51 @@ pub fn pull(repo: &Path, dry_run: bool) -> Result<Value, OpError> {
 
 static REPORTS: AtomicUsize = AtomicUsize::new(0);
 
+fn gitleaks_bin() -> String {
+    pinned_gitleaks()
+        .or_else(|| std::env::var("TOOLPORT_GITLEAKS_BIN").ok())
+        .unwrap_or_else(|| "gitleaks".into())
+}
+
+#[cfg(not(test))]
+fn pinned_gitleaks() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static PINNED_GITLEAKS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+// The process environment is shared by every test thread, so a test names its gitleaks here.
+#[cfg(test)]
+fn pinned_gitleaks() -> Option<String> {
+    PINNED_GITLEAKS.with(|bin| bin.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) struct PinnedGitleaks(Option<String>);
+
+/// Runs gitleaks as `bin` on this thread until the guard drops.
+#[cfg(test)]
+pub(super) fn pin_gitleaks(bin: &str) -> PinnedGitleaks {
+    PinnedGitleaks(PINNED_GITLEAKS.with(|pinned| pinned.borrow_mut().replace(bin.to_string())))
+}
+
+#[cfg(test)]
+impl Drop for PinnedGitleaks {
+    fn drop(&mut self) {
+        PINNED_GITLEAKS.with(|pinned| *pinned.borrow_mut() = self.0.take());
+    }
+}
+
 enum Mode<'a> {
     Worktree,
     Commits(&'a str),
 }
 
 fn gitleaks(repo: &Path, mode: Mode) -> Result<Vec<Finding>, String> {
-    let bin = std::env::var("TOOLPORT_GITLEAKS_BIN").unwrap_or_else(|_| "gitleaks".into());
+    let bin = gitleaks_bin();
     let report = std::env::temp_dir().join(format!(
         "toolport-gitleaks-{}-{}.json",
         std::process::id(),

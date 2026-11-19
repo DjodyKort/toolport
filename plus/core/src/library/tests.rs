@@ -36,6 +36,22 @@ fn skill(name: &str) -> String {
     format!("---\nname: {name}\ndescription: The {name} skill\n---\n# {name}\nBody.\n")
 }
 
+/// The dirs of one test plus a gitleaks that is not installed, so only the built-in scan runs
+/// whatever the developer has on the machine.
+struct Entered {
+    _paths: crate::fsx::PathsGuard,
+    _gitleaks: sync::PinnedGitleaks,
+}
+
+impl Entered {
+    fn new(paths: Paths) -> Self {
+        Self {
+            _paths: enter(paths),
+            _gitleaks: sync::pin_gitleaks("/nonexistent/gitleaks"),
+        }
+    }
+}
+
 struct World {
     base: PathBuf,
     home: PathBuf,
@@ -81,8 +97,8 @@ impl World {
         }
     }
 
-    fn enter(&self) -> crate::fsx::PathsGuard {
-        enter(Paths {
+    fn enter(&self) -> Entered {
+        Entered::new(Paths {
             home: Some(self.home.clone()),
             data_dir: None,
         })
@@ -200,7 +216,6 @@ fn a_diverged_clone_is_refused_and_left_alone() {
 #[test]
 fn a_secret_in_a_commit_or_the_working_tree_makes_push_refuse() {
     let world = World::new("secret");
-    std::env::set_var("TOOLPORT_GITLEAKS_BIN", "/nonexistent/gitleaks");
     let _paths = world.enter();
     put(
         world.lib.join("skills/leaky/SKILL.md"),
@@ -224,7 +239,6 @@ fn a_secret_in_a_commit_or_the_working_tree_makes_push_refuse() {
 #[test]
 fn a_clean_push_commits_pending_files_and_sends_them() {
     let world = World::new("push");
-    std::env::set_var("TOOLPORT_GITLEAKS_BIN", "/nonexistent/gitleaks");
     let _paths = world.enter();
     put(world.lib.join("skills/extra/SKILL.md"), &skill("extra"));
     let data = sync::push(&world.lib, Some("Add extra"), false).unwrap();
@@ -280,8 +294,8 @@ impl Fresh {
         }
     }
 
-    fn enter(&self) -> crate::fsx::PathsGuard {
-        enter(Paths {
+    fn enter(&self) -> Entered {
+        Entered::new(Paths {
             home: Some(self.home.clone()),
             data_dir: Some(self.data.clone()),
         })
@@ -373,7 +387,6 @@ fn remote_add_gives_a_library_without_a_remote_its_origin_once() {
 #[test]
 fn commit_scans_the_uncommitted_work_and_names_a_finding_by_rule_file_and_line() {
     let world = World::new("commit");
-    std::env::set_var("TOOLPORT_GITLEAKS_BIN", "/nonexistent/gitleaks");
     let _paths = world.enter();
     identity(&world.lib);
     let clean = connect::commit(&world.lib, "Nothing here", false).unwrap();
@@ -399,7 +412,6 @@ fn commit_scans_the_uncommitted_work_and_names_a_finding_by_rule_file_and_line()
 #[test]
 fn commit_commits_everything_with_the_message_and_does_not_push() {
     let world = World::new("commit-clean");
-    std::env::set_var("TOOLPORT_GITLEAKS_BIN", "/nonexistent/gitleaks");
     let _paths = world.enter();
     identity(&world.lib);
     put(world.lib.join("skills/extra/SKILL.md"), &skill("extra"));
@@ -417,7 +429,6 @@ fn commit_commits_everything_with_the_message_and_does_not_push() {
 #[test]
 fn the_first_push_to_an_empty_remote_sets_the_upstream_and_sends_the_history() {
     let world = Fresh::new("first-push");
-    std::env::set_var("TOOLPORT_GITLEAKS_BIN", "/nonexistent/gitleaks");
     let _paths = world.enter();
     let lib = world.home.join("library");
     std::fs::create_dir_all(&lib).unwrap();
