@@ -49,9 +49,21 @@ pub fn write(path: &Path, text: &str) -> Result<(), OpError> {
         .map_err(|e| OpError::failed("write", format!("cannot write {}: {e}", path.display())))
 }
 
-/// An exclusive advisory lock on `path`, released when the returned file is dropped or the
+/// A lock taken with [`lock`]; dropping it releases the lock.
+pub struct LockGuard(File);
+
+impl Drop for LockGuard {
+    // Closing the file would keep the lock for as long as a concurrently forked child still holds
+    // a copy of the descriptor, until that child execs: a zero-wait `lock` right after a drop then
+    // fails. An explicit unlock releases it for every copy.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// An exclusive advisory lock on `path`, released when the returned guard is dropped or the
 /// holder dies. Waits up to `wait`; `None` when it could not be taken in time.
-pub fn lock(path: &Path, wait: Duration) -> Option<File> {
+pub fn lock(path: &Path, wait: Duration) -> Option<LockGuard> {
     fs::create_dir_all(path.parent()?).ok()?;
     let file = OpenOptions::new()
         .create(true)
@@ -62,7 +74,7 @@ pub fn lock(path: &Path, wait: Duration) -> Option<File> {
     let end = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Some(LockGuard(file)),
             Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => return None,
         }
@@ -417,4 +429,21 @@ pub fn raise_attention(base: &Path, record: AttentionRecord) -> Result<bool, OpE
 
 pub fn clear_attention(base: &Path, task: &str) -> Result<(), OpError> {
     edit_attention(base, |items| items.retain(|r| r.task != task))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn test01_dropping_the_guard_frees_the_lock_while_a_forked_copy_of_the_file_lives() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("probe.lock");
+        let guard = lock(&path, Duration::ZERO).unwrap();
+        let forked_copy = guard.0.try_clone().unwrap();
+        assert!(lock(&path, Duration::ZERO).is_none());
+        drop(guard);
+        assert!(lock(&path, Duration::ZERO).is_some());
+        drop(forked_copy);
+    }
 }

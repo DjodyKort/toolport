@@ -105,7 +105,7 @@ impl Store {
         self.dir.join(DAILY_FILE)
     }
 
-    fn lock(&self) -> Option<fs::File> {
+    fn lock(&self) -> Option<crate::tasks::store::LockGuard> {
         crate::tasks::store::lock(&self.dir.join(LOCK_FILE), LOCK_WAIT)
     }
 
