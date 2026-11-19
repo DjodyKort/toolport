@@ -6,6 +6,17 @@ use super::hooks_verify::{verify, Options};
 use super::ledger::now_ms;
 use std::time::Duration;
 
+/// Far above a normal run (milliseconds); it only bounds a hook that hangs. The tests that do not
+/// test the timeout must not depend on how fast the machine starts a shell.
+const CEILING: Duration = Duration::from_secs(120);
+
+fn options() -> Options {
+    Options {
+        timeout: CEILING,
+        path_prepend: None,
+    }
+}
+
 const REWRITE: &str = r#"cat >/dev/null; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"rtk git status"}}}'"#;
 const BLOCK_REPEAT: &str =
     r#"cat >/dev/null; if [ -e seen ]; then echo '{"decision":"block"}'; fi; touch seen"#;
@@ -34,7 +45,7 @@ fn row<'a>(data: &'a serde_json::Value, provider: &str) -> &'a serde_json::Value
 #[test]
 fn test01_both_hooks_pass_with_a_rewrite_and_a_blocked_repeat_read() {
     let w = with_hooks(REWRITE, BLOCK_REPEAT);
-    let data = verify(&w.host, &w.paths, None, &Options::default()).unwrap();
+    let data = verify(&w.host, &w.paths, None, &options()).unwrap();
     assert_eq!(
         (data["passed"].clone(), data["failed"].clone()),
         (2.into(), 0.into())
@@ -54,7 +65,7 @@ fn test01_both_hooks_pass_with_a_rewrite_and_a_blocked_repeat_read() {
 #[test]
 fn test02_a_hook_that_answers_nothing_or_no_rewrite_fails_with_the_reason() {
     let silent = with_hooks("cat >/dev/null", "cat >/dev/null");
-    let data = verify(&silent.host, &silent.paths, None, &Options::default()).unwrap();
+    let data = verify(&silent.host, &silent.paths, None, &options()).unwrap();
     assert_eq!(data["failed"], 2);
     assert!(row(&data, "rtk")["reason"]
         .as_str()
@@ -68,7 +79,7 @@ fn test02_a_hook_that_answers_nothing_or_no_rewrite_fails_with_the_reason() {
         r#"cat >/dev/null; echo '{"hookSpecificOutput":{"updatedInput":{"command":"git status"}}}'"#,
         BLOCK_REPEAT,
     );
-    let data = verify(&same.host, &same.paths, Some("rtk"), &Options::default()).unwrap();
+    let data = verify(&same.host, &same.paths, Some("rtk"), &options()).unwrap();
     assert!(row(&data, "rtk")["reason"]
         .as_str()
         .unwrap()
@@ -78,7 +89,7 @@ fn test02_a_hook_that_answers_nothing_or_no_rewrite_fails_with_the_reason() {
 #[test]
 fn test03_one_hook_can_be_verified_alone_and_a_missing_entry_is_skipped() {
     let w = world(settings_with(&[("Write", "echo unrelated")]));
-    let data = verify(&w.host, &w.paths, Some("rtk"), &Options::default()).unwrap();
+    let data = verify(&w.host, &w.paths, Some("rtk"), &options()).unwrap();
     assert_eq!(data["rows"].as_array().unwrap().len(), 1);
     assert_eq!(row(&data, "rtk")["status"], "skipped");
     assert_eq!(
@@ -93,14 +104,17 @@ fn test03_one_hook_can_be_verified_alone_and_a_missing_entry_is_skipped() {
 
 #[test]
 fn test04_a_hook_that_does_not_finish_in_time_is_stopped_and_fails() {
-    let w = with_hooks("exec sleep 5", BLOCK_REPEAT);
+    let w = with_hooks("exec sleep 300", BLOCK_REPEAT);
     let options = Options {
         timeout: Duration::from_millis(200),
         path_prepend: None,
     };
     let started = std::time::Instant::now();
     let data = verify(&w.host, &w.paths, Some("rtk"), &options).unwrap();
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(
+        started.elapsed() < Duration::from_secs(120),
+        "the hook was waited for"
+    );
     assert!(row(&data, "rtk")["reason"]
         .as_str()
         .unwrap()
@@ -110,7 +124,7 @@ fn test04_a_hook_that_does_not_finish_in_time_is_stopped_and_fails() {
 #[test]
 fn test05_a_command_the_shell_cannot_find_fails_as_not_found() {
     let w = world(settings_with(&[("Bash", "/no/such/rtk-hook")]));
-    let data = verify(&w.host, &w.paths, Some("rtk"), &Options::default()).unwrap();
+    let data = verify(&w.host, &w.paths, Some("rtk"), &options()).unwrap();
     let rtk = row(&data, "rtk");
     assert_eq!(rtk["status"], "fail");
     assert!(
@@ -131,7 +145,7 @@ fn test06_a_wrapped_entry_runs_through_its_wrapper_and_counts_nothing() {
     script(&bin, "toolportctl", r#"shift 4; exec "$@""#);
     let options = Options {
         path_prepend: Some(bin),
-        ..Options::default()
+        ..options()
     };
     set_paused(&w.paths, true, None, now_ms()).unwrap();
     let data = verify(&w.host, &w.paths, None, &options).unwrap();
@@ -160,7 +174,7 @@ fn test07_the_hook_runs_in_a_temporary_directory_that_is_removed_afterwards() {
         settings_with(&[("Bash", rtk.to_str().unwrap())]).to_string(),
     )
     .unwrap();
-    verify(&w.host, &w.paths, Some("rtk"), &Options::default()).unwrap();
+    verify(&w.host, &w.paths, Some("rtk"), &options()).unwrap();
     let ran_in = std::fs::read_to_string(&record).unwrap();
     assert!(ran_in.contains("toolport-verify-"), "{ran_in}");
     assert!(!std::path::Path::new(ran_in.trim()).exists());
