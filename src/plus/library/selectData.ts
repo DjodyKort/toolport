@@ -92,8 +92,21 @@ export interface HookText {
   was: string | null;
 }
 
+/** A key the plan writes into a Claude Code settings file. */
+export interface SelectChange {
+  action: string;
+  key: string;
+  path: string;
+  scope: string;
+}
+
 export interface SelectPlanData {
   source: string;
+  id?: string;
+  scope?: string;
+  cwd?: string | null;
+  changes?: SelectChange[];
+  warnings?: string[];
   slice: string;
   planHash: string;
   waiting: boolean;
@@ -110,10 +123,16 @@ export interface SelectPlanData {
   policy: SelectPolicy;
   offer: SelectOffer | null;
   plan: WritePlan;
-  result: { applied: boolean; changed: string[]; undo?: string } | null;
+  result: {
+    applied: boolean;
+    backups?: string[];
+    changed: string[];
+    undo?: string;
+  } | null;
 }
 
 export interface SelectCheckData {
+  applied?: boolean;
   checkedAt: string;
   waiting: number;
   sources: Array<{ source: string; history?: SelectHistory }>;

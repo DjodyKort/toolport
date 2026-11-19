@@ -332,12 +332,15 @@ export function createRepoWorld(
             ok: true,
             data: {
               plan: {
-                server: server.name,
-                id: server.id,
-                from: applied.to,
-                to: applied.from,
+                blocked: null,
+                branch: repo.branch,
                 build: applied.build,
+                from: applied.to,
+                id: server.id,
                 refusal: null,
+                root: repo.root,
+                server: server.name,
+                to: applied.from,
               },
             },
           };

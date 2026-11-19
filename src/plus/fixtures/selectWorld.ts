@@ -190,6 +190,19 @@ export function createSelectWorld(scenario: SelectScenario | undefined) {
       .map((id): RuleRow => ({ id, name: id, action: "remove", path: `rules/${id}` })),
   ];
 
+  const SETTINGS = "/Users/example/.claude/settings.json";
+  const change = (action: string, key: string) => ({
+    action,
+    key,
+    path: SETTINGS,
+    scope: "user",
+  });
+  const changesOf = (disableWhole: boolean) => [
+    change("declare", "extraKnownMarketplaces.toolport-selections"),
+    change("enable", `enabledPlugins.${SLICE}`),
+    ...(disableWhole ? [change("disable", `enabledPlugins.${WHOLE}`)] : []),
+  ];
+
   function planData(switchWhole: boolean): SelectPlanData {
     const up = upstream();
     const added = items.filter((i) => wanted(i) && !i.inSlice && i.kind !== "rule");
@@ -253,6 +266,10 @@ export function createSelectWorld(scenario: SelectScenario | undefined) {
     const latest = moved ? NEW_REF : (pinned ?? OLD_REF);
     return {
       source: SELECT_SOURCE,
+      id: SELECT_SOURCE,
+      scope: "user",
+      cwd: null,
+      changes: changesOf(switchWhole && whole),
       slice: SLICE,
       planHash: hash(JSON.stringify([diffs, latest, switchWhole && whole, rules])),
       waiting:
@@ -312,6 +329,7 @@ export function createSelectWorld(scenario: SelectScenario | undefined) {
   function checkHistory(): CtlReply {
     historyState = rewrittenScene ? "rewritten" : "intact";
     const data: SelectCheckData = {
+      applied: false,
       checkedAt: "2026-11-18T10:00:00Z",
       waiting: moved ? 1 : 0,
       sources: [{ source: SELECT_SOURCE, history: history() }],
@@ -477,7 +495,13 @@ export function createSelectWorld(scenario: SelectScenario | undefined) {
       ...plan,
       dryRun: false,
       waiting: false,
-      result: { applied: true, changed: [...written, `enabledPlugins.${SLICE}`] },
+      warnings: [],
+      result: {
+        applied: true,
+        backups: [],
+        changed: [...written, `enabledPlugins.${SLICE}`],
+        undo: `toolportctl library select undo ${SELECT_SOURCE}`,
+      },
     });
   }
 
@@ -490,15 +514,26 @@ export function createSelectWorld(scenario: SelectScenario | undefined) {
     foreign = journal.foreign;
     journal = null;
     return ok({
-      source: SELECT_SOURCE,
+      changes: [],
+      conflicts: [],
+      cwd: null,
+      dryRun: false,
+      id: SELECT_SOURCE,
       plan: {
-        summary: "Restore the selection",
+        summary: `Restore the selection of ${SELECT_SOURCE} from before the last apply`,
         steps: [],
         warnings: [],
-        undo: "",
+        undo: `toolportctl library select plan ${SELECT_SOURCE}`,
         effects: {},
       },
-      result: { applied: true, changed: [] },
+      result: {
+        applied: true,
+        backups: [],
+        changed: [],
+        undo: `toolportctl library select plan ${SELECT_SOURCE}`,
+      },
+      scope: "user",
+      source: SELECT_SOURCE,
     });
   }
 
