@@ -1,0 +1,17 @@
+{
+  "argv": ["attention", "notify", "--test"],
+  "envelope": {
+    "command": "attention notify",
+    "data": {
+      "permission": "unknown",
+      "sent": false
+    },
+    "error": {
+      "code": "notify_failed",
+      "message": "the platform refused the toast"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

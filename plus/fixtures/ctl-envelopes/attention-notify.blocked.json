@@ -1,0 +1,17 @@
+{
+  "argv": ["attention", "notify", "--test"],
+  "envelope": {
+    "command": "attention notify",
+    "data": {
+      "permission": "blocked",
+      "sent": false
+    },
+    "error": {
+      "code": "notifications_blocked",
+      "message": "the system blocks notifications from Toolport+; allow them in System Settings > Notifications > Toolport+"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

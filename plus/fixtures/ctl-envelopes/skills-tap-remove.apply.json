@@ -1,0 +1,16 @@
+{
+  "argv": ["skills", "tap", "remove", "plugins"],
+  "envelope": {
+    "command": "skills tap remove",
+    "data": {
+      "dryRun": false,
+      "hadClone": true,
+      "name": "plugins",
+      "path": "<WORLD>/data/taps/plugins",
+      "removed": true
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

@@ -1,0 +1,16 @@
+{
+  "argv": ["attention", "notify", "--test"],
+  "envelope": {
+    "command": "attention notify",
+    "data": {
+      "channel": "system",
+      "confirmed": false,
+      "note": "Handed to the system. This platform does not tell Toolport+ whether notifications are allowed; if nothing appeared, check System Settings > Notifications > Toolport+",
+      "permission": "unknown",
+      "sent": true
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

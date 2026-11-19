@@ -50,6 +50,9 @@ struct Step {
     /// browser, and nothing is allowed to find a real one on `PATH`.
     browser: bool,
     env: &'static [(&'static str, &'static str)],
+    /// The step asks the running app something: the run plays the app and writes this answer
+    /// (without its `id`) for the request the command leaves in the data dir.
+    app_answer: Option<&'static str>,
 }
 
 /// A step that must leave the world as it was: a read or a `--dry-run`.
@@ -65,6 +68,7 @@ const fn read(label: &'static str, argv: &'static [&'static str]) -> Step {
         hook: None,
         browser: false,
         env: &[],
+        app_answer: None,
     }
 }
 
@@ -124,6 +128,13 @@ impl Step {
         Self { env, ..self }
     }
 
+    const fn app_answers(self, answer: &'static str) -> Self {
+        Self {
+            app_answer: Some(answer),
+            ..self
+        }
+    }
+
     const fn stdin(self, stdin: &'static str) -> Self {
         Self {
             stdin: Some(stdin),
@@ -140,6 +151,11 @@ struct Case {
 const fn case(id: &'static str, steps: &'static [Step]) -> Case {
     Case { id, steps }
 }
+
+const NOTIFY_BLOCKED: &str = r#"{"permission": "blocked", "code": "notifications_blocked", "error": "the system blocks notifications from Toolport+; allow them in System Settings > Notifications > Toolport+"}"#;
+const NOTIFY_FAILED: &str = r#"{"permission": "unknown", "code": "notify_failed", "error": "the platform refused the toast"}"#;
+const SETTINGS_FAILED: &str =
+    r#"{"permission": "allowed", "error": "no settings pane on this platform"}"#;
 
 fn gateway_without_the_seam(world: &World) {
     world.stub_gateway(b"an upstream gateway, built without the fork seam");
@@ -516,6 +532,27 @@ const CASES: &[Case] = &[
                 "no_app_settings",
                 &["attention", "notify", "--open-settings"],
             )
+            .exit(1),
+            apply("sent_unknown", &["attention", "notify", "--test"])
+                .app_answers(r#"{"permission": "unknown", "error": null}"#),
+            apply("sent_allowed", &["attention", "notify", "--test"])
+                .app_answers(r#"{"permission": "allowed", "error": null}"#),
+            apply("blocked", &["attention", "notify", "--test"])
+                .app_answers(NOTIFY_BLOCKED)
+                .exit(1),
+            apply("not_shown", &["attention", "notify", "--test"])
+                .app_answers(NOTIFY_FAILED)
+                .exit(1),
+            apply(
+                "settings_opened",
+                &["attention", "notify", "--open-settings"],
+            )
+            .app_answers(r#"{"permission": "allowed", "error": null}"#),
+            apply(
+                "settings_not_opened",
+                &["attention", "notify", "--open-settings"],
+            )
+            .app_answers(SETTINGS_FAILED)
             .exit(1),
         ],
     ),
@@ -2943,6 +2980,17 @@ const CASES: &[Case] = &[
                 "off",
                 &["plugins", "off", "ecc@ecc", "--cwd", "{home}/proj"],
             ),
+            read(
+                "preview",
+                &[
+                    "plugins",
+                    "on",
+                    "ecc@ecc",
+                    "--cwd",
+                    "{home}/proj",
+                    "--dry-run",
+                ],
+            ),
             apply("on", &["plugins", "on", "ecc@ecc", "--cwd", "{home}/proj"]),
             usage("usage", &["plugins", "on"]),
         ],
@@ -3196,6 +3244,11 @@ const CASES: &[Case] = &[
                 ],
             ),
             read("unknown", &["sessions", "restore", "archive-nope"]).exit(1),
+            read(
+                "preview",
+                &["sessions", "restore", "{archive}", "--dry-run"],
+            ),
+            apply("apply", &["sessions", "restore", "{archive}"]),
             usage("usage", &["sessions", "restore"]),
         ],
     ),
@@ -4109,13 +4162,56 @@ const CASES: &[Case] = &[
     ),
     case(
         "skills tap add",
-        &[usage("usage", &["skills", "tap", "add"])],
+        &[
+            hook("repos", taps_world::both),
+            read(
+                "preview",
+                &[
+                    "skills",
+                    "tap",
+                    "add",
+                    "{base}/plugin-src",
+                    "--name",
+                    "plugins",
+                    "--dry-run",
+                ],
+            ),
+            apply(
+                "apply",
+                &[
+                    "skills",
+                    "tap",
+                    "add",
+                    "{base}/plugin-src",
+                    "--name",
+                    "plugins",
+                ],
+            ),
+            usage("usage", &["skills", "tap", "add"]),
+        ],
     ),
     case("skills tap ls", &[read("", &["skills", "tap", "ls"])]),
     case(
         "skills tap remove",
         &[
             apply("unknown", &["skills", "tap", "remove", "local"]).exit(1),
+            hook("repos", taps_world::both),
+            setup(
+                "setup",
+                &[
+                    "skills",
+                    "tap",
+                    "add",
+                    "{base}/plugin-src",
+                    "--name",
+                    "plugins",
+                ],
+            ),
+            read(
+                "preview",
+                &["skills", "tap", "remove", "plugins", "--dry-run"],
+            ),
+            apply("apply", &["skills", "tap", "remove", "plugins"]),
             usage("usage", &["skills", "tap", "remove"]),
         ],
     ),
@@ -5105,7 +5201,13 @@ const CASES: &[Case] = &[
         "compression presets",
         &[read("", &["compression", "presets"])],
     ),
-    case("compression pin", &[read("", &["compression", "pin"])]),
+    case(
+        "compression pin",
+        &[
+            read("", &["compression", "pin"]),
+            read("dry-run", &["compression", "pin", "--dry-run"]),
+        ],
+    ),
     case("compression env", &[read("", &["compression", "env"])]),
     case(
         "compression doctor",
@@ -5388,7 +5490,51 @@ fn tamper_with_installed_skill(world: &World) {
     std::fs::write(skill, "edited by hand\n").unwrap();
 }
 
+/// Plays the Toolport+ app for `attention notify`: waits for the request the command leaves in
+/// the data dir, takes it, and writes `answer` for it with the request's id.
+fn play_the_app(world: &World, answer: &'static str) -> std::thread::JoinHandle<()> {
+    let dir = world.data.join("plus");
+    std::thread::spawn(move || {
+        let request = dir.join("attention-test-toast.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let asked = std::fs::read_to_string(&request)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(asked) = asked {
+                std::fs::remove_file(&request).unwrap();
+                let mut reply: Value = serde_json::from_str(answer).unwrap();
+                reply["id"] = asked["id"].clone();
+                let target = dir.join("attention-test-toast-answer.json");
+                let partial = dir.join("attention-test-toast-answer.tmp");
+                std::fs::write(&partial, reply.to_string()).unwrap();
+                std::fs::rename(partial, target).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the command never asked the app");
+    })
+}
+
+/// The id Toolport gave the one archived session set in this world; it carries a clock stamp.
+fn archived_sessions(world: &World) -> String {
+    let dir = world.data.join("plus/memory/archive");
+    let mut ids: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("no archive at {}: {e}", dir.display()))
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "one archived entry expected, got {ids:?}");
+    ids.remove(0)
+}
+
 fn expand(world: &World, word: &str) -> String {
+    let word = if word.contains("{archive}") {
+        word.replace("{archive}", &archived_sessions(world))
+    } else {
+        word.to_string()
+    };
     word.replace("{home}", &world.path(&world.home))
         .replace("{data}", &world.path(&world.data))
         .replace("{base}", &world.path(&world.base))
@@ -5518,7 +5664,11 @@ fn run_case(case: &Case) {
         }
         let argv: Vec<String> = step.argv.iter().map(|w| expand(&world, w)).collect();
         let before = world.snapshot();
+        let app = step.app_answer.map(|answer| play_the_app(&world, answer));
         let run = run_ctl_as(&world, &argv, step.stdin, step.browser, step.env);
+        if let Some(app) = app {
+            app.join().expect("the app stand-in answered");
+        }
         let name = format!("{} {}", case.id, step.label);
 
         assert_eq!(
@@ -5704,21 +5854,234 @@ fn the_registry_lists_tools_and_commands_in_table_order() {
     assert_eq!(next, heads.len(), "every command row is listed once");
 }
 
+/// Commands whose golden steps are all usage errors: what they need is not in a scratch world.
+/// Each reason says what runs them for real. Any other command needs a golden step that is not a
+/// usage error.
+const USAGE_ONLY: &[(&str, &str)] = &[
+    (
+        "catalog sync",
+        "fetches the whole MCP Registry over the network; `plus/core/src/catalog_index/tests.rs` syncs from a scripted registry",
+    ),
+    (
+        "compression hook",
+        "runs as Claude Code's hook with the payload on stdin and exits with the wrapped command's code; `plus/core/src/compression/hooks_pause_tests.rs` runs the wrapper",
+    ),
+];
+
+fn starts_with_words(argv: &[&str], id: &str) -> bool {
+    let words: Vec<&str> = id.split(' ').collect();
+    argv.len() >= words.len() && argv[..words.len()] == words[..]
+}
+
+fn is_usage_error(envelope: &Value) -> bool {
+    envelope["error"]["code"] == "usage"
+}
+
+/// The commands with a golden step that ran the command itself: not a hook and not the parser
+/// refusing the argv.
+fn commands_with_a_real_step() -> BTreeSet<&'static str> {
+    CASES
+        .iter()
+        .filter(|case| {
+            case.steps.iter().any(|step| {
+                step.golden
+                    && step.hook.is_none()
+                    && starts_with_words(step.argv, case.id)
+                    && (stem(case, step) == "commands"
+                        || golden::read(&stem(case, step))
+                            .is_some_and(|value| !is_usage_error(&value["envelope"])))
+            })
+        })
+        .map(|case| case.id)
+        .collect()
+}
+
 #[test]
 fn contract_coverage() {
     let ids = command_ids();
     let with_case: BTreeSet<&str> = CASES.iter().map(|case| case.id).collect();
+    let real = commands_with_a_real_step();
+    let usage_only: BTreeSet<&str> = USAGE_ONLY.iter().map(|(id, _)| *id).collect();
     let missing: Vec<&String> = ids
         .iter()
         .filter(|id| !with_case.contains(id.as_str()))
         .collect();
+    let only_usage: Vec<&String> = ids
+        .iter()
+        .filter(|id| with_case.contains(id.as_str()))
+        .filter(|id| !real.contains(id.as_str()) && !usage_only.contains(id.as_str()))
+        .collect();
     eprintln!(
-        "ctl contract: {} commands, {} with a golden case, {} uncovered",
+        "ctl contract: {} commands, {} with a golden step that ran them, {} usage-only, {} uncovered",
         ids.len(),
-        ids.len() - missing.len(),
-        missing.len()
+        real.len(),
+        usage_only.len(),
+        missing.len() + only_usage.len()
     );
     assert!(missing.is_empty(), "no golden envelope for: {missing:?}");
+    assert!(
+        only_usage.is_empty(),
+        "only usage-error goldens for: {only_usage:?}; add a step that runs them, or list them \
+         in USAGE_ONLY with the reason"
+    );
+    for (id, _) in USAGE_ONLY {
+        assert!(
+            ids.iter().any(|known| known == id),
+            "USAGE_ONLY lists unknown `{id}`"
+        );
+        assert!(
+            !real.contains(id),
+            "`{id}` has a golden step that runs it: remove it from USAGE_ONLY"
+        );
+    }
+}
+
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const PREVIEW_FLAGS: &[&str] = &["--dry-run", "--plan", "--refresh", "--apply"];
+
+/// What is wrong with the files and goldens a reason names in backticks: a Rust file is a path
+/// from the repository root, a golden is a file stem of `plus/fixtures/ctl-envelopes`. A reason
+/// that speaks of goldens or tests must name one, and a golden it names must be one of the
+/// command's own that ran it, with every preview flag the reason mentions.
+fn citation_problems(id: &str, reason: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let is_stem = |word: &&str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c))
+    };
+    let cited: Vec<&str> = reason
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| word.ends_with(".rs") || is_stem(word))
+        .collect();
+    let (files, stems): (Vec<&str>, Vec<&str>) = cited.iter().partition(|c| c.ends_with(".rs"));
+    for file in &files {
+        if !std::path::Path::new(REPO_ROOT).join(file).is_file() {
+            problems.push(format!("`{file}` is not a file"));
+        }
+    }
+    let mut argvs: Vec<Vec<String>> = Vec::new();
+    for stem in &stems {
+        let Some(value) = golden::read(stem) else {
+            problems.push(format!("golden `{stem}` does not exist"));
+            continue;
+        };
+        let argv: Vec<String> = value["argv"]
+            .as_array()
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if !starts_with_words(&refs, id) {
+            problems.push(format!("golden `{stem}` is not a run of `{id}`"));
+        } else if is_usage_error(&value["envelope"]) {
+            problems.push(format!("golden `{stem}` is only a usage error"));
+        }
+        argvs.push(argv);
+    }
+    let prose = reason
+        .split('`')
+        .step_by(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if prose.contains("golden") && stems.is_empty() {
+        problems.push("speaks of a golden and names none".into());
+    }
+    if prose.contains("test") && cited.is_empty() {
+        problems.push("speaks of tests and names none".into());
+    }
+    for flag in PREVIEW_FLAGS.iter().filter(|flag| prose.contains(*flag)) {
+        if cited.is_empty() {
+            problems.push(format!("mentions {flag} and names nothing that runs it"));
+        } else if files.is_empty() && !argvs.iter().any(|argv| argv.iter().any(|w| w == flag)) {
+            problems.push(format!("mentions {flag}, but no golden it names passes it"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn a_skip_reason_names_only_goldens_and_files_that_exist_and_say_what_it_claims() {
+    let mut failures = Vec::new();
+    for row in rows() {
+        if let Smoke::Skip(reason) = row.smoke {
+            for problem in citation_problems(row.id, reason) {
+                failures.push(format!("{}: {problem} (\"{reason}\")", row.id));
+            }
+        }
+    }
+    for (id, reason) in USAGE_ONLY.iter().chain(PREVIEWED_ELSEWHERE) {
+        for problem in citation_problems(id, reason) {
+            failures.push(format!("{id}: {problem} (\"{reason}\")"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Commands that preview without a golden of this contract doing it, with what does.
+const PREVIEWED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "setup undo",
+        "reverses a restore run, which a scratch world only has after an apply that needs the plan id its preview prints; `plus/core/src/setup/restore_tests.rs` tests the dry run of an undo",
+    ),
+    (
+        "sync undo",
+        "hands its dry run to the same undo as `setup undo`, whose dry run `plus/core/src/setup/restore_tests.rs` tests",
+    ),
+    (
+        "compression presets",
+        "`--refresh --dry-run` compares against the engine's own presets, which a scratch world has no engine for; `plus/core/src/ctl/compression_cfg_tests.rs` runs it against a stub engine",
+    ),
+];
+
+#[test]
+fn every_previewing_command_has_a_golden_that_previews() {
+    let goldens: Vec<(Vec<String>, Value)> = golden::json_files(&golden::root())
+        .into_iter()
+        .filter(|path| !path.to_string_lossy().ends_with(".macos.json"))
+        .filter(|path| path.parent() == Some(golden::root().as_path()))
+        .filter_map(|path| {
+            let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+            let argv = value["argv"]
+                .as_array()?
+                .iter()
+                .filter_map(|w| w.as_str().map(String::from))
+                .collect();
+            Some((argv, value["envelope"].clone()))
+        })
+        .collect();
+    let elsewhere: BTreeSet<&str> = PREVIEWED_ELSEWHERE.iter().map(|(id, _)| *id).collect();
+    let mut without = Vec::new();
+    for command in registry()["commands"].as_array().unwrap() {
+        let (Some(id), Some(flag)) = (command["id"].as_str(), command["preview"]["flag"].as_str())
+        else {
+            continue;
+        };
+        let by_flag = command["preview"]["mode"] == "flag";
+        let previews = goldens.iter().any(|(argv, envelope)| {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            starts_with_words(&refs, id)
+                && !is_usage_error(envelope)
+                && envelope["ok"] == true
+                && argv.iter().any(|word| word == flag) == by_flag
+        });
+        if !previews && !elsewhere.contains(id) {
+            without.push(id.to_string());
+        }
+    }
+    assert!(
+        without.is_empty(),
+        "no golden that previews (and succeeds) for: {without:?}; add one, or list the command in \
+         PREVIEWED_ELSEWHERE with what covers it"
+    );
 }
 
 #[test]

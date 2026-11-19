@@ -1,0 +1,17 @@
+{
+  "argv": ["attention", "notify", "--open-settings"],
+  "envelope": {
+    "command": "attention notify",
+    "data": {
+      "permission": "allowed",
+      "sent": false
+    },
+    "error": {
+      "code": "open_settings_failed",
+      "message": "no settings pane on this platform"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

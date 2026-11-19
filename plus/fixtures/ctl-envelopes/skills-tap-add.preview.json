@@ -1,0 +1,18 @@
+{
+  "argv": ["skills", "tap", "add", "{base}/plugin-src", "--name", "plugins", "--dry-run"],
+  "envelope": {
+    "command": "skills tap add",
+    "data": {
+      "cloned": false,
+      "dryRun": true,
+      "head": null,
+      "name": "plugins",
+      "path": "<WORLD>/data/taps/plugins",
+      "repo": "<WORLD>/plugin-src",
+      "url": "<WORLD>/plugin-src"
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}
