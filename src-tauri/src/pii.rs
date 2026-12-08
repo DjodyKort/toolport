@@ -114,9 +114,19 @@ fn detectors() -> &'static [Detector] {
             // Card before phone/SSN: a 16-digit run would otherwise be carved up by
             // the shorter patterns. Overlap resolution prefers the longer match, and
             // Luhn keeps this from swallowing arbitrary digit strings.
+            //
+            // A card is written as one run or in the issuers' groups (4-4-4-4 with
+            // up to 19 digits, Amex 4-6-5), one separator throughout. A separator
+            // anywhere let ids like `20261207-191945` through, one in ten by Luhn.
             Detector {
                 category: Category::Card,
-                regex: Regex::new(r"\b(?:\d[ \-]?){12,18}\d\b").unwrap(),
+                regex: Regex::new(concat!(
+                    r"\b(?:\d{13,19}",
+                    r"|\d{4}(?: \d{4}){2} \d{1,4}(?: \d{1,3})?",
+                    r"|\d{4}(?:-\d{4}){2}-\d{1,4}(?:-\d{1,3})?",
+                    r"|\d{4} \d{6} \d{4,5}|\d{4}-\d{6}-\d{4,5})\b",
+                ))
+                .unwrap(),
                 valid: luhn_valid,
             },
             Detector {
@@ -753,6 +763,27 @@ mod tests {
             m.rehydrate(SRV, &sentence).text,
             "<ada@example.com>,ada@example.com;end"
         );
+    }
+
+    /// Ids of a date and a time (an ODH job id) passed Luhn one time in ten and
+    /// came back as a card token the caller could not use.
+    #[test]
+    fn a_date_time_id_is_no_card_and_grouped_cards_still_are() {
+        let mut m = map();
+        let id = "job 20261207-191945-e50d";
+        assert!(luhn_valid("20261207191945"));
+        assert_eq!(m.pseudonymize(SRV, id).text, id);
+        for card in [
+            "4111-1111-1111-1111",
+            "4111 1111 1111 1111",
+            "3782 822463 10005",
+        ] {
+            assert_eq!(
+                m.pseudonymize(SRV, card).text.matches("CARD_").count(),
+                1,
+                "{card}"
+            );
+        }
     }
 
     /// A card must not be shredded into a phone number plus loose digits, or
