@@ -19,6 +19,7 @@ vi.mock("@/lib/api", () => ({
     sinceTs: 0,
   }),
   listQuarantined: vi.fn().mockResolvedValue([]),
+  mainWindowVisible: vi.fn().mockResolvedValue(true),
   openDataDir: vi.fn(),
 }));
 vi.mock("@/lib/openUrl", () => ({ openExternal: vi.fn() }));
