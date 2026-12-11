@@ -106,6 +106,11 @@ fn row_of(
                 "nowhere",
                 "No folder matches this layer's folders, so it is deployed nowhere. Fix the pattern or delete the layer.".to_string(),
             )
+        } else if landing.shadowed > 0 {
+            (
+                "shadowed",
+                "A file Toolport did not write has this layer's name in .claude/rules. A sync leaves it alone; rename or remove it to deploy the layer.".to_string(),
+            )
         } else if landing.edited > 0 {
             (
                 "edited",
@@ -130,7 +135,11 @@ fn row_of(
             "kind": "folders",
             "folders": landing.folders,
             "deployed": landing.deployed,
-            "file": "CLAUDE.local.md",
+            "file": if layer.lands_as_rule() {
+                format!(".claude/rules/{}.md", layer.name)
+            } else {
+                "CLAUDE.local.md".to_string()
+            },
         });
         return row;
     }

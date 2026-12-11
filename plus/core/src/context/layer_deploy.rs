@@ -1,8 +1,10 @@
 //! Delivery of the folder layers: one marked block per layer in the `CLAUDE.local.md` of every
 //! folder the layer names. Only the blocks are Toolport's; the rest of the file, including the
-//! bundle block, is kept byte for byte. A ledger in the data directory records what each block
-//! held, so a sync can tell a library change from a change by hand, and `undo` puts back exactly
-//! what the last deploy replaced.
+//! bundle block, is kept byte for byte. A folder layer with globs is a file of its own instead,
+//! `<folder>/.claude/rules/<name>.md` with `paths:`; a file there that Toolport did not write is
+//! never overwritten. A ledger in the data directory records what each block and file held, so a
+//! sync can tell a library change from a change by hand, and `undo` puts back exactly what the
+//! last deploy replaced.
 
 use super::bundle_apply::{folder_key, BLOCK_FILE};
 use super::bundle_io;
@@ -46,9 +48,37 @@ struct BlockRec {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct FileRec {
+    sha256: String,
+    deployed_at: String,
+    /// What the file held before the last deploy; `None` when the deploy created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FolderRec {
     created_file: bool,
     layers: BTreeMap<String, BlockRec>,
+    /// Rule files, by layer name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rules: BTreeMap<String, FileRec>,
+    /// Folders below this one a deploy created for its rule files, removed again once empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    created_dirs: Vec<String>,
+}
+
+impl FolderRec {
+    fn is_empty(&self) -> bool {
+        self.layers.is_empty() && self.rules.is_empty()
+    }
+}
+
+const RULE_DIRS: [&str; 2] = [".claude", ".claude/rules"];
+
+fn rule_file(name: &str) -> String {
+    format!(".claude/rules/{name}.md")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,13 +194,9 @@ fn import_file(env: &Env, layer: &LayerDef, raw: &str) -> Result<PathBuf, String
     Ok(real)
 }
 
-fn block_text(env: &Env, layer: &LayerDef) -> Result<String, String> {
-    let name = &layer.name;
-    let mut out = format!(
-        "{}\n<!-- Deployed by `toolportctl context sync` from the layer {name}; change the layer, not this block. -->\n\n{}\n",
-        begin(name),
-        layer.body.trim()
-    );
+/// The layer's body and its imports, as a block or a rule file carries them.
+fn content(env: &Env, layer: &LayerDef) -> Result<String, String> {
+    let mut out = format!("{}\n", layer.body.trim());
     for raw in &layer.imports {
         let file = import_file(env, layer, raw)?;
         match layer.delivery {
@@ -186,9 +212,35 @@ fn block_text(env: &Env, layer: &LayerDef) -> Result<String, String> {
             }
         }
     }
-    out.push_str(&end(name));
-    out.push('\n');
     Ok(out)
+}
+
+fn block_text(env: &Env, layer: &LayerDef) -> Result<String, String> {
+    let name = &layer.name;
+    Ok(format!(
+        "{}\n<!-- Deployed by `toolportctl context sync` from the layer {name}; change the layer, not this block. -->\n\n{}{}\n",
+        begin(name),
+        content(env, layer)?,
+        end(name)
+    ))
+}
+
+fn rule_text(env: &Env, layer: &LayerDef) -> Result<String, String> {
+    let paths = crate::skills::transpilers::claude_code::paths_list(&layer.globs.join(","));
+    Ok(format!(
+        "---\npaths: {paths}\n---\n\n<!-- Deployed by `toolportctl context sync` from the layer {}; change the layer, not this file. -->\n\n{}",
+        layer.name,
+        content(env, layer)?
+    ))
+}
+
+/// What a folder layer writes: its rule file or its block.
+fn layer_text(env: &Env, layer: &LayerDef) -> Result<String, String> {
+    if layer.lands_as_rule() {
+        rule_text(env, layer)
+    } else {
+        block_text(env, layer)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -279,13 +331,17 @@ fn plan_folder(
         .cloned()
         .unwrap_or_else(|| FolderRec {
             created_file: before.is_none(),
-            layers: BTreeMap::new(),
+            ..Default::default()
         });
-    let wanted_names: BTreeSet<&str> = wanted.iter().map(|(l, _)| l.name.as_str()).collect();
+    let wanted_names: BTreeSet<&str> = wanted
+        .iter()
+        .filter(|(l, _)| !l.lands_as_rule())
+        .map(|(l, _)| l.name.as_str())
+        .collect();
     let mut rows = Vec::new();
     let mut backups = Vec::new();
 
-    for (layer, built) in wanted {
+    for (layer, built) in wanted.iter().filter(|(l, _)| !l.lands_as_rule()) {
         let name = layer.name.clone();
         let row =
             |action, reason: Option<String>, before: Option<String>, after: Option<String>| Row {
@@ -433,6 +489,219 @@ fn plan_folder(
     }
 }
 
+/// One rule file as the deploy will leave it: `after` is its new text, `None` removes it.
+struct RuleChange {
+    file: PathBuf,
+    after: Option<String>,
+    writes: bool,
+    row: Row,
+    backup: Option<(String, String)>,
+    /// What the ledger held for the file before this run, put back when the write fails.
+    previous: Option<FileRec>,
+}
+
+fn plan_rules(
+    mode: Mode,
+    folder: &Path,
+    wanted: &[(&LayerDef, Result<String, String>)],
+    rec: &mut FolderRec,
+    now: &str,
+) -> Vec<RuleChange> {
+    let key = folder_key(folder);
+    let wanted: Vec<_> = wanted.iter().filter(|(l, _)| l.lands_as_rule()).collect();
+    let names: BTreeSet<&str> = wanted.iter().map(|(l, _)| l.name.as_str()).collect();
+    let mut out = Vec::new();
+    let change = |name: &str,
+                  action: &'static str,
+                  reason: Option<&str>,
+                  before: Option<String>,
+                  after: Option<String>| Row {
+        layer: name.to_string(),
+        folder: key.clone(),
+        action,
+        reason: reason.map(String::from),
+        before,
+        after,
+    };
+    for (layer, built) in wanted {
+        let name = layer.name.as_str();
+        let file = folder.join(rule_file(name));
+        let previous = rec.rules.get(name).cloned();
+        let mut push = |row: Row, after: Option<String>, writes, backup| {
+            out.push(RuleChange {
+                file: file.clone(),
+                after,
+                writes,
+                row,
+                backup,
+                previous: previous.clone(),
+            });
+        };
+        let desired = match built {
+            Ok(text) => text,
+            Err(reason) => {
+                push(
+                    change(name, "failed", Some(reason), None, None),
+                    None,
+                    false,
+                    None,
+                );
+                continue;
+            }
+        };
+        let current = fsx::read_text(&file, FILE_CAP);
+        let recorded = previous.as_ref().map(|r| r.sha256.clone());
+        let record = |before: Option<String>| FileRec {
+            sha256: sha256_hex(desired),
+            deployed_at: now.to_string(),
+            before,
+        };
+        match current {
+            None => {
+                for dir in RULE_DIRS {
+                    if !fsx::is_dir(&folder.join(dir)) && !rec.created_dirs.iter().any(|d| d == dir)
+                    {
+                        rec.created_dirs.push(dir.to_string());
+                    }
+                }
+                rec.rules.insert(name.to_string(), record(None));
+                let row = change(name, "add", None, None, Some(desired.clone()));
+                push(row, Some(desired.clone()), true, None);
+            }
+            Some(text) if text == *desired => {
+                if recorded.as_deref() != Some(sha256_hex(&text).as_str()) {
+                    rec.rules.insert(name.to_string(), record(None));
+                }
+                push(
+                    change(name, "unchanged", None, None, None),
+                    None,
+                    false,
+                    None,
+                );
+            }
+            Some(text) if recorded.is_none() => {
+                let reason = "a file Toolport did not write has this name; it is never overwritten, rename or remove it";
+                let row = change(
+                    name,
+                    "held",
+                    Some(reason),
+                    Some(text),
+                    Some(desired.clone()),
+                );
+                push(row, None, false, None);
+            }
+            Some(text) => {
+                let by_hand = recorded.as_deref() != Some(sha256_hex(&text).as_str());
+                if by_hand && !mode.attended {
+                    let reason = "changed by hand since the last deploy; the next sync you confirm replaces it and keeps a copy";
+                    let row = change(
+                        name,
+                        "held",
+                        Some(reason),
+                        Some(text),
+                        Some(desired.clone()),
+                    );
+                    push(row, None, false, None);
+                    continue;
+                }
+                let backup = by_hand.then(|| (name.to_string(), text.clone()));
+                rec.rules.insert(
+                    name.to_string(),
+                    record((text.len() <= BEFORE_CAP).then(|| text.clone())),
+                );
+                let action = if by_hand { "replace" } else { "update" };
+                let reason = by_hand.then_some("changed by hand since the last deploy");
+                let row = change(name, action, reason, Some(text), Some(desired.clone()));
+                push(row, Some(desired.clone()), true, backup);
+            }
+        }
+    }
+
+    let stale: Vec<String> = rec
+        .rules
+        .keys()
+        .filter(|name| !names.contains(name.as_str()))
+        .cloned()
+        .collect();
+    for name in stale {
+        let file = folder.join(rule_file(&name));
+        let Some(text) = fsx::read_text(&file, FILE_CAP) else {
+            rec.rules.remove(&name);
+            continue;
+        };
+        let previous = rec.rules.get(&name).cloned();
+        let ours = previous
+            .as_ref()
+            .is_some_and(|r| r.sha256 == sha256_hex(&text));
+        if !mode.attended {
+            let reason =
+                "no layer asks for this file any more; the next sync you confirm removes it";
+            out.push(RuleChange {
+                file,
+                after: None,
+                writes: false,
+                row: change(&name, "held", Some(reason), Some(text), None),
+                backup: None,
+                previous,
+            });
+            continue;
+        }
+        rec.rules.remove(&name);
+        let reason = (!ours).then_some("changed by hand since the last deploy");
+        out.push(RuleChange {
+            file,
+            after: None,
+            writes: true,
+            row: change(&name, "remove", reason, Some(text.clone()), None),
+            backup: (!ours).then(|| (name.clone(), text)),
+            previous,
+        });
+    }
+    out
+}
+
+/// Removes the folders a deploy made for rule files once nothing is left in them.
+fn prune_rule_dirs(folder: &Path, rec: &mut FolderRec) {
+    for dir in RULE_DIRS.iter().rev() {
+        if !rec.created_dirs.iter().any(|d| d == dir) {
+            continue;
+        }
+        let path = folder.join(dir);
+        let empty = std::fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none());
+        if empty && std::fs::remove_dir(&path).is_ok() || !fsx::is_dir(&path) {
+            rec.created_dirs.retain(|d| d != dir);
+        }
+    }
+}
+
+fn apply_rule(
+    data_dir: &Path,
+    now: i64,
+    folder: &Path,
+    change: &RuleChange,
+) -> Result<Vec<String>, String> {
+    let backups = match &change.backup {
+        Some(backup) => write_backups(
+            data_dir,
+            now,
+            &folder_key(folder),
+            std::slice::from_ref(backup),
+        )?,
+        None => Vec::new(),
+    };
+    let shown = || format!("{}", change.file.display());
+    match &change.after {
+        Some(text) => {
+            crate::fsx::atomic_write(&change.file, text, crate::fsx::Mode::KeepOrDefault)
+                .map_err(|e| format!("{}: {e}", shown()))?;
+            let rel = rule_file(&change.row.layer);
+            ensure_exclude_line(folder, &rel).map_err(|e| e.to_string())?;
+        }
+        None => std::fs::remove_file(&change.file).map_err(|e| format!("{}: {e}", shown()))?,
+    }
+    Ok(backups)
+}
+
 fn wanted_layers(env: &Env, defs: &[LayerDef]) -> Vec<(PathBuf, usize, Result<String, String>)> {
     let home = fsx::canonical(&env.home);
     let mut out = Vec::new();
@@ -442,7 +711,7 @@ fn wanted_layers(env: &Env, defs: &[LayerDef]) -> Vec<(PathBuf, usize, Result<St
         }
         for folder in layer_defs::resolve_folders(layer, &env.roots, &env.clients_root) {
             let built = if fsx::canonical(&folder).starts_with(&home) {
-                block_text(env, layer)
+                layer_text(env, layer)
             } else {
                 Err(format!(
                     "{} is outside the home folder; a layer is delivered below it only",
@@ -508,7 +777,8 @@ pub fn deploy(host: &dyn Host, dry_run: bool, attended: bool) -> Result<Value, O
     let mut backups = Vec::new();
     let mut up_to_date = 0;
     for (folder, wanted) in &by_folder {
-        let plan = plan_folder(mode, folder, wanted, &ledger, &now);
+        let mut plan = plan_folder(mode, folder, wanted, &ledger, &now);
+        let rule_changes = plan_rules(mode, folder, wanted, &mut plan.rec, &now);
         let file = fsx::display(&plan.file);
         let writes = plan.before.as_deref().unwrap_or_default() != plan.after;
         let mut failure: Option<String> = None;
@@ -548,19 +818,61 @@ pub fn deploy(host: &dyn Host, dry_run: bool, attended: bool) -> Result<Value, O
             }
             rows.push(value);
         }
-        if failure.is_none() {
-            if writes {
-                files.push(file.clone());
+        for change in &rule_changes {
+            let rule = fsx::display(&change.file);
+            if change.row.action == "unchanged" {
+                up_to_date += 1;
+                continue;
             }
-            if !dry_run {
+            let mut value = change.row.value(&rule, dry_run);
+            if change.writes {
+                files.push(rule.clone());
+            }
+            if change.writes && !dry_run {
+                match apply_rule(&env.data_dir, now_secs, folder, change) {
+                    Ok(made) => {
+                        backups.extend(made);
+                        changed.push(rule);
+                    }
+                    Err(why) => {
+                        value["action"] = json!("failed");
+                        value["reason"] = json!(why);
+                        value["applied"] = json!(false);
+                        let name = change.row.layer.clone();
+                        match &change.previous {
+                            Some(previous) => plan.rec.rules.insert(name, previous.clone()),
+                            None => plan.rec.rules.remove(&name),
+                        };
+                    }
+                }
+            }
+            rows.push(value);
+        }
+        if writes && failure.is_none() {
+            files.push(file.clone());
+        }
+        if !dry_run {
+            prune_rule_dirs(folder, &mut plan.rec);
+            let rec = if failure.is_none() {
                 if writes {
                     changed.push(file);
                 }
-                if plan.rec.layers.is_empty() {
-                    ledger.folders.remove(&plan.folder);
-                } else {
-                    ledger.folders.insert(plan.folder.clone(), plan.rec.clone());
-                }
+                plan.rec.clone()
+            } else {
+                // The block file was not written, but the rule files were.
+                let mut kept = ledger
+                    .folders
+                    .get(&plan.folder)
+                    .cloned()
+                    .unwrap_or_default();
+                kept.rules = plan.rec.rules.clone();
+                kept.created_dirs = plan.rec.created_dirs.clone();
+                kept
+            };
+            if rec.is_empty() {
+                ledger.folders.remove(&plan.folder);
+            } else {
+                ledger.folders.insert(plan.folder.clone(), rec);
             }
         }
     }
@@ -585,13 +897,51 @@ pub fn undo(host: &dyn Host, dry_run: bool) -> Result<Value, OpError> {
     let mut rows = Vec::new();
     let mut changed = Vec::new();
     for (key, rec) in ledger.folders.clone() {
-        let file = PathBuf::from(&key).join(BLOCK_FILE);
+        let folder = PathBuf::from(&key);
+        let mut kept = rec.clone();
+        for (name, made) in &rec.rules {
+            let path = folder.join(rule_file(name));
+            let Some(current) = fsx::read_text(&path, FILE_CAP) else {
+                kept.rules.remove(name);
+                continue;
+            };
+            if sha256_hex(&current) != made.sha256 {
+                rows.push(json!({
+                    "layer": name, "folder": key, "action": "left",
+                    "reason": "the file was changed by hand after the deploy",
+                }));
+                continue;
+            }
+            if !dry_run {
+                match &made.before {
+                    Some(before) => {
+                        crate::fsx::atomic_write(&path, before, crate::fsx::Mode::KeepOrDefault)
+                    }
+                    None => std::fs::remove_file(&path),
+                }
+                .map_err(|e| OpError::failed("write", format!("{}: {e}", path.display())))?;
+            }
+            kept.rules.remove(name);
+            changed.push(fsx::display(&path));
+            rows.push(json!({
+                "layer": name, "folder": key,
+                "action": if made.before.is_some() { "restore" } else { "remove" },
+            }));
+        }
+        if !dry_run {
+            prune_rule_dirs(&folder, &mut kept);
+        }
+        let file = folder.join(BLOCK_FILE);
         let Some(original) = fsx::read_text(&file, FILE_CAP) else {
-            ledger.folders.remove(&key);
+            kept.layers.clear();
+            if kept.is_empty() {
+                ledger.folders.remove(&key);
+            } else {
+                ledger.folders.insert(key, kept);
+            }
             continue;
         };
         let mut text = original.clone();
-        let mut kept = rec.clone();
         for (name, block) in &rec.layers {
             let Some((start, stop)) = span(&text, name) else {
                 kept.layers.remove(name);
@@ -634,7 +984,7 @@ pub fn undo(host: &dyn Host, dry_run: bool) -> Result<Value, OpError> {
             }
             changed.push(fsx::display(&file));
         }
-        if kept.layers.is_empty() {
+        if kept.is_empty() {
             ledger.folders.remove(&key);
         } else {
             ledger.folders.insert(key, kept);
@@ -653,30 +1003,44 @@ pub(super) struct Landing {
     pub edited: usize,
     pub outdated: usize,
     pub missing: usize,
+    /// Rule files with this layer's name that Toolport did not write.
+    pub shadowed: usize,
     pub problem: Option<String>,
 }
 
 pub(super) fn landing(env: &Env, layer: &LayerDef) -> Landing {
     let ledger = load_ledger(&env.data_dir);
-    let wanted = block_text(env, layer);
+    let wanted = layer_text(env, layer);
     let folders = layer_defs::resolve_folders(layer, &env.roots, &env.clients_root);
-    let (mut deployed, mut edited, mut outdated, mut missing) = (0, 0, 0, 0);
+    let (mut deployed, mut edited, mut outdated, mut missing, mut shadowed) = (0, 0, 0, 0, 0);
     for folder in &folders {
-        let file = folder.join(BLOCK_FILE);
-        let text = fsx::read_text(&file, FILE_CAP).unwrap_or_default();
-        match span(&text, &layer.name).map(|(a, b)| &text[a..b]) {
+        let rec = ledger.folders.get(&folder_key(folder));
+        let (found, recorded) = if layer.lands_as_rule() {
+            let found = fsx::read_text(&folder.join(rule_file(&layer.name)), FILE_CAP);
+            (
+                found,
+                rec.and_then(|rec| rec.rules.get(&layer.name))
+                    .map(|r| r.sha256.as_str()),
+            )
+        } else {
+            let text = fsx::read_text(&folder.join(BLOCK_FILE), FILE_CAP).unwrap_or_default();
+            let found = span(&text, &layer.name).map(|(a, b)| text[a..b].to_string());
+            (
+                found,
+                rec.and_then(|rec| rec.layers.get(&layer.name))
+                    .map(|r| r.sha256.as_str()),
+            )
+        };
+        match found.as_deref() {
             None => missing += 1,
             Some(block) => {
-                let recorded = ledger
-                    .folders
-                    .get(&folder_key(folder))
-                    .and_then(|rec| rec.layers.get(&layer.name))
-                    .map(|r| r.sha256.as_str());
                 let same = wanted.as_ref().is_ok_and(|w| w == block);
                 if same {
                     deployed += 1;
                 } else if recorded == Some(sha256_hex(block).as_str()) {
                     outdated += 1;
+                } else if layer.lands_as_rule() && recorded.is_none() {
+                    shadowed += 1;
                 } else {
                     edited += 1;
                 }
@@ -689,6 +1053,7 @@ pub(super) fn landing(env: &Env, layer: &LayerDef) -> Landing {
         edited,
         outdated,
         missing,
+        shadowed,
         problem: wanted.err(),
     }
 }

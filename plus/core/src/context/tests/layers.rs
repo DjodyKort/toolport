@@ -426,3 +426,146 @@ fn test15_a_hand_written_rule_file_shadows_the_layer_until_someone_decides() {
     layer_list::deploy_rules(&w.host, false).unwrap();
     assert_eq!(w.read(".claude/rules/personal.md"), "my own rules\n");
 }
+
+fn setup_rule(w: &World) {
+    setup(w);
+    w.layer(
+        "odoo-models",
+        "scope: folder\nfolders: [\"**/clients/alpha/**\"]\nglobs: \"**/models/**/*.py, **/wizard/**/*.py\"",
+        "## Models\n\nRead the Odoo source first.",
+    );
+}
+
+const RULE: &str = "clients/alpha/.claude/rules/odoo-models.md";
+
+#[test]
+fn test16_a_folder_layer_with_globs_lands_as_a_rule_file_with_paths_and_not_as_a_block() {
+    let w = world("layers-rule-add");
+    setup_rule(&w);
+    let data = layer_deploy::deploy(&w.host, false, true).unwrap();
+    assert_eq!(
+        actions(&data),
+        [
+            row("client-alpha", "alpha", "add"),
+            row("odoo-models", "alpha", "add")
+        ]
+    );
+    let rule = w.read(RULE);
+    assert!(
+        rule.starts_with("---\npaths: [\"**/models/**/*.py\", \"**/wizard/**/*.py\"]\n---\n\n"),
+        "{rule}"
+    );
+    assert!(rule.ends_with("Read the Odoo source first.\n"), "{rule}");
+    assert!(!w
+        .read("clients/alpha/CLAUDE.local.md")
+        .contains("odoo-models"));
+    assert!(!w.exists("clients/beta/.claude"));
+    let exclude = w.read("clients/alpha/.git/info/exclude");
+    assert!(
+        exclude.contains(".claude/rules/odoo-models.md"),
+        "{exclude}"
+    );
+}
+
+#[test]
+fn test17_a_second_deploy_leaves_the_rule_file_and_undo_removes_it_with_the_folders_it_made() {
+    let w = world("layers-rule-undo");
+    setup_rule(&w);
+    layer_deploy::deploy(&w.host, false, true).unwrap();
+    let before = w.tree();
+    let again = layer_deploy::deploy(&w.host, false, true).unwrap();
+    assert_eq!(again["rows"].as_array().unwrap().len(), 0);
+    assert_eq!(again["upToDate"], 2);
+    assert_eq!(w.tree(), before);
+    let undone = layer_deploy::undo(&w.host, false).unwrap();
+    assert!(actions(&undone).contains(&row("odoo-models", "alpha", "remove")));
+    assert!(!w.exists(RULE));
+    assert!(
+        !w.exists("clients/alpha/.claude"),
+        "the folders the deploy made go too"
+    );
+}
+
+#[test]
+fn test18_a_rule_file_toolport_did_not_write_is_never_overwritten_and_shows_as_shadowed() {
+    let w = world("layers-rule-foreign");
+    setup_rule(&w);
+    w.write(RULE, "the project's own rule\n");
+    assert_eq!(
+        state_of(&layer_list::ls(&w.host).unwrap(), "odoo-models"),
+        "shadowed"
+    );
+    let data = layer_deploy::deploy(&w.host, false, true).unwrap();
+    assert!(actions(&data).contains(&row("odoo-models", "alpha", "held")));
+    assert_eq!(w.read(RULE), "the project's own rule\n");
+    layer_deploy::undo(&w.host, false).unwrap();
+    assert_eq!(w.read(RULE), "the project's own rule\n");
+    assert!(
+        w.exists("clients/alpha/.claude/rules"),
+        "a folder it did not make stays"
+    );
+}
+
+#[test]
+fn test19_a_rule_file_changed_by_hand_is_held_unattended_and_replaced_with_a_copy_when_confirmed() {
+    let w = world("layers-rule-hand");
+    setup_rule(&w);
+    layer_deploy::deploy(&w.host, false, true).unwrap();
+    let mine = w
+        .read(RULE)
+        .replace("Read the Odoo source", "Skip the source");
+    w.write(RULE, &mine);
+    assert_eq!(
+        state_of(&layer_list::ls(&w.host).unwrap(), "odoo-models"),
+        "edited"
+    );
+    let held = layer_deploy::deploy(&w.host, false, false).unwrap();
+    assert!(actions(&held).contains(&row("odoo-models", "alpha", "held")));
+    assert_eq!(w.read(RULE), mine);
+    let replaced = layer_deploy::deploy(&w.host, false, true).unwrap();
+    assert!(actions(&replaced).contains(&row("odoo-models", "alpha", "replace")));
+    assert!(w.read(RULE).contains("Read the Odoo source first."));
+    assert_eq!(replaced["backups"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test20_a_layer_that_loses_its_globs_moves_from_rule_file_to_block_on_a_confirmed_run_only() {
+    let w = world("layers-rule-move");
+    setup_rule(&w);
+    layer_deploy::deploy(&w.host, false, true).unwrap();
+    w.layer(
+        "odoo-models",
+        "scope: folder\nfolders: [\"**/clients/alpha/**\"]",
+        "## Models\n\nRead the Odoo source first.",
+    );
+    let unattended = layer_deploy::deploy(&w.host, false, false).unwrap();
+    assert!(actions(&unattended).contains(&row("odoo-models", "alpha", "held")));
+    assert!(w.exists(RULE), "an unattended run removes nothing");
+    let confirmed = layer_deploy::deploy(&w.host, false, true).unwrap();
+    assert!(actions(&confirmed).contains(&row("odoo-models", "alpha", "remove")));
+    assert!(!w.exists(RULE));
+    assert!(w
+        .read("clients/alpha/CLAUDE.local.md")
+        .contains("Read the Odoo source first."));
+}
+
+#[test]
+fn test21_layers_ls_points_a_rule_layer_at_its_file() {
+    let w = world("layers-rule-ls");
+    setup_rule(&w);
+    layer_deploy::deploy(&w.host, false, true).unwrap();
+    let ls = layer_list::ls(&w.host).unwrap();
+    assert_eq!(state_of(&ls, "odoo-models"), "deployed");
+    let models = ls["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "odoo-models")
+        .unwrap();
+    assert_eq!(models["target"]["file"], ".claude/rules/odoo-models.md");
+    assert_eq!(
+        state_of(&ls, "client-alpha"),
+        "deployed",
+        "a folder layer without globs stays a block"
+    );
+}

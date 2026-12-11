@@ -380,7 +380,7 @@ pub const COMMANDS: &[Command] = &[
     .no_options(),
     cmd(
         &["context", "layers", "undo"],
-        "Put back what the last folder-layer deploy replaced and remove the blocks it added (--dry-run)",
+        "Put back what the last folder-layer deploy replaced and remove the blocks and rule files it added (--dry-run)",
         context_wiring::layers_undo,
     ),
     cmd(

@@ -10,7 +10,7 @@ use toolport_plus_api::SettingsStore;
 pub struct ClaudeCode;
 
 /// Claude Code expects `paths:` as a YAML list while `globs` is a comma-separated string.
-fn paths_list(globs: &str) -> String {
+pub(crate) fn paths_list(globs: &str) -> String {
     let items: Vec<String> = globs
         .split(',')
         .map(str::trim)

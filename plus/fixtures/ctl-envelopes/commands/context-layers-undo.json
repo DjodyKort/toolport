@@ -30,7 +30,7 @@
     "flag": "--dry-run",
     "mode": "flag"
   },
-  "summary": "Put back what the last folder-layer deploy replaced and remove the blocks it added (--dry-run)",
+  "summary": "Put back what the last folder-layer deploy replaced and remove the blocks and rule files it added (--dry-run)",
   "surface": "screen",
   "tier": "write",
   "tools": ["context_layers_undo"]

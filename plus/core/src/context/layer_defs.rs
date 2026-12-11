@@ -1,7 +1,8 @@
 //! The rule layers of the skills repository as the deploy sees them: `rules/<name>/SKILL.md` with
 //! a `scope` (`global`, `glob` or `folder`), the `folders` a folder layer lands in, `imports` and
 //! the `delivery` of those imports. Global and glob layers are rules that `skills sync` already
-//! writes to `~/.claude/rules`; only a folder layer is delivered here, into `CLAUDE.local.md`.
+//! writes to `~/.claude/rules`; only a folder layer is delivered here, into `CLAUDE.local.md`, or
+//! with `globs` as `.claude/rules/<name>.md` in each of its folders.
 
 use super::bundle_use::bind_folders;
 use super::fsx;
@@ -57,6 +58,14 @@ pub struct LayerDef {
     pub body: String,
     /// What is wrong with the frontmatter; the layer still lists, with these defaults.
     pub problems: Vec<String>,
+}
+
+impl LayerDef {
+    /// A folder layer with globs lands as `<folder>/.claude/rules/<name>.md` with `paths:`, so
+    /// Claude Code loads it only below that folder and only for the files the globs match.
+    pub fn lands_as_rule(&self) -> bool {
+        self.scope == Scope::Folder && !self.globs.is_empty()
+    }
 }
 
 fn list_of(map: &Mapping, key: &str) -> Vec<String> {
@@ -221,5 +230,12 @@ mod tests {
             "{:?}",
             def.problems
         );
+    }
+
+    #[test]
+    fn test04_only_a_folder_layer_with_globs_lands_as_a_rule_file() {
+        assert!(layer("scope: folder\nfolders: [~/a]\nglobs: \"**/models/**\"").lands_as_rule());
+        assert!(!layer("scope: folder\nfolders: [~/a]").lands_as_rule());
+        assert!(!layer("globs: \"**/models/**\"").lands_as_rule());
     }
 }

@@ -4625,7 +4625,7 @@
           "tier": 2
         },
         {
-          "description": "Bring the generated context files up to date: apply the bundles bound to folders when auto_apply is on, deliver the folder layers into CLAUDE.local.md blocks (a block changed by hand is replaced and a copy kept), regenerate launch profile files, direct client entries and the shell file, and with rules=true deploy the global layers to ~/.claude/rules the way skills sync does. It never changes the shell startup file; context_wiring_init does that. dry_run is on by default (apply with dry_run=false and confirm=true)",
+          "description": "Bring the generated context files up to date: apply the bundles bound to folders when auto_apply is on, deliver the folder layers into CLAUDE.local.md blocks, or with globs into .claude/rules/<name>.md (a block or file changed by hand is replaced and a copy kept), regenerate launch profile files, direct client entries and the shell file, and with rules=true deploy the global layers to ~/.claude/rules the way skills sync does. It never changes the shell startup file; context_wiring_init does that. dry_run is on by default (apply with dry_run=false and confirm=true)",
           "dryRunDefault": true,
           "gate": "unless-dry-run",
           "name": "context_sync",
@@ -4652,7 +4652,7 @@
           "tier": 3
         },
         {
-          "description": "List the rule layers of the skills repository (rules/<name>/SKILL.md): scope (global, glob or folder), where each lands (a rule in ~/.claude/rules, or CLAUDE.local.md in the folders it names), its estimated tokens and the state of what was deployed: deployed, not-deployed, outdated, edited (changed by hand), shadowed (a hand-written file in the way), nowhere (no folder matches) or problem. Read only",
+          "description": "List the rule layers of the skills repository (rules/<name>/SKILL.md): scope (global, glob or folder), where each lands (a rule in ~/.claude/rules, or CLAUDE.local.md in the folders it names, .claude/rules/<name>.md there when it has globs), its estimated tokens and the state of what was deployed: deployed, not-deployed, outdated, edited (changed by hand), shadowed (a hand-written file in the way), nowhere (no folder matches) or problem. Read only",
           "dryRunDefault": false,
           "gate": "none",
           "name": "context_layers_ls",
@@ -4660,7 +4660,7 @@
           "tier": 1
         },
         {
-          "description": "Put back what the last folder-layer deploy replaced and remove the blocks it added, in every folder where the block is still what the deploy wrote; a block changed since is left and named. Rules in ~/.claude/rules are undone with skills_undo. dry_run is on by default (apply with dry_run=false and confirm=true)",
+          "description": "Put back what the last folder-layer deploy replaced and remove the blocks and rule files it added, in every folder where they are still what the deploy wrote; one changed since is left and named. Rules in ~/.claude/rules are undone with skills_undo. dry_run is on by default (apply with dry_run=false and confirm=true)",
           "dryRunDefault": true,
           "gate": "unless-dry-run",
           "name": "context_layers_undo",
