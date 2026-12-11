@@ -50,6 +50,22 @@ function secretErrorMessage(e: unknown): string {
   return msg;
 }
 
+/** Put focus on `target` after an action unless the user already moved it. */
+function refocusIfLost(target: () => HTMLElement | null) {
+  // Run after Radix has restored focus from a closing confirmation.
+  setTimeout(() => {
+    const active = document.activeElement as HTMLElement | null;
+    const lost =
+      !active ||
+      active === document.body ||
+      !active.isConnected ||
+      (active as HTMLButtonElement).disabled ||
+      active.getAttribute("role") === "dialog";
+    const element = target();
+    if (lost && element?.isConnected) element.focus();
+  });
+}
+
 export interface SecretsDialogProps {
   server: ServerEntry;
   onSaved: (registry: Registry) => void;
@@ -57,6 +73,9 @@ export interface SecretsDialogProps {
   trigger?: ReactNode;
   /** Called after any auth/secret change, so the caller can re-probe health. */
   onChanged?: () => void;
+  /** Open on mount without a trigger, as from a row menu; `onClose` runs when it closes. */
+  autoOpen?: boolean;
+  onClose?: () => void;
 }
 
 /** Where to get the API key for known key-based (stdio) servers, keyed by env var. */
@@ -103,9 +122,11 @@ export function SecretsDialog({
   onSaved,
   trigger,
   onChanged,
+  autoOpen,
+  onClose,
 }: SecretsDialogProps) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(autoOpen ?? false);
   const [vaulted, setVaulted] = useState<Record<string, boolean>>({});
   // Whether the `secretStatus` probe succeeded. Failure must stay unknown
   // (SBS-841): an empty `vaulted` renders exactly like "nothing is saved" - no
@@ -123,6 +144,21 @@ export function SecretsDialog({
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthMessage, setOauthMessage] = useState("");
   const oauthRef = useRef<{ id: Promise<string>; retired: boolean } | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
+  const clientDisclosureRef = useRef<HTMLButtonElement>(null);
+  // Where focus goes once an action's result has rendered (the pressed button
+  // may be gone by then).
+  const focusAfterRender = useRef<(() => HTMLElement | null) | null>(null);
+  const [focusRequest, setFocusRequest] = useState(0);
+  useEffect(() => {
+    const target = focusAfterRender.current;
+    focusAfterRender.current = null;
+    if (target) refocusIfLost(target);
+  }, [focusRequest]);
+  function focusAfterAction(target: () => HTMLElement | null) {
+    focusAfterRender.current = target;
+    setFocusRequest((n) => n + 1);
+  }
 
   // Closing/unmounting retires UI ownership immediately. The backend id is
   // allocated first so even a queued worker can be cancelled without a race.
@@ -334,8 +370,17 @@ export function SecretsDialog({
       runIdRef.current += 1;
       vaultRunIdRef.current += 1;
       void cancelOauth();
+      onClose?.();
     }
   }
+  // Opened from a menu: load the stored state once, as a trigger click would.
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (!autoOpen || autoOpened.current) return;
+    autoOpened.current = true;
+    refreshStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on mount
+  }, []);
 
   async function saveAuth() {
     if (!authInput) return;
@@ -349,6 +394,7 @@ export function SecretsDialog({
       setAuthProbeError(false);
       setAuthInput("");
       toast.success(t("Saved auth token"));
+      focusAfterAction(() => tokenInputRef.current);
       onChanged?.();
     } catch (e) {
       toastError(secretErrorMessage(e));
@@ -364,6 +410,7 @@ export function SecretsDialog({
       await clearAuthToken(server.id);
       setAuthSet(false);
       toast.success(t("Cleared auth token"));
+      focusAfterAction(() => tokenInputRef.current);
       onChanged?.();
     } catch (e) {
       toastError(secretErrorMessage(e));
@@ -431,6 +478,7 @@ export function SecretsDialog({
       setCcMethod("");
       setCcOpen(false);
       toast.success(t("Removed client credentials"));
+      focusAfterAction(() => clientDisclosureRef.current);
       onChanged?.();
     } catch (e) {
       toastError(`${e}`);
@@ -598,16 +646,19 @@ export function SecretsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogTrigger asChild>
-        {trigger ?? (
-          <button
-            aria-label={t("Manage secrets for {value1}", { value1: server.name })}
-            className="rounded p-1 text-muted-foreground transition hover:bg-accent hover:text-foreground"
-          >
-            <KeyRound className="size-3.5" />
-          </button>
-        )}
-      </DialogTrigger>
+      {/* Opened from a menu, it has no trigger of its own. */}
+      {!(autoOpen && !trigger) && (
+        <DialogTrigger asChild>
+          {trigger ?? (
+            <button
+              aria-label={t("Manage secrets for {value1}", { value1: server.name })}
+              className="rounded p-1 text-muted-foreground transition hover:bg-accent hover:text-foreground"
+            >
+              <KeyRound className="size-3.5" />
+            </button>
+          )}
+        </DialogTrigger>
+      )}
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>
@@ -686,6 +737,7 @@ export function SecretsDialog({
                     </div>
                     <div className="flex items-center gap-2">
                       <Input
+                        ref={tokenInputRef}
                         type="password"
                         placeholder={
                           authSet ? t("•••••••• (set)") : t("paste access token")
@@ -797,6 +849,7 @@ export function SecretsDialog({
                   <div className="mt-1 border-t border-border/60 pt-3">
                     {!ccOpen ? (
                       <button
+                        ref={clientDisclosureRef}
                         type="button"
                         className="text-meta text-muted-foreground underline underline-offset-2 hover:text-foreground"
                         onClick={() => setCcOpen(true)}
@@ -1129,62 +1182,61 @@ export function SecretsDialog({
 
           {/* Extra env secrets are an advanced case; collapse them unless they're
               the only option (a stdio server that declared no keys). */}
-          <details
-            className="mt-1 border-t pt-3"
-            open={secretKeys.length === 0 && !isRemote}
-          >
-            <summary className="cursor-pointer text-meta text-muted-foreground select-none">
-              {t("Add another environment secret ")}
-            </summary>
-            <div className="mt-2 flex flex-col gap-2">
-              <Input
-                placeholder={t("ENV_NAME")}
-                className="font-mono"
-                value={newKey}
-                onChange={(e) => setNewKey(e.target.value)}
-              />
-              <select
-                aria-label={t("Key source for new variable")}
-                className="self-start rounded border bg-background p-1 text-xs"
-                value={newReference === undefined ? "paste" : "reference"}
-                onChange={(e) =>
-                  setNewReference(e.target.value === "reference" ? "op://" : undefined)
-                }
-              >
-                <option value="paste">{t("Paste a key")}</option>
-                <option value="reference">{t("From a password manager")}</option>
-              </select>
-              {newReference !== undefined ? (
-                <SecretReferenceField
-                  serverId={server.id}
-                  value={newReference}
-                  onChange={setNewReference}
-                />
-              ) : (
+          {!isRemote && (
+            <details className="mt-1 border-t pt-3" open={secretKeys.length === 0}>
+              <summary className="cursor-pointer text-meta text-muted-foreground select-none">
+                {t("Add another environment secret ")}
+              </summary>
+              <div className="mt-2 flex flex-col gap-2">
                 <Input
-                  type="password"
-                  placeholder={t("value")}
-                  value={newValue}
-                  onChange={(e) => setNewValue(e.target.value)}
+                  placeholder={t("ENV_NAME")}
+                  className="font-mono"
+                  value={newKey}
+                  onChange={(e) => setNewKey(e.target.value)}
                 />
-              )}
-              <Button
-                size="icon"
-                className="size-8 shrink-0"
-                aria-label={t("Add secret")}
-                disabled={
-                  busyKey !== null || !newKey.trim() || !(newReference ?? newValue)
-                }
-                onClick={addNew}
-              >
-                {busyKey === "add" ? (
-                  <Loader2 className="size-4 animate-spin" />
+                <select
+                  aria-label={t("Key source for new variable")}
+                  className="self-start rounded border bg-background p-1 text-xs"
+                  value={newReference === undefined ? "paste" : "reference"}
+                  onChange={(e) =>
+                    setNewReference(e.target.value === "reference" ? "op://" : undefined)
+                  }
+                >
+                  <option value="paste">{t("Paste a key")}</option>
+                  <option value="reference">{t("From a password manager")}</option>
+                </select>
+                {newReference !== undefined ? (
+                  <SecretReferenceField
+                    serverId={server.id}
+                    value={newReference}
+                    onChange={setNewReference}
+                  />
                 ) : (
-                  <Plus className="size-4" />
+                  <Input
+                    type="password"
+                    placeholder={t("value")}
+                    value={newValue}
+                    onChange={(e) => setNewValue(e.target.value)}
+                  />
                 )}
-              </Button>
-            </div>
-          </details>
+                <Button
+                  size="icon"
+                  className="size-8 shrink-0"
+                  aria-label={t("Add secret")}
+                  disabled={
+                    busyKey !== null || !newKey.trim() || !(newReference ?? newValue)
+                  }
+                  onClick={addNew}
+                >
+                  {busyKey === "add" ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Plus className="size-4" />
+                  )}
+                </Button>
+              </div>
+            </details>
+          )}
         </div>
       </DialogContent>
     </Dialog>

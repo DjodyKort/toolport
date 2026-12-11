@@ -6,7 +6,45 @@ HTTP and stdio use the same gateway binary. Desktop approval prompts require a
 running desktop app; unattended servers should choose their safety policy
 explicitly (see below).
 
-## Install the gateway only (Linux, from source)
+## Install the gateway only (Linux)
+
+The quickest gateway-only install is the published container image. It needs
+Docker and nothing else:
+
+```bash
+docker pull ghcr.io/btsouth/toolport-gateway:latest
+```
+
+It runs the HTTP endpoint or, started with `-i --entrypoint toolport-gateway`,
+a stdio server for an MCP client; see [Docker](#docker). The `.deb`, `.rpm` and Arch packages also install
+`/usr/bin/toolport-gateway`, but they are the desktop app and pull in GTK and
+libadwaita. The `@toolport/cli` npm package is the `toolport` command line only; it
+does not contain the gateway. For the binary on a host (for example
+`toolport-gateway --daemon` under a supervisor with `--stdio-adapter` clients),
+download the prebuilt binary or build it from source.
+
+### Prebuilt binary (x86_64)
+
+Releases after v2.4.6 include `toolport-gateway-linux-x86_64.tar.gz`, built
+the same way as the Docker image's gateway. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 or later; not RHEL 9) and the D-Bus client library, which minimal
+images often leave out (`libdbus-1-3` on Debian/Ubuntu, `dbus-libs` on Fedora).
+It does not link OpenSSL.
+
+```bash
+base=https://github.com/btsouth/toolport/releases/latest/download
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz"
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz.sha256"
+sha256sum -c toolport-gateway-linux-x86_64.tar.gz.sha256
+tar -xzf toolport-gateway-linux-x86_64.tar.gz toolport-gateway
+install -Dm755 toolport-gateway "$HOME/.local/bin/toolport-gateway"
+"$HOME/.local/bin/toolport-gateway" --version
+```
+
+To update, run the same commands again. For other architectures or older
+systems, build from source.
+
+### From source
 
 Use stable Rust and Git. On Debian/Ubuntu, install the build dependencies:
 
@@ -15,12 +53,12 @@ sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev git ca-certificates openssl
 ```
 
-From a checkout of the release you want to run, for example `v2.2.0`:
+Check out the latest release and build:
 
 ```bash
 git clone https://github.com/btsouth/toolport.git
 cd toolport
-git checkout v2.2.0
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -v -- - | head -n1)"
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
   --no-default-features --features search-static --bin toolport-gateway
 install -Dm755 src-tauri/target/release/toolport-gateway "$HOME/.local/bin/toolport-gateway"
@@ -30,8 +68,35 @@ install -Dm755 src-tauri/target/release/toolport-gateway "$HOME/.local/bin/toolp
 features skips Tauri, GTK and WebKit; Node and npm are not needed to build the
 gateway. If you set `CARGO_TARGET_DIR`, install the binary from that directory's
 `release/` instead. Install any runtimes your stdio servers need separately.
-The desktop install scripts install the app, so use this build or the
-[container image](#docker) for a gateway-only host.
+
+## Staying up to date
+
+Only the AppImage (its in-app updater) and the Arch package from the Toolport
+pacman repository (`sudo pacman -Syu`) update themselves. Everything else stays
+on the version you installed until you update it:
+
+| Install               | How to update                                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------------- |
+| Container `latest`    | `docker compose pull && docker compose up -d --no-build`, or `docker pull` and recreate the container |
+| Container `vX.Y.Z`    | Change the tag to the new release, then pull and recreate                                             |
+| `.deb` / `.rpm`       | Download the new package from the releases page and install it over the old one                       |
+| Prebuilt binary       | Download the new tarball as above, install it over the old binary, then restart the gateway           |
+| `@toolport/cli` (npm) | `npm install -g @toolport/cli@latest`                                                                 |
+| From source           | `git fetch --tags`, check out the new tag, rebuild and reinstall as above, then restart the gateway   |
+
+To hear about new versions, watch the
+[releases page](https://github.com/btsouth/toolport/releases) on GitHub
+(Watch, Custom, Releases).
+
+The `toolport` command line also tells you. When you run `toolport scan`
+in a terminal (or plain `toolport` from the standalone CLI), it checks the release manifest at most once a
+day (with a 2.5 second limit, sending nothing but a `toolport/<version>` user
+agent) and prints one line on stderr when a newer release exists, such as
+`Toolport 2.4.7 is available (you have 2.4.6). Update with: npm install -g @toolport/cli@latest`.
+It never checks in CI (`CI` set), without a terminal, or when
+`TOOLPORT_NO_UPDATE_CHECK=1` is set. The gateway, `--daemon` and
+`--stdio-adapter` never check for updates; `toolport_status` only repeats what
+the command line last saw in the same data directory.
 
 ## What you get
 
@@ -248,6 +313,10 @@ Resolution order when a server marks `env[].secret: true`:
 3. Encrypted `secrets.enc` when `TOOLPORT_SECRET_KEY` is set
 4. OS keychain (desktop)
 
+The two process env forms are matched by key name only, so they apply to
+servers you defined yourself. A server that came from a team or a shared setup
+never reads them, even when it declares the same key.
+
 Example `.env`:
 
 ```env
@@ -273,7 +342,6 @@ server's MCP endpoint:
 {
   "version": 3,
   "safetyLevel": "off",
-  "codeMode": false,
   "servers": [
     {
       "id": "example-remote",
@@ -293,8 +361,10 @@ server's MCP endpoint:
 `"safetyLevel": "off"` allows calls without human approval, including destructive
 calls. New 2.0 installs otherwise default to Ask: destructive calls fail closed
 without the desktop approval broker. Choose Off only when that is your intended
-policy; team minimum safety still applies. A 1.x registry keeps its old Safety
-and Code Mode settings; see the [upgrade guide](migration.md).
+policy; team minimum safety still applies. Code Mode is on unless the registry
+sets `"codeMode": false`; add that line on a shared gateway that should not
+offer `toolport_run_script`. A 1.x registry keeps its old Safety and Code Mode
+settings; see the [upgrade guide](migration.md).
 
 Stdio servers inside the container need their runtimes (`node`/`npx`, `uv`,
 etc.) installed in the image or reached via another container on the same
@@ -423,6 +493,7 @@ headless and Docker configs do not break on upgrade.
 | Name                             | Purpose                                                                                             | Default          | Where it applies          |
 | -------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------- | ------------------------- |
 | `TOOLPORT_ALLOW_BARE_SECRET_ENV` | Opt-in to read bare secret keys (e.g. `STRIPE_KEY`) from the environment.                           | None             | Headless                  |
+| `TOOLPORT_ATTRIBUTION_ID`        | Display-only client identity added by repairs and plugin launches. Never selects access.            | None             | Clients                   |
 | `TOOLPORT_CLIENT_ID`             | Identifies the client to the gateway for live profile resolution.                                   | None             | Clients                   |
 | `TOOLPORT_DATA_DIR`              | Override the full path to the Toolport config directory.                                            | OS config root   | Everywhere                |
 | `TOOLPORT_DEBUG`                 | Enable trace and debug logging.                                                                     | None             | Everywhere                |
@@ -433,14 +504,18 @@ headless and Docker configs do not break on upgrade.
 | `TOOLPORT_EMBED_KEY`             | API key for the semantic search embedding endpoint.                                                 | None             | Gateway / semantic search |
 | `TOOLPORT_EMBED_MODEL`           | Semantic search embedding model name.                                                               | Registry setting | Gateway / semantic search |
 | `TOOLPORT_HTTP`                  | Direct port override or boolean flag to enable HTTP.                                                | None             | Gateway                   |
+| `TOOLPORT_HTTP_ALLOWED_ORIGINS`  | Comma-separated hosts whose browser `Origin` may call a gateway bound to a wildcard address.        | None             | Gateway (HTTP mode)       |
 | `TOOLPORT_HTTP_HOST`             | Host IP to bind for the HTTP endpoint.                                                              | `127.0.0.1`      | Gateway                   |
+| `TOOLPORT_HTTP_MAX_CONNECTIONS`  | Most HTTP connections served at once. More are refused.                                             | `1024`           | Gateway (HTTP mode)       |
 | `TOOLPORT_HTTP_PORT`             | Port for the HTTP endpoint (when `TOOLPORT_HTTP` is a boolean).                                     | `8765`           | Gateway                   |
 | `TOOLPORT_HTTP_TOKEN`            | Bearer token for HTTP authentication.                                                               | None             | Gateway                   |
+| `TOOLPORT_LOCK_TIMEOUT_MS`       | How long to wait for the registry file lock, in milliseconds.                                       | `5000`           | Everywhere                |
+| `TOOLPORT_NO_UPDATE_CHECK`       | Turn off the `toolport` CLI's daily check for a newer release (any non-empty value).                | None             | CLI                       |
 | `TOOLPORT_METRICS`               | Opt-in Prometheus `GET /metrics` (`1` / `true` / `yes`). Off by default.                            | Off              | Gateway (HTTP mode)       |
 | `TOOLPORT_PROFILE`               | Initial profile value for a scoped client install; live scope is resolved via `TOOLPORT_CLIENT_ID`. | None             | Clients                   |
 | `TOOLPORT_REGISTRY`              | Override the path to `registry.json`.                                                               | Config root      | Everywhere                |
 | `TOOLPORT_RESULT_BUDGET`         | Byte budget before large tool results get shaped/truncated (0 to disable).                          | `49152`          | Everywhere                |
-| `TOOLPORT_SECRET_<KEY>`          | Process env override for a specific scoped secret.                                                  | None             | Headless                  |
+| `TOOLPORT_SECRET_<KEY>`          | Env value for secret key `<KEY>` on servers you defined. Team and shared servers never read it.     | None             | Headless                  |
 | `TOOLPORT_SECRET_KEY`            | Passphrase to activate the `secrets.enc` file backend.                                              | None             | Headless                  |
 | `TOOLPORT_SEMANTIC`              | Toggle semantic search (`on` or `off`).                                                             | Registry setting | Gateway / semantic search |
 | `CONDUIT_TARGET_TRIPLE`          | Packaged fallback target architecture (internal build-time only).                                   | None             | Desktop                   |
@@ -452,12 +527,13 @@ headless and Docker configs do not break on upgrade.
 - **Client config writers** (Cursor/Claude local JSON) still need the desktop
   app or a one-time manual URL in the client config, which is what sandboxed
   setups usually want anyway.
-- **Code Mode** (`toolport_run_script`) is **off by default**. Upgrades keep the
-  1.x choice. Enable it under Settings > Tools, with `"codeMode": true`,
-  or with `TOOLPORT_CODE_MODE=1`. It is not a security boundary:
-  agents supply JS that can call many tools in one round-trip; each call still
-  hits the same scope and approval gates. Shared multi-tenant gateways that do
-  not want the surface should set `"codeMode": false` in the registry.
+- **Code Mode** (`toolport_run_script`) is **on by default**. Upgrades keep the
+  1.x choice. It is not a security boundary: agents supply JS that can call
+  many tools in one round-trip; each call still hits the same scope, approval,
+  content-defense and redaction gates. Shared multi-tenant HTTP gateways that
+  do not want the surface should turn it off under Settings > Tools or set
+  `"codeMode": false` in the registry. `TOOLPORT_CODE_MODE=1` force-enables it
+  even when the registry has it off.
 - Open WebUI details: [openwebui.md](./openwebui.md).
 
 ## Remove client connections

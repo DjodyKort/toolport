@@ -293,6 +293,7 @@ fn server_fields(spec: &ServerSpec) -> crate::registry_controller::ServerFields 
         cwd: spec.cwd.clone(),
         inherit_env: spec.inherit_env,
         hide_prompts: None,
+        prefer_modern: None,
     }
 }
 

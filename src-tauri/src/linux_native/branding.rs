@@ -8,8 +8,25 @@ fn centered_logo(image: gtk::Image) -> gtk::Image {
     image
 }
 
+thread_local! {
+    /// Decoded logos, keyed by the address of their embedded bytes. Every row
+    /// for one client or server shares a texture instead of decoding it again.
+    static TEXTURES: std::cell::RefCell<std::collections::HashMap<usize, gtk::gdk::Texture>> =
+        std::cell::RefCell::default();
+}
+
+fn texture(bytes: &'static [u8]) -> Option<gtk::gdk::Texture> {
+    let key = bytes.as_ptr() as usize;
+    if let Some(texture) = TEXTURES.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(texture);
+    }
+    let texture = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes)).ok()?;
+    TEXTURES.with(|cache| cache.borrow_mut().insert(key, texture.clone()));
+    Some(texture)
+}
+
 fn png_image(bytes: &'static [u8], css_class: &str) -> gtk::Image {
-    let image = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes))
+    let image = texture(bytes)
         .map(|texture| gtk::Image::from_paintable(Some(&texture)))
         .unwrap_or_default();
     image.add_css_class(css_class);
@@ -55,7 +72,7 @@ pub(super) fn client_logo(id: &str) -> gtk::Image {
         "claude-desktop" => Some(include_bytes!("../../icons/client-logos/claude.png")),
         "claude-code" => Some(include_bytes!("../../icons/client-logos/claude-code.png")),
         "cursor" => Some(include_bytes!("../../icons/client-logos/cursor.png")),
-        "vscode" => Some(include_bytes!("../../icons/client-logos/vscode.png")),
+        "vscode" | "vscode-insiders" => Some(include_bytes!("../../icons/client-logos/vscode.png")),
         "codex" => Some(include_bytes!("../../icons/client-logos/codex.png")),
         "antigravity" => Some(include_bytes!("../../icons/client-logos/antigravity.png")),
         "gemini-cli" => Some(include_bytes!("../../icons/client-logos/gemini-cli.png")),
@@ -98,6 +115,12 @@ pub(super) fn client_logo(id: &str) -> gtk::Image {
         "jan" => Some(include_bytes!("../../icons/client-logos/jan.png")),
         "witsy" => Some(include_bytes!("../../icons/client-logos/witsy.png")),
         "zcode" => Some(include_bytes!("../../icons/client-logos/zcode.png")),
+        "codebuddy-code" => Some(include_bytes!(
+            "../../icons/client-logos/codebuddy-code.png"
+        )),
+        "workbuddy" | "workbuddy-ai" => {
+            Some(include_bytes!("../../icons/client-logos/workbuddy.png"))
+        }
         _ => None,
     };
     bytes.map_or_else(
@@ -128,6 +151,7 @@ fn name_has_word(name: &str, needle: &str) -> bool {
 fn server_logo_key(name: &str) -> Option<&'static str> {
     let name = name.to_lowercase();
     [
+        ("agent-inception", "agent-inception"),
         ("agent-qa", "agent-qa"),
         ("stripe", "stripe"),
         ("github", "github"),
@@ -210,6 +234,9 @@ fn server_logo_key(name: &str) -> Option<&'static str> {
 
 pub(super) fn server_logo(name: &str, transport: &str) -> gtk::Image {
     let bytes: Option<&'static [u8]> = match server_logo_key(name) {
+        Some("agent-inception") => Some(include_bytes!(
+            "../../icons/server-logos/agent-inception.png"
+        )),
         Some("agent-qa") => Some(include_bytes!("../../icons/server-logos/agent-qa.png")),
         Some("stripe") => Some(include_bytes!("../../icons/server-logos/stripe.png")),
         Some("github") => Some(include_bytes!("../../icons/server-logos/github.png")),
@@ -376,6 +403,7 @@ mod tests {
 
     #[test]
     fn curated_variants_map_to_provider_marks() {
+        assert_eq!(server_logo_key("agent-inception"), Some("agent-inception"));
         assert_eq!(server_logo_key("Stripe (Full API)"), Some("stripe"));
         assert_eq!(server_logo_key("Cloudflare Docs"), Some("cloudflare"));
         assert_eq!(server_logo_key("Jira Production"), Some("jira"));

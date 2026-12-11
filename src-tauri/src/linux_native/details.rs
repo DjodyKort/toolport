@@ -129,7 +129,7 @@ fn find_class(root: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
     None
 }
 
-fn find_named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+pub(super) fn find_named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     if root.widget_name() == name {
         return Some(root.clone());
     }
@@ -417,6 +417,13 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     let body = page_body(24);
     let info = gtk::Box::new(gtk::Orientation::Vertical, 8);
     info.append(&client_rows::status_badge(client));
+    let joined = client.shared().filter(|s| s.joined).map(|s| &s.with);
+    if let Some(carrier) = &joined {
+        let badge = formatted_message("Shared with {client}", &[("client", carrier)], &[]);
+        badge.remove_css_class("toolport-muted");
+        client_rows::style_badge(&badge, "info");
+        info.append(&badge);
+    }
     if let Some(detected) = &client.detected {
         info.append(&text(&detected.config_path, true));
     } else if let Some(profile) = &client.claude_profile {
@@ -440,7 +447,7 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
             .unwrap_or(0) as u32,
     );
     bound_dropdown(&scope);
-    scope.set_sensitive(writable && !customized);
+    scope.set_sensitive(writable && !customized && joined.is_none());
     scope.update_property(&[gtk::accessible::Property::Label(&crate::i18n::tr("Access"))]);
     let selected_scope = Rc::new(RefCell::new(client.scope_id.clone()));
     let saved = selected_scope.clone();
@@ -454,7 +461,14 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     access_label.set_valign(gtk::Align::Center);
     actions.append(&access_label);
     actions.append(&scope);
-    if connected && !customized {
+    if let Some(carrier) = &joined {
+        actions.append(&formatted_message(
+            "Uses {client}'s access settings (they share one config file).",
+            &[("client", carrier)],
+            &[],
+        ));
+    }
+    if connected && !customized && joined.is_none() {
         let apply = l10n::button("Apply");
         apply.add_css_class("toolport-secondary-action");
         apply.set_sensitive(false);
@@ -483,28 +497,28 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
         });
         actions.append(&apply);
     }
-    let action = l10n::button(if customized || client.legacy_bearer_argv {
+    let reset = joined.is_none() && (customized || client.legacy_bearer_argv);
+    let disconnect = connected || (customized && joined.is_some());
+    let action = l10n::button(if reset {
         client_reset_label(client)
-    } else if connected {
+    } else if disconnect {
         "Disconnect"
     } else {
         "Connect to Toolport"
     });
-    action.add_css_class(if connected {
+    action.add_css_class(if disconnect && !reset {
         "toolport-destructive"
     } else {
         "suggested-action"
     });
-    action.set_sensitive(
-        writable && (connected || customized || client.legacy_bearer_argv || client.app_present),
-    );
+    action.set_sensitive(writable && (disconnect || reset || client.app_present));
     let c = client.clone();
     let p = page.clone();
     let scope_for_connect = selected_scope.clone();
     action.connect_clicked(move |button| {
-        if customized || c.legacy_bearer_argv {
+        if reset {
             confirm_client_reset(&c, button.clone(), p.clone());
-        } else if connected {
+        } else if disconnect {
             confirm_client_disconnect(&c, button.clone(), p.clone());
         } else {
             let mut c = c.clone();
@@ -513,9 +527,7 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
         }
     });
     actions.append(&action);
-    if (customized || client.legacy_bearer_argv)
-        && client.gateway_state != state::ClientGatewayState::Disconnected
-    {
+    if reset && client.gateway_state != state::ClientGatewayState::Disconnected {
         let disconnect = l10n::button("Disconnect");
         disconnect.add_css_class("toolport-destructive");
         disconnect.set_sensitive(writable);
@@ -545,23 +557,13 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
         ));
     }
     page.append_recoveries(&body, Some(&client.id));
-    if let Some((id, notice)) = page.detail_notice.borrow().as_ref() {
-        if id == &client.id {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let label = text(notice, false);
-            label.set_hexpand(true);
-            row.append(&label);
-            let dismiss = header_icon_button("window-close-symbolic");
-            l10n::bind_tooltip(&dismiss, "Dismiss restart reminder");
-            let p = page.clone();
-            let row_for_dismiss = row.clone();
-            dismiss.connect_clicked(move |_| {
-                p.detail_notice.borrow_mut().take();
-                row_for_dismiss.set_visible(false);
-            });
-            row.append(&dismiss);
-            body.append(&row);
-        }
+    if let Some(shown) = page.notice_for(&client.id) {
+        let p = page.clone();
+        let (_, title, text) = &shown;
+        body.append(&super::restart_notice(title, text, {
+            let shown = shown.clone();
+            move || p.dismiss_notice(&shown)
+        }));
     }
     if customized {
         body.append(&message("Toolport is leaving your hand-edited gateway entry as-is. Reset it only if you want Toolport to manage the entry."));
@@ -636,17 +638,37 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     page.details.push(&client.id, &root);
 }
 
+/// The discovery picker's choices in order, matching the React Select.
+const DISCOVERY_PICKER_MODES: [Option<&str>; 5] = [
+    None,
+    Some("lazy"),
+    Some("grouped"),
+    Some("full"),
+    Some("code-mode"),
+];
+
+/// The picker row for a stored override: its canonical mode (so `codemode` shows as
+/// Code mode, as the gateway reads it), else Auto.
+fn discovery_picker_index(stored: Option<&str>) -> u32 {
+    let chosen = stored.and_then(crate::clients::chosen_discovery_mode);
+    DISCOVERY_PICKER_MODES
+        .iter()
+        .position(|m| *m == chosen)
+        .unwrap_or(0) as u32
+}
+
 fn discovery_picker(
     client: &state::ClientView,
     page: &ClientPage,
     write: fn(&str, Option<&str>) -> Result<crate::registry::Registry, String>,
 ) -> gtk::DropDown {
-    let modes = [None, Some("lazy"), Some("grouped"), Some("full")];
+    let modes = DISCOVERY_PICKER_MODES;
     let mode = gtk::DropDown::from_strings(&[
         &crate::i18n::tr("Auto"),
         &crate::i18n::tr("Lazy · search"),
         &crate::i18n::tr("Grouped · per-server"),
         &crate::i18n::tr("Full · every tool"),
+        &crate::i18n::tr("Code mode · scripts"),
     ]);
     super::quiet_tooltips::guard_dropdown(&mode);
     bound_dropdown(&mode);
@@ -657,19 +679,19 @@ fn discovery_picker(
             "Lazy · search",
             "Grouped · per-server",
             "Full · every tool",
+            "Code mode · scripts",
         ],
     );
-    mode.set_selected(
-        modes
-            .iter()
-            .position(|m| *m == client.discovery_mode.as_deref())
-            .unwrap_or(0) as u32,
-    );
-    mode.set_sensitive(!client.config_error);
+    mode.set_selected(discovery_picker_index(client.discovery_mode.as_deref()));
+    let joined = client.shared().is_some_and(|shared| shared.joined);
+    mode.set_sensitive(!client.config_error && !joined);
     mode.set_valign(gtk::Align::Start);
     mode.update_property(&[gtk::accessible::Property::Label(&crate::i18n::tr(
         "Discovery mode",
     ))]);
+    if joined {
+        return mode;
+    }
     let updating = Rc::new(std::cell::Cell::new(false));
     let persisted = Rc::new(std::cell::Cell::new(mode.selected()));
     let c = client.clone();
@@ -690,30 +712,40 @@ fn discovery_picker(
         let updating = updating.clone();
         let persisted = persisted.clone();
         gtk::glib::spawn_future_local(async move {
+            let client_id = id.clone();
             let result = gtk::gio::spawn_blocking(move || write(&id, mode)).await;
+            // Feedback for a page that closed meanwhile is dropped: it would land on
+            // whichever client is open now and replace that client's notice.
+            let still_open = p.details.selected.borrow().as_deref() == Some(client_id.as_str());
             match result {
                 Ok(Ok(_)) => {
                     persisted.set(control.selected());
                     updating.set(false);
-                    p.show_confirmation(&crate::i18n::trf(
-                        "Updated discovery for {value0}.",
-                        &[("value0", &name)],
-                    ));
+                    if still_open {
+                        p.show_confirmation(&crate::i18n::trf(
+                            "Updated discovery for {value0}.",
+                            &[("value0", &name)],
+                        ));
+                    }
                     p.refresh();
                 }
                 Ok(Err(e)) => {
                     control.set_selected(persisted.get());
                     updating.set(false);
                     control.set_sensitive(true);
-                    p.show_error(&e);
+                    if still_open {
+                        p.show_error(&e);
+                    }
                 }
                 Err(_) => {
                     control.set_selected(persisted.get());
                     updating.set(false);
                     control.set_sensitive(true);
-                    p.show_error(&crate::i18n::tr(
-                        "the discovery update stopped unexpectedly",
-                    ));
+                    if still_open {
+                        p.show_error(&crate::i18n::tr(
+                            "the discovery update stopped unexpectedly",
+                        ));
+                    }
                 }
             }
         });
@@ -868,22 +900,74 @@ fn render_reachable(root: &gtk::Box, client: &state::ClientView, names: &[String
     root.append(&frame);
 }
 
+/// One row of a client's import list.
+struct ImportRow<'a> {
+    server: &'a crate::clients::McpServer,
+    /// The review's id for a server Import would add; `None` when already imported.
+    connection: Option<&'a str>,
+    plugin: bool,
+    imported: bool,
+    /// Only the keychain could tell whether it is in Toolport; review checks.
+    unconfirmed: bool,
+}
+
+/// What Import would add (named as it would be saved), then what only review can
+/// check, then the client's servers already in Toolport, as React's ClientDetail
+/// lists them. All come from the backend identity rule.
+fn import_rows<'a>(
+    detected: &'a state::ClientDetailData,
+    imported_names: &[String],
+) -> Vec<ImportRow<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    let imported = detected
+        .servers
+        .iter()
+        .map(|server| (server, false))
+        .chain(detected.plugin_servers.iter().map(|server| (server, true)))
+        .filter(|(server, _)| {
+            !crate::clients::detected_is_gateway(server)
+                && imported_names.contains(&server.name.to_lowercase())
+                && seen.insert(server.name.to_lowercase())
+        })
+        .map(|(server, plugin)| ImportRow {
+            server,
+            connection: None,
+            plugin,
+            imported: true,
+            unconfirmed: false,
+        });
+    let listed = |rows: &'a Vec<_>, unconfirmed| {
+        rows.iter().map(
+            move |(server, plugin, connection): &'a (_, bool, String)| ImportRow {
+                server,
+                connection: Some(connection.as_str()),
+                plugin: *plugin,
+                imported: false,
+                unconfirmed,
+            },
+        )
+    };
+    listed(&detected.1, false)
+        .chain(listed(&detected.2, true))
+        .chain(imported)
+        .collect()
+}
+
+/// Whether the list may say everything here is already in Toolport: not while review
+/// still has to check a server.
+fn everything_in_toolport(rows: &[ImportRow]) -> bool {
+    rows.iter().all(|row| row.imported)
+}
+
 fn client_imports(
     body: &gtk::Box,
-    detected: &crate::clients::DetectedClient,
+    detected: &state::ClientDetailData,
     page: &ClientPage,
     writable: bool,
     imported_names: &[String],
     selected_scope: Rc<RefCell<Option<String>>>,
 ) {
-    let mut seen = std::collections::HashSet::new();
-    let servers = detected
-        .servers
-        .iter()
-        .filter(|s| !crate::clients::detected_is_gateway(s))
-        .chain(detected.plugin_servers.iter())
-        .filter(|server| seen.insert(server.name.to_lowercase()))
-        .collect::<Vec<_>>();
+    let servers = import_rows(detected, imported_names);
     if servers.is_empty() {
         return;
     }
@@ -899,11 +983,7 @@ fn client_imports(
     how.set_label_widget(Some(&message("How importing works")));
     how.set_child(Some(&explanation));
     body.append(&how);
-    if detected.gateway_installed
-        && servers
-            .iter()
-            .any(|s| !imported_names.contains(&s.name.to_lowercase()))
-    {
+    if detected.gateway_installed && servers.iter().any(|row| !row.imported && !row.unconfirmed) {
         let warning = formatted_message("{client} is already connected to Toolport. Import on its own leaves a copy here too, so these tools load twice, once directly and once through the gateway. Use {review} to avoid that.", &[("client", &detected.name)], &[("review", "Review and connect")]);
         warning.add_css_class("toolport-feedback");
         warning.add_css_class("warning");
@@ -916,8 +996,14 @@ fn client_imports(
     import.set_sensitive(writable);
     let keys = servers
         .iter()
-        .filter(|s| !imported_names.contains(&s.name.to_lowercase()))
-        .map(|s| ImportSelection::new(&detected.id, s))
+        .filter(|row| !row.unconfirmed)
+        .filter_map(|row| {
+            Some(ImportSelection::new(
+                &detected.id,
+                row.server,
+                row.connection?,
+            ))
+        })
         .collect::<Vec<_>>();
     import.set_sensitive(writable && !keys.is_empty());
     import.set_visible(!keys.is_empty());
@@ -928,13 +1014,14 @@ fn client_imports(
             &[("value1", ""), ("value2", &count.to_string())],
         )
     });
-    let all_imported = keys.is_empty();
+    let all_imported = everything_in_toolport(&servers);
     let p = page.clone();
     import.connect_clicked(move |_| review_imports(&p, keys.clone()));
     all.append(&import);
-    if servers
+    if detected
+        .servers
         .iter()
-        .any(|s| detected.servers.iter().any(|local| std::ptr::eq(*s, local)))
+        .any(|s| !crate::clients::detected_is_gateway(s))
     {
         let review = l10n::button("Review and connect");
         review.add_css_class("toolport-secondary-action");
@@ -957,7 +1044,14 @@ fn client_imports(
     }
     body.append(&all);
     let group = row_group();
-    for server in servers {
+    for ImportRow {
+        server,
+        connection,
+        plugin,
+        imported,
+        unconfirmed,
+    } in servers
+    {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 8);
         row.add_css_class("toolport-card");
         let copy = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -965,7 +1059,7 @@ fn client_imports(
         name.remove_css_class("toolport-muted");
         name.add_css_class("heading");
         copy.append(&name);
-        let shown = ImportSelection::new(&detected.id, server);
+        let shown = ImportSelection::new(&detected.id, server, "");
         let target = shown
             .command
             .map(|command| {
@@ -976,23 +1070,32 @@ fn client_imports(
             })
             .unwrap_or_else(|| shown.url.unwrap_or_default());
         copy.append(&text(&target, true));
-        if detected
-            .plugin_servers
-            .iter()
-            .any(|plugin| std::ptr::eq(plugin, server))
-        {
+        if plugin {
             let badge = message("plugin");
             badge.add_css_class("toolport-badge");
             badge.add_css_class("off");
             badge.set_halign(gtk::Align::Start);
             copy.append(&badge);
         }
-        let imported = imported_names.contains(&server.name.to_lowercase());
-        let import = l10n::button(if imported { "in Toolport" } else { "Import" });
+        if unconfirmed {
+            copy.append(&message(
+                "Open the review to check whether this is already in Toolport.",
+            ));
+        }
+        let import = l10n::button(if imported {
+            "in Toolport"
+        } else if unconfirmed {
+            "Review"
+        } else {
+            "Import"
+        });
         import.add_css_class("toolport-secondary-action");
         import.set_halign(gtk::Align::End);
         import.set_sensitive(writable && !imported);
-        let key = ImportSelection::new(&detected.id, server);
+        let mut key = ImportSelection::new(&detected.id, server, connection.unwrap_or_default());
+        if unconfirmed {
+            key.unconfirmed = Some(server.name.clone());
+        }
         let p = page.clone();
         import.connect_clicked(move |_| review_imports(&p, vec![key.clone()]));
         row.append(&page_header::HeaderWrap::new(&copy, &import));
@@ -1022,19 +1125,20 @@ fn client_imports(
 #[derive(Clone)]
 struct ImportSelection {
     client_id: String,
-    name: String,
-    transport: String,
+    connection: String,
+    /// The shown name of a server only review can check.
+    unconfirmed: Option<String>,
     command: Option<String>,
     args: Vec<String>,
     url: Option<String>,
 }
 
 impl ImportSelection {
-    fn new(client_id: &str, server: &crate::clients::McpServer) -> Self {
+    fn new(client_id: &str, server: &crate::clients::McpServer, connection: &str) -> Self {
         Self {
             client_id: client_id.into(),
-            name: server.name.clone(),
-            transport: server.transport.clone(),
+            connection: connection.into(),
+            unconfirmed: None,
             command: server.command.as_ref().map(|c| {
                 if crate::registry::arg_looks_secret(c) {
                     "<command>".into()
@@ -1050,30 +1154,41 @@ impl ImportSelection {
         }
     }
     fn matches(&self, item: &crate::registry_controller::ClientImportCandidate) -> bool {
-        self.client_id == item.client_id
-            && self.name == item.name
-            && self.transport == item.transport
-            && self.command == item.command
-            && self.args == item.args
-            && self.url == item.url
+        // By connection id: the saved name can differ between the list and the review,
+        // and two servers whose secrets differ can show the same redacted definition.
+        self.client_id == item.client_id && self.connection == item.connection
     }
 }
 
+/// The review items for `keys`, and the names of unconfirmed servers review found
+/// already in Toolport (it lists only what Import would change).
 fn selected_imports(
     keys: &[ImportSelection],
     items: Vec<crate::registry_controller::ClientImportCandidate>,
-) -> Result<Vec<crate::registry_controller::ClientImportCandidate>, String> {
-    keys.iter()
-        .map(|key| {
-            items
-                .iter()
-                .find(|item| key.matches(item))
-                .cloned()
-                .ok_or_else(|| {
-                    crate::i18n::tr("Server changed. Refresh the client and review again.")
-                })
-        })
-        .collect()
+) -> Result<
+    (
+        Vec<crate::registry_controller::ClientImportCandidate>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let mut picked = Vec::new();
+    let mut in_toolport = Vec::new();
+    for key in keys {
+        match (
+            items.iter().find(|item| key.matches(item)),
+            &key.unconfirmed,
+        ) {
+            (Some(item), _) => picked.push(item.clone()),
+            (None, Some(name)) => in_toolport.push(name.clone()),
+            (None, None) => {
+                return Err(crate::i18n::tr(
+                    "Server changed. Refresh the client and review again.",
+                ))
+            }
+        }
+    }
+    Ok((picked, in_toolport))
 }
 
 fn review_imports(page: &ClientPage, keys: Vec<ImportSelection>) {
@@ -1089,7 +1204,13 @@ fn review_imports(page: &ClientPage, keys: Vec<ImportSelection>) {
         })
         .await
         {
-            Ok(Ok(items)) if !items.is_empty() => page.show_import_review(items),
+            Ok(Ok((items, _))) if !items.is_empty() => page.show_import_review(items),
+            Ok(Ok((_, in_toolport))) if !in_toolport.is_empty() => {
+                page.show_confirmation(&crate::i18n::trf(
+                    "{value0} is already in Toolport.",
+                    &[("value0", &in_toolport.join(", "))],
+                ))
+            }
             Ok(Ok(_)) => page.show_confirmation(&crate::i18n::tr("Nothing new to import")),
             Ok(Err(e)) => page.show_error(&e),
             Err(_) => page.show_error(&crate::i18n::tr("The import scan stopped unexpectedly.")),
@@ -1121,6 +1242,63 @@ mod tests {
     }
 
     use super::*;
+    /// GTK opens a dropdown's list at the button's width. A short choice on the button
+    /// ("Auto") must not squeeze the longer choices into broken words in the open list.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn open_list_keeps_whole_words_under_a_short_button() {
+        let _app = app();
+        let choices = [
+            "Auto",
+            "Lazy · search",
+            "Grouped · per-server",
+            "Full · every tool",
+            "Code mode · scripts",
+        ];
+        let control = gtk::DropDown::from_strings(&choices);
+        bound_dropdown(&control);
+        control.set_halign(gtk::Align::Start);
+        let window = gtk::Window::builder()
+            .default_width(480)
+            .default_height(600)
+            .child(&control)
+            .build();
+        window.present();
+        let context = gtk::glib::MainContext::default();
+        let settle = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        settle();
+        control.activate();
+        settle();
+        let labels = widgets(control.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .filter(|l| l.is_mapped() && choices[1..].contains(&l.text().as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels.len(),
+            choices.len() - 1,
+            "the open list shows the longer choices"
+        );
+        for label in labels {
+            let (one_line, _) = label.create_pango_layout(Some(&label.text())).pixel_size();
+            assert!(
+                label.width() >= one_line,
+                "{} is {}px wide, needs {one_line}px on one line",
+                label.text(),
+                label.width()
+            );
+        }
+        window.close();
+    }
+
     #[test]
     fn b5_import_selection_rejects_other_profiles_and_changed_definitions() {
         let server = crate::clients::McpServer {
@@ -1131,7 +1309,7 @@ mod tests {
             url: None,
             env_keys: vec![],
         };
-        let selection = ImportSelection::new("claude:work", &server);
+        let selection = ImportSelection::new("claude:work", &server, "connection:notes");
         let candidate = crate::registry_controller::ClientImportCandidate {
             client_id: "claude:work".into(),
             key: "notes".into(),
@@ -1141,7 +1319,10 @@ mod tests {
             args: vec![],
             url: None,
             credentials: vec![],
+            skipped_env: Vec::new(),
             unsupported: None,
+            source_name: None,
+            connection: "connection:notes".into(),
         };
         assert!(
             selected_imports(std::slice::from_ref(&selection), vec![candidate.clone()]).is_ok()
@@ -1154,17 +1335,139 @@ mod tests {
             url: Some("https://example.test/?token=private-value".into()),
             ..server
         };
-        let shown = ImportSelection::new("claude:work", &secret);
+        let shown = ImportSelection::new("claude:work", &secret, "");
         assert!(!shown.args.join(" ").contains("private-value"));
         assert!(!shown.url.unwrap().contains("private-value"));
+        // A changed definition is another connection.
         let mut changed = candidate.clone();
         changed.args.push("--changed".into());
+        changed.connection = "connection:changed".into();
         assert!(selected_imports(
             std::slice::from_ref(&selection),
             vec![candidate, changed.clone()]
         )
         .is_ok());
-        assert!(selected_imports(&[selection], vec![changed]).is_err());
+        assert!(selected_imports(std::slice::from_ref(&selection), vec![changed.clone()]).is_err());
+        // An unconfirmed server review leaves out is already in Toolport, not changed.
+        let mut unconfirmed = selection;
+        unconfirmed.unconfirmed = Some("Notes".into());
+        assert_eq!(
+            selected_imports(&[unconfirmed], vec![changed]).unwrap(),
+            (Vec::new(), vec!["Notes".to_string()])
+        );
+    }
+    #[test]
+    fn rows_whose_secrets_redact_alike_review_their_own_server() {
+        let twin = |name: &str, token: &str| crate::clients::McpServer {
+            name: name.into(),
+            transport: "http".into(),
+            command: None,
+            args: vec![],
+            url: Some(format!("https://example.test/mcp?token={token}")),
+            env_keys: vec![],
+        };
+        let item =
+            |name: &str, connection: &str| crate::registry_controller::ClientImportCandidate {
+                client_id: "claude-code".into(),
+                key: format!("key-{name}"),
+                name: name.into(),
+                transport: "http".into(),
+                command: None,
+                args: vec![],
+                url: Some("https://example.test/mcp".into()),
+                credentials: vec![],
+                skipped_env: Vec::new(),
+                unsupported: None,
+                source_name: None,
+                connection: connection.into(),
+            };
+        let items = vec![
+            item("personal", "connection:a"),
+            item("work", "connection:b"),
+        ];
+        let work = ImportSelection::new("claude-code", &twin("work", "B"), "connection:b");
+        let personal = ImportSelection::new("claude-code", &twin("personal", "A"), "connection:a");
+        let picked = selected_imports(std::slice::from_ref(&work), items.clone())
+            .unwrap()
+            .0;
+        assert_eq!(picked[0].name, "work");
+        let picked = selected_imports(&[personal, work], items).unwrap().0;
+        let keys = picked.iter().map(|i| i.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["key-personal", "key-work"]);
+    }
+
+    #[test]
+    fn import_list_uses_backend_candidates_then_servers_already_in_toolport() {
+        let server = |name: &str, command: &str| crate::clients::McpServer {
+            name: name.into(),
+            transport: "stdio".into(),
+            command: Some(command.into()),
+            args: vec![],
+            url: None,
+            env_keys: vec![],
+        };
+        let remote = crate::clients::McpServer {
+            transport: "http".into(),
+            command: None,
+            url: Some("https://api.githubcopilot.com/mcp/".into()),
+            ..server("github", "")
+        };
+        let detected = state::ClientDetailData(
+            state::tests::detected_fixture(
+                vec![
+                    remote.clone(),
+                    server("notes", "notes-mcp"),
+                    server("unconfirmed", "vaulted"),
+                ],
+                vec![server("notes", "notes-mcp"), server("linear", "linear-mcp")],
+            ),
+            vec![
+                (
+                    crate::clients::McpServer {
+                        name: "github (2)".into(),
+                        ..remote
+                    },
+                    false,
+                    "connection:remote".into(),
+                ),
+                (
+                    server("linear", "linear-mcp"),
+                    true,
+                    "connection:linear".into(),
+                ),
+            ],
+            vec![(
+                server("unconfirmed", "vaulted"),
+                false,
+                "connection:unconfirmed".into(),
+            )],
+        );
+        let rows = import_rows(&detected, &["notes".into()]);
+        let shown = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.server.name.as_str(),
+                    row.plugin,
+                    row.imported,
+                    row.unconfirmed,
+                )
+            })
+            .collect::<Vec<_>>();
+        // The remote github is offered despite the name, the plugin keeps its badge,
+        // a server only review can check is listed as such, and notes is listed once
+        // as in Toolport.
+        assert_eq!(
+            shown,
+            [
+                ("github (2)", false, false, false),
+                ("linear", true, false, false),
+                ("unconfirmed", false, false, true),
+                ("notes", false, true, false)
+            ]
+        );
+        assert!(!everything_in_toolport(&rows[2..]));
+        assert!(everything_in_toolport(&rows[3..]));
     }
     fn widgets(root: &gtk::Widget) -> Vec<gtk::Widget> {
         let mut all = vec![root.clone()];
@@ -1228,6 +1531,320 @@ mod tests {
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         app
     }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn shared_client_details_track_carrier_access_and_translate_disconnect() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let _env = crate::clients::env_test_lock();
+            let home = crate::registry::conduit_dir().unwrap().join("home");
+            let _home = crate::clients::TestHome::set(&home);
+            let _xdg = crate::clients::EnvRestore::set("XDG_CONFIG_HOME", &home);
+            std::fs::create_dir_all(home.join("devin")).unwrap();
+            crate::i18n::set_language("en").unwrap();
+            let connect = crate::registry_controller::connect_client_stdio;
+            connect("windsurf", None, false).unwrap();
+            connect("devin-cli", None, false).unwrap();
+            let discovery = crate::registry_controller::set_client_discovery;
+            discovery("windsurf", Some("lazy")).unwrap();
+            discovery("devin-cli", Some("full")).unwrap();
+
+            let app = app();
+            let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+            let page = ClientPage::new(&app, servers);
+            let window = adw::ApplicationWindow::builder()
+                .application(&app)
+                .content(&page.root)
+                .build();
+            let open = |id: &str| {
+                find_named(page.root.upcast_ref(), &format!("detail-open:{id}"))
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                page.details.stack.child_by_name("detail").unwrap()
+            };
+            let picker = |root: &gtk::Widget, index| {
+                widgets(root)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+                    .nth(index)
+                    .unwrap()
+            };
+            let access = |root: &gtk::Widget| picker(root, 0);
+            let discovery_picker = |root: &gtk::Widget| picker(root, 1);
+            let button = |root: &gtk::Widget, label| {
+                widgets(root)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| button.label().as_deref() == Some(label))
+            };
+            let message_dialog = || {
+                #[allow(deprecated)]
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+                    .find(|dialog| dialog.is_visible())
+                    .unwrap()
+            };
+            let disconnect = |detail: &gtk::Widget| {
+                assert_eq!(
+                    widgets(detail)
+                        .iter()
+                        .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                        .filter(|button| button.label().as_deref() == Some("Disconnect"))
+                        .count(),
+                    1
+                );
+                let action = button(detail, "Disconnect").unwrap();
+                assert!(action.is_sensitive());
+                assert!(action.has_css_class("toolport-destructive"));
+                action.emit_clicked();
+                message_dialog()
+            };
+            let scan = || page.render(state::detect_client_views().unwrap());
+            scan();
+            window.present();
+            let detail = open("devin-cli");
+            let badge = widgets(&detail)
+                .into_iter()
+                .find_map(|widget| {
+                    widget
+                        .downcast::<gtk::Label>()
+                        .ok()
+                        .filter(|label| label.text() == "Shared with Devin Desktop (Cascade)")
+                })
+                .unwrap();
+            assert!(badge.has_css_class("toolport-badge"));
+            assert!(badge.has_css_class("info"));
+            assert!(!access(&detail).is_sensitive());
+            assert_eq!(access(&detail).selected(), 0);
+            assert!(!discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 1);
+            let notify =
+                gtk::glib::subclass::SignalId::lookup("notify", gtk::DropDown::static_type())
+                    .unwrap();
+            let has_discovery_writer = |root: &gtk::Widget| {
+                gtk::glib::signal::signal_has_handler_pending(
+                    &discovery_picker(root),
+                    notify,
+                    Some(gtk::glib::Quark::from_str("selected")),
+                    false,
+                )
+            };
+            assert!(!has_discovery_writer(&detail));
+
+            let updated =
+                connect("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
+            discovery("windsurf", Some("grouped")).unwrap();
+            assert_eq!(
+                updated.registry.client_scopes.get("windsurf"),
+                Some(&updated.registry.all_access_id())
+            );
+            let snapshot = state::detect_client_views().unwrap();
+            let joined = snapshot
+                .clients
+                .iter()
+                .find(|c| c.id == "devin-cli")
+                .unwrap();
+            assert_eq!(
+                joined.scope_id.as_deref(),
+                Some(crate::registry::ALL_ENABLED_ACCESS),
+                "carrier scopes: {:?}, shared entry: {:?}",
+                updated.registry.client_scopes,
+                joined.detected.as_ref().and_then(|d| d.shared.as_ref())
+            );
+            for (id, editable) in [("windsurf", true), ("devin-cli", false)] {
+                let row_client = snapshot.clients.iter().find(|c| c.id == id).unwrap();
+                let row =
+                    client_rows::client_row(row_client, page.clone(), client_rows::RowStyle::Line);
+                let menus = widgets(row.upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::MenuButton>().ok())
+                    .collect::<Vec<_>>();
+                let [scope, actions] = menus.as_slice() else {
+                    panic!("expected an Access menu and an actions menu for {id}")
+                };
+                assert_eq!(scope.is_sensitive(), editable);
+                let grouped = widgets(actions.popover().unwrap().upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|action| {
+                        action
+                            .child()
+                            .and_downcast::<gtk::Box>()
+                            .and_then(|row| row.first_child())
+                            .and_downcast::<gtk::Label>()
+                            .is_some_and(|label| label.text() == "Grouped search")
+                    })
+                    .unwrap();
+                assert_eq!(grouped.is_sensitive(), editable);
+                let mut legacy = row_client.clone();
+                legacy.legacy_bearer_argv = true;
+                let row =
+                    client_rows::client_row(&legacy, page.clone(), client_rows::RowStyle::Line);
+                assert_eq!(
+                    button(row.upcast_ref(), "Review migration to stdio").is_some(),
+                    editable,
+                );
+            }
+            page.render(snapshot);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(!discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 2);
+            let picker = access(&detail);
+            assert!(!picker.is_sensitive());
+            assert_eq!(
+                picker
+                    .selected_item()
+                    .and_downcast::<gtk::StringObject>()
+                    .unwrap()
+                    .string(),
+                "All enabled servers"
+            );
+            crate::registry::update(|registry| {
+                let scope = registry.default_access_id();
+                registry.set_client_scope("windsurf", Some(&scope));
+                Ok(())
+            })
+            .unwrap();
+            scan();
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert_eq!(access(&detail).selected(), 0);
+            let dialog = disconnect(&detail);
+            assert_eq!(
+                dialog.body(),
+                "This removes Devin Local / CLI from the shared Toolport connection. The config file and Devin Desktop (Cascade)'s setup stay as they are.",
+            );
+            dialog.response("cancel");
+
+            let detail = open("windsurf");
+            assert!(access(&detail).is_sensitive());
+            assert!(discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 2);
+            assert!(has_discovery_writer(&detail));
+            let file = home.join("devin/mcp_config.json");
+            let mut root: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+            std::fs::write(&file, root.to_string()).unwrap();
+            let snapshot = state::detect_client_views().unwrap();
+            let customized = snapshot
+                .clients
+                .iter()
+                .find(|c| c.id == "windsurf")
+                .unwrap()
+                .gateway_state;
+            assert_eq!(customized, state::ClientGatewayState::Customized);
+            page.render(snapshot);
+            let joined = open("devin-cli");
+            assert!(button(&joined, "Reset to default").is_none());
+            let joined_dialog = disconnect(&joined);
+            assert!(joined_dialog
+                .body()
+                .contains("from the shared Toolport connection"));
+            joined_dialog.response("cancel");
+            let detail = open("windsurf");
+            let reset = button(&detail, "Reset to default").unwrap();
+            assert!(reset.is_sensitive());
+            assert!(reset.has_css_class("suggested-action"));
+            reset.emit_clicked();
+            let reset_dialog = message_dialog();
+            assert_eq!(
+                reset_dialog.heading().as_deref(),
+                Some("Reset Devin Desktop (Cascade) to the default Toolport gateway?"),
+            );
+            reset_dialog.response("cancel");
+            let dialog = disconnect(&detail);
+            let english = dialog.body();
+            assert!(
+                english.contains("Toolport stays in it for Devin Local / CLI"),
+                "{english}"
+            );
+            crate::i18n::set_language("fr").unwrap();
+            l10n::refresh_bindings();
+            let french = dialog.body();
+            assert_ne!(french, english);
+            assert!(
+                french.contains("Devin Local / CLI") && french.contains("Devin Desktop (Cascade)"),
+                "{french}"
+            );
+            dialog.response("cancel");
+            crate::i18n::set_language("en").unwrap();
+            l10n::refresh_bindings();
+
+            crate::registry_controller::disconnect_client("devin-cli").unwrap();
+            // The review worker has its own scratch client paths in unit tests.
+            // Check the refusal on this thread, where the shared fixture is set.
+            let refusal =
+                crate::registry_controller::preview_client_setup("devin-cli").unwrap_err();
+            assert!(refusal.contains("Disconnect or reconnect Devin Desktop (Cascade) first."));
+            scan();
+            let detail = open("devin-cli");
+            button(&detail, "Connect to Toolport")
+                .unwrap()
+                .emit_clicked();
+            let expired = Rc::new(std::cell::Cell::new(false));
+            let flag = expired.clone();
+            let timeout =
+                gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                    flag.set(true)
+                });
+            let context = gtk::glib::MainContext::default();
+            let review = loop {
+                if let Some(review) = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                    .find(|dialog| {
+                        dialog.is_visible()
+                            && matches!(
+                                dialog.title().as_deref(),
+                                Some(
+                                    "Review and connect Devin Local / CLI"
+                                        | "Connect Devin Local / CLI"
+                                )
+                            )
+                    })
+                {
+                    break Some(review);
+                }
+                if expired.get() {
+                    break None;
+                }
+                context.iteration(true);
+            };
+            if !expired.get() {
+                timeout.remove();
+            }
+            let review = review.expect("Connect should open the setup review");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), root.to_string());
+            review.close();
+
+            let mut unavailable = fixture_client("codex@work");
+            unavailable.app_present = false;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            let connect = button(&detail, "Connect to Toolport").unwrap();
+            assert!(!connect.is_sensitive());
+            assert!(connect.has_css_class("suggested-action"));
+            assert!(button(&detail, "Disconnect").is_none());
+            unavailable.gateway_state = state::ClientGatewayState::Customized;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(button(&detail, "Reset to default").unwrap().is_sensitive());
+            unavailable.gateway_state = state::ClientGatewayState::Connected;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(button(&detail, "Disconnect").unwrap().is_sensitive());
+            unavailable.config_error = true;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(!button(&detail, "Disconnect").unwrap().is_sensitive());
+            assert!(!discovery_picker(&detail).is_sensitive());
+            window.close();
+        });
+    }
+
     /// A T3 Code home T3 Code still lists shows Remove location disabled with why, in its
     /// row and in its details, instead of hiding it or failing after a click.
     #[test]
@@ -1453,6 +2070,7 @@ mod tests {
             cwd: Some("/fixture/work".into()),
             inherit_env: false,
             hide_prompts: false,
+            prefer_modern: false,
             secret_keys: vec!["API_KEY".into()],
             plain_env: vec![],
             secret_references: Default::default(),
@@ -1460,6 +2078,7 @@ mod tests {
             enabled: false,
             requires_review: false,
             team_route_removed: false,
+            team_managed: false,
             probe_fingerprint: 1,
         };
         let snapshot = state::RegistrySnapshot {
@@ -1537,15 +2156,41 @@ mod tests {
         assert!(page.details.selected.borrow().is_none());
         window.close();
     }
+    /// The mock MCP server this test probes: `TOOLPORT_MOCK_BIN`, else the one Cargo
+    /// built in a folder above this test binary (`--features test-support --bin
+    /// mock-mcp-server`), else `~/bin/mock-mcp-server` as an omabox copy has it.
+    fn mock_mcp_server() -> String {
+        let built = std::env::current_exe()
+            .ok()
+            .map(|exe| {
+                exe.ancestors()
+                    .skip(1)
+                    .map(|dir| dir.join("mock-mcp-server"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let home = std::env::var_os("HOME")
+            .map(|home| std::path::Path::new(&home).join("bin/mock-mcp-server"));
+        std::env::var_os("TOOLPORT_MOCK_BIN")
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .chain(built)
+            .chain(home)
+            .find(|path| path.is_file())
+            .expect("build mock-mcp-server with --features test-support or set TOOLPORT_MOCK_BIN")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
-    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    #[ignore = "requires an isolated GTK desktop and mock-mcp-server"]
     fn b5_credential_save_reprobes_unchanged_detail_without_refresh() {
         let _data = crate::registry::DataDirTestEnv::new("b5-credential-refresh");
         let app = app();
         let registry = crate::registry::update(|registry| {
             registry.servers = vec![serde_json::from_value(serde_json::json!({
                 "id": "b5-credential", "name": "Credential fixture", "transport": "stdio",
-                "command": "/home/sbx/bin/mock-mcp-server", "args": [], "env": [], "enabled": true
+                "command": mock_mcp_server(), "args": [], "env": [], "enabled": true
             }))
             .unwrap()];
             Ok(())
@@ -1588,16 +2233,7 @@ mod tests {
                 .filter_map(|w| w.downcast_ref::<gtk::Label>())
                 .any(|l| l.text() == "Old credential failure")
         );
-        let editor = adw::Window::new();
-        finish_credential_update(
-            Ok(Ok(registry)),
-            "b5-credential",
-            &page,
-            &editor,
-            &gtk::Label::new(None),
-            &gtk::Button::new(),
-            "Updated",
-        );
+        finish_credential_update(Ok(Ok(registry)), "b5-credential", &page).unwrap();
         assert!(
             page.health.borrow().is_checking("b5-credential"),
             "credential completion schedules a probe even with an identical registry"
@@ -1893,6 +2529,99 @@ mod tests {
     }
 
     #[test]
+    fn discovery_picker_rows_follow_the_react_select() {
+        assert_eq!(
+            DISCOVERY_PICKER_MODES,
+            [
+                None,
+                Some("lazy"),
+                Some("grouped"),
+                Some("full"),
+                Some("code-mode")
+            ]
+        );
+        assert_eq!(discovery_picker_index(None), 0);
+        assert_eq!(discovery_picker_index(Some("lazy")), 1);
+        assert_eq!(discovery_picker_index(Some("grouped")), 2);
+        assert_eq!(discovery_picker_index(Some("full")), 3);
+        for stored in ["code-mode", "codemode", "code_mode", "Code-Mode"] {
+            assert_eq!(discovery_picker_index(Some(stored)), 4, "{stored}");
+        }
+        assert_eq!(discovery_picker_index(Some("inherit")), 0);
+        assert_eq!(discovery_picker_index(Some("typo")), 0);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn code_mode_choice_saves_code_mode_and_shows_its_summary() {
+        let _data = crate::registry::DataDirTestEnv::new("code-mode-discovery");
+        let app = app();
+        let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+        let page = ClientPage::new(&app, servers);
+        let codex = fixture_client("codex@work");
+        page.render(snapshot(vec![codex.clone()]));
+        client(&codex, &page);
+        let active = page.details.stack.child_by_name("detail").unwrap();
+        let picker = widgets(&active)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
+            .last()
+            .unwrap();
+        let label = picker
+            .model()
+            .and_downcast::<gtk::StringList>()
+            .unwrap()
+            .string(4)
+            .unwrap();
+        assert_eq!(label, "Code mode · scripts");
+        picker.set_selected(4);
+        let saved_mode = || {
+            let path = crate::registry::registry_path()?;
+            let contents = std::fs::read_to_string(path).ok()?;
+            crate::registry::parse_registry_contents(&contents)
+                .ok()?
+                .client_discovery
+                .get("codex@work")
+                .cloned()
+        };
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if saved_mode().as_deref() == Some("code-mode") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(saved_mode().as_deref(), Some("code-mode"));
+
+        let mut chosen = codex.clone();
+        chosen.discovery_mode = Some("code-mode".into());
+        client(&chosen, &page);
+        let active = page.details.stack.child_by_name("detail").unwrap();
+        let texts = widgets(&active)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t
+                    == "Search and run scripts. Client per-tool permission rules need Full mode."),
+            "{texts:?}"
+        );
+        let picker = widgets(&active)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::DropDown>().ok())
+            .last()
+            .unwrap();
+        assert_eq!(picker.selected(), 4);
+    }
+
+    #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn b5_discovery_mutation_targets_only_the_selected_profile() {
         let _data = crate::registry::DataDirTestEnv::new("b5-profile-discovery");
@@ -1910,18 +2639,27 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(dropdowns.len(), 2);
         dropdowns[1].set_selected(3);
+        // Poll the saved file without `registry::load()`. A full load takes the
+        // exclusive registry lock, and while the fixture registry is still absent it
+        // holds that lock through the rename-window read retries (about 225 ms).
+        // Polling it back to back starved the handler's write of the lock for
+        // seconds, which is what made this test flaky.
+        let saved_mode = || {
+            let path = crate::registry::registry_path()?;
+            let contents = std::fs::read_to_string(path).ok()?;
+            crate::registry::parse_registry_contents(&contents)
+                .ok()?
+                .client_discovery
+                .get("codex@work")
+                .cloned()
+        };
         let context = gtk::glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             while context.pending() {
                 context.iteration(false);
             }
-            if crate::registry::load()
-                .unwrap()
-                .client_discovery
-                .get("codex@work")
-                .is_some_and(|mode| mode == "full")
-            {
+            if saved_mode().as_deref() == Some("full") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1960,6 +2698,7 @@ mod tests {
         let app = app();
         let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
         let page = ClientPage::new(&app, servers);
+        *page.details.selected.borrow_mut() = Some("codex@work".into());
         let mut selected = fixture_client("codex@work");
         selected.discovery_mode = Some("lazy".into());
         let mode = discovery_picker(&selected, &page, reject);
@@ -2007,6 +2746,44 @@ mod tests {
             std::fs::read(crate::registry::registry_path().unwrap()).unwrap(),
             before
         );
+    }
+
+    /// A discovery result that arrives after its client's page closed shows nothing: it
+    /// would otherwise replace the open client's notice and its list reminder.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn late_discovery_feedback_leaves_another_clients_notice() {
+        fn reject(_: &str, _: Option<&str>) -> Result<crate::registry::Registry, String> {
+            Err("Synthetic late discovery error".into())
+        }
+        let _data = crate::registry::DataDirTestEnv::new("late-discovery-feedback");
+        let app = app();
+        let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+        let page = ClientPage::new(&app, servers);
+        let mode = discovery_picker(&fixture_client("codex@work"), &page, reject);
+        // The user has gone on to Cursor, which has a restart reminder.
+        *page.details.selected.borrow_mut() = Some("cursor".into());
+        let reminder = (
+            "cursor".to_string(),
+            "Not live yet".to_string(),
+            "Restart Cursor so it loads Toolport.".to_string(),
+        );
+        page.set_detail_notice(reminder.clone());
+        page.show_list_notice(&reminder.0, &reminder.1, &reminder.2);
+        mode.set_selected(3);
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !mode.is_sensitive() && std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(mode.is_sensitive());
+        assert_eq!(page.detail_notice.borrow().clone(), Some(reminder.clone()));
+        assert_eq!(page.list_notice_of.borrow().clone(), Some(reminder));
+        assert!(page.list_notice.is_visible());
+        assert_ne!(page.feedback.text(), "Synthetic late discovery error");
     }
 
     #[test]
@@ -2242,40 +3019,51 @@ mod tests {
             selected.location_removable = false;
             selected.scope_id = Some("scope-work".into());
             selected.scope_name = Some("Work projects with a deliberately long access name".into());
-            selected.detected = Some(state::ClientDetailData(crate::clients::DetectedClient {
-                id: id.into(),
-                name: name.into(),
-                config_path: format!("/home/sbx/{id}/config.json"),
-                app_present: selected.app_present,
-                config_exists: selected.config_exists,
-                uses_connectors: false,
-                location_removable: false,
-                location_kept_by_t3_code: false,
-                discovery: crate::clients::discovery_capabilities(id),
-                servers: vec![crate::clients::McpServer {
-                    name: "Local notes".into(),
-                    transport: "stdio".into(),
-                    command: Some("notes-mcp".into()),
-                    args: vec![],
-                    env_keys: vec![],
-                    url: None,
-                }],
-                plugin_servers: vec![],
-                gateway_installed: selected.gateway_state
-                    != state::ClientGatewayState::Disconnected,
-                entry_state: if view == "client-customized" {
-                    crate::clients::GatewayEntryState::Customized
-                } else if selected.gateway_state == state::ClientGatewayState::Connected {
-                    crate::clients::GatewayEntryState::Managed
-                } else {
-                    crate::clients::GatewayEntryState::Absent
+            selected.detected = Some(state::ClientDetailData::new(
+                crate::clients::DetectedClient {
+                    id: id.into(),
+                    name: name.into(),
+                    config_path: format!("/home/sbx/{id}/config.json"),
+                    app_present: selected.app_present,
+                    config_exists: selected.config_exists,
+                    uses_connectors: false,
+                    location_removable: false,
+                    location_kept_by_t3_code: false,
+                    discovery: crate::clients::discovery_capabilities(id),
+                    servers: vec![crate::clients::McpServer {
+                        name: "Local notes".into(),
+                        transport: "stdio".into(),
+                        command: Some("notes-mcp".into()),
+                        args: vec![],
+                        env_keys: vec![],
+                        url: None,
+                    }],
+                    plugin_servers: vec![],
+                    gateway_installed: selected.gateway_state
+                        != state::ClientGatewayState::Disconnected,
+                    entry_state: if view == "client-customized" {
+                        crate::clients::GatewayEntryState::Customized
+                    } else if selected.gateway_state == state::ClientGatewayState::Connected {
+                        crate::clients::GatewayEntryState::Managed
+                    } else {
+                        crate::clients::GatewayEntryState::Absent
+                    },
+                    error: selected
+                        .config_error
+                        .then(|| "Synthetic unreadable config".into()),
+                    claude_profile: None,
+                    t3_code: Vec::new(),
+                    shared: None,
                 },
-                error: selected
-                    .config_error
-                    .then(|| "Synthetic unreadable config".into()),
-                claude_profile: None,
-                t3_code: Vec::new(),
-            }));
+            ));
+            if let Some(detected) = selected.detected.as_mut() {
+                detected.1 = detected
+                    .0
+                    .servers
+                    .iter()
+                    .map(|s| (s.clone(), false, String::new()))
+                    .collect();
+            }
             clients.render(snapshot(vec![selected.clone()]));
             stack.set_visible_child_name("clients");
             for widget in widgets(sidebar.upcast_ref()) {

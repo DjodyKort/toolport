@@ -65,17 +65,47 @@ fn open_for_append(dir: &Path) -> Option<(crate::registry::FileLock, std::fs::Fi
 /// start, so the cap holds across runs. The daemon writes it as its stderr
 /// handle, without this lock; the scrub masks it in place for that reason.
 pub fn stderr_file(dir: &Path) -> Option<std::fs::File> {
-    open_for_append(dir).map(|(_lock, file)| file)
+    let (_lock, mut file) = open_for_append(dir)?;
+    // A daemon that was killed leaves its last line unfinished: the relay
+    // still held the end of it. The new daemon starts on a line of its own
+    // instead of continuing that one (#1468).
+    if ends_mid_line(&log_path(dir)) {
+        let _ = file.write_all(b"\n");
+    }
+    Some(file)
 }
 
 /// Append one line stamped with the time and this process id. Redacted under
 /// the log's lock, so a secret learned while a scrub masks the file is caught.
+///
+/// The relay writes stderr into the same file without this lock and may stop
+/// mid-line (a held tail, a chunk without its end), so the line starts on a
+/// line of its own and is written whole, in one append.
 pub fn append(dir: &Path, line: &str) {
     if let Some((_lock, mut file)) = open_for_append(dir) {
         let line = crate::secret_redact::redact_log_text(line);
-        let _ =
-            file.write_all(format!("{} pid={} {line}\n", now_ms(), std::process::id()).as_bytes());
+        let lead = if ends_mid_line(&log_path(dir)) {
+            "\n"
+        } else {
+            ""
+        };
+        let _ = file.write_all(
+            format!("{lead}{} pid={} {line}\n", now_ms(), std::process::id()).as_bytes(),
+        );
     }
+}
+
+/// Whether the log at `path` is not empty and its last byte is not a line end.
+/// The append handle cannot read, so the file is opened again to look.
+fn ends_mid_line(path: &Path) -> bool {
+    use std::io::{Read as _, Seek as _};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut last = [0u8; 1];
+    file.seek(std::io::SeekFrom::End(-1)).is_ok()
+        && file.read(&mut last).is_ok_and(|n| n == 1)
+        && last[0] != b'\n'
 }
 
 /// The relay threads that carry this process's stderr into `daemon.log`.
@@ -98,8 +128,12 @@ struct Relay {
     to_writer: std::sync::mpsc::SyncSender<RelayMsg>,
     /// True while the reader holds bytes it has read but not yet handed on.
     busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The pipe's read end, to ask how many bytes are still unread.
-    read: usize,
+    /// Set once `flush_stderr_relay` stops waiting and begins draining; stops
+    /// both relay threads so they never split the pipe or flush a held prefix.
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An owned duplicate of the pipe's read end for `pipe_unread` and
+    /// `discard_relay_input`, kept independent of the reader thread's handle.
+    read: Option<std::sync::Arc<std::fs::File>>,
     /// The pipe's write end that stands in as this process's stderr handle.
     #[cfg(windows)]
     write: usize,
@@ -139,24 +173,33 @@ pub fn install_stderr_redactor() {
     // slowed the way they were before the relay existed.
     let (to_writer, from_reader) = std::sync::mpsc::sync_channel::<RelayMsg>(RELAY_QUEUE_CHUNKS);
     let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let read_raw = redirect.read_raw;
+    let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_dup = redirect.reader.try_clone().ok().map(std::sync::Arc::new);
     let (mut reader, original) = (redirect.reader, redirect.original);
+    let writer_discarding = std::sync::Arc::clone(&discarding);
     let spawned = std::thread::Builder::new()
         .name(RELAY_THREADS[1].into())
-        .spawn(move || relay_writer(from_reader, original, done_tx));
+        .spawn(move || relay_writer(from_reader, original, done_tx, writer_discarding));
     if spawned.is_err() {
         return;
     }
     let reader_tx = to_writer.clone();
     let reader_busy = std::sync::Arc::clone(&busy);
+    let reader_discarding = std::sync::Arc::clone(&discarding);
     let spawned = std::thread::Builder::new()
         .name(RELAY_THREADS[0].into())
         .spawn(move || {
             let mut buf = vec![0u8; 8192];
             loop {
+                if reader_discarding.load(Ordering::SeqCst) {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if reader_discarding.load(Ordering::SeqCst) {
+                            break;
+                        }
                         reader_busy.store(true, Ordering::SeqCst);
                         let sent = reader_tx.send(RelayMsg::Data(buf[..n].to_vec()));
                         reader_busy.store(false, Ordering::SeqCst);
@@ -172,7 +215,8 @@ pub fn install_stderr_redactor() {
             done: done_rx,
             to_writer,
             busy,
-            read: read_raw,
+            discarding,
+            read: read_dup,
             #[cfg(windows)]
             write: redirect.write,
         });
@@ -185,21 +229,89 @@ pub fn install_stderr_redactor() {
 /// so a secret wrapped over any number of lines or written in any number of
 /// chunks is matched whole, and only the matcher's live prefix is ever held.
 ///
+/// When the destination is the data directory's `daemon.log` (the daemon's
+/// stderr), the relay keeps it under [`MAX_LOG_BYTES`] while it runs, not only
+/// at the next start: a noisy daemon once grew it to gigabytes in one run, and
+/// the scrub and the next start both choked on the result (issue #1437).
+///
 /// [`Stream::lines`]: crate::secret_redact::Stream::lines
 struct RelayOut {
-    out: std::fs::File,
+    /// `None` only after a rotation could not reopen the log; reopened on the
+    /// next write.
+    out: Option<std::fs::File>,
     stream: crate::secret_redact::Stream,
     /// The bytes of a character not complete yet.
     partial_char: Vec<u8>,
+    rotate: Rotation,
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What [`RelayOut`] tracks to rotate `daemon.log` as it grows.
+struct Rotation {
+    /// The data directory whose `daemon.log` the relay writes, once known.
+    /// Looked up when the output first reaches the cap ([`daemon_log_dir`]),
+    /// so a relay started before the daemon names its directory still finds
+    /// it, and one writing anywhere else (a terminal, a pipe) never rotates.
+    dir: Option<PathBuf>,
+    /// Bytes in the file as last seen, plus what the relay wrote since.
+    written: u64,
+    /// The size at which to try again after a rotation that could not run (a
+    /// lock held elsewhere, a failed rename), so a busy lock is not retried on
+    /// every write.
+    retry_at: u64,
+    /// When to try again to open the log after a reopen failed; output is
+    /// dropped until then rather than retried on every write.
+    reopen_at: Option<std::time::Instant>,
+}
+
+/// How much more the relay writes before it tries a rotation again that
+/// could not run.
+const ROTATE_RETRY_BYTES: u64 = 64 * 1024;
+
+/// How long the relay waits before it tries again to open a log it could not.
+const REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The size at which a line that never ends is cut by a rotation anyway. Below
+/// it the relay rotates only at a line end, so no line (and no secret learned
+/// after it was written, which the scrub masks file by file) is split between
+/// `daemon.log.1` and `daemon.log`.
+const MID_LINE_ROTATE_BYTES: u64 = 2 * MAX_LOG_BYTES;
+
 impl RelayOut {
-    fn new(out: std::fs::File) -> Self {
+    fn new_with(
+        out: std::fs::File,
+        discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        // A pipe or a terminal has no length; it is never rotated anyway.
+        let written = out.metadata().map(|m| m.len()).unwrap_or(0);
         Self {
-            out,
+            out: Some(out),
             stream: crate::secret_redact::Stream::lines(),
             partial_char: Vec::new(),
+            rotate: Rotation {
+                dir: None,
+                written,
+                retry_at: 0,
+                reopen_at: None,
+            },
+            discarding,
         }
+    }
+
+    #[cfg(test)]
+    fn new(out: std::fs::File) -> Self {
+        Self::new_with(
+            out,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// A relay into `dir`'s `daemon.log` (already opened as `out`).
+    #[cfg(test)]
+    fn rotating(out: std::fs::File, dir: PathBuf) -> Self {
+        let mut relay = Self::new(out);
+        relay.rotate.dir = Some(dir);
+        relay
     }
 
     fn data(&mut self, bytes: &[u8]) {
@@ -212,14 +324,14 @@ impl RelayOut {
                 let text = String::from_utf8_lossy(&self.partial_char).into_owned();
                 self.partial_char.clear();
                 let ready = self.stream.push(&text);
-                let _ = self.out.write_all(ready.as_bytes());
+                self.write(ready.as_bytes());
                 return;
             }
         };
         let text = std::str::from_utf8(&self.partial_char[..valid]).expect("checked above");
         let ready = self.stream.push(text);
         self.partial_char.drain(..valid);
-        let _ = self.out.write_all(ready.as_bytes());
+        self.write(ready.as_bytes());
     }
 
     /// The end of what was written so far (a sync or the end of the pipe).
@@ -228,25 +340,211 @@ impl RelayOut {
             let text = String::from_utf8_lossy(&self.partial_char).into_owned();
             self.partial_char.clear();
             let ready = self.stream.push(&text);
-            let _ = self.out.write_all(ready.as_bytes());
+            self.write(ready.as_bytes());
         }
         let rest = self.stream.finish();
-        let _ = self.out.write_all(rest.as_bytes());
-        let _ = self.out.flush();
+        self.write(rest.as_bytes());
+        self.flush();
     }
+
+    fn flush(&mut self) {
+        if let Some(out) = &mut self.out {
+            let _ = out.flush();
+        }
+    }
+
+    /// Write `bytes` (dropped on failure: stderr never fails), rotating the
+    /// log once it is at the cap and only at a line end: the lines up to the
+    /// last `\n` are written, the log rotated if due, and the rest written to
+    /// the new file. A line that runs on past [`MID_LINE_ROTATE_BYTES`] is cut.
+    fn write(&mut self, bytes: &[u8]) {
+        if self.discarding.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let ends = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let (lines, rest) = bytes.split_at(ends);
+        if !lines.is_empty() {
+            if !self.put(lines) {
+                return;
+            }
+            self.rotate_if_due(MAX_LOG_BYTES);
+        }
+        if !rest.is_empty() && self.put(rest) {
+            self.rotate_if_due(MID_LINE_ROTATE_BYTES);
+        }
+    }
+
+    /// Write `bytes` to the log and count them; false if they were dropped.
+    fn put(&mut self, bytes: &[u8]) -> bool {
+        if self.out.is_none() {
+            self.reopen();
+        }
+        let Some(out) = &mut self.out else {
+            return false;
+        };
+        if out.write_all(bytes).is_err() {
+            return false;
+        }
+        self.rotate.written += bytes.len() as u64;
+        true
+    }
+
+    /// Rotate the log if it holds at least `cap` bytes (and a rotation that
+    /// could not run is due again).
+    fn rotate_if_due(&mut self, cap: u64) {
+        let rotation = &mut self.rotate;
+        if rotation.written < cap || rotation.written < rotation.retry_at {
+            return;
+        }
+        let Some(out) = &self.out else {
+            return;
+        };
+        if rotation.dir.is_none() {
+            rotation.dir = daemon_log_dir(out);
+        }
+        if rotation.dir.is_none() {
+            rotation.retry_at = rotation.written.saturating_add(ROTATE_RETRY_BYTES);
+            return;
+        }
+        self.rotate_now();
+    }
+
+    /// Move a full `daemon.log` aside and carry on in a new one, under both
+    /// log locks as [`rotate_if_full`] takes them, but never waiting for one:
+    /// a scrub masking either file would otherwise stall every stderr writer
+    /// in the daemon. A lock held elsewhere or a failed rename is retried
+    /// after [`ROTATE_RETRY_BYTES`] more.
+    ///
+    /// The relay's handle is closed before the rename and the log reopened
+    /// after it, so the rename never runs against an open handle of ours
+    /// (Windows allows it only for handles opened to share deletion, and a
+    /// handle kept open would go on writing into `daemon.log.1`).
+    fn rotate_now(&mut self) {
+        let rotation = &mut self.rotate;
+        let Some(dir) = rotation.dir.clone() else {
+            return;
+        };
+        let path = log_path(&dir);
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        let retry = |rotation: &mut Rotation| {
+            rotation.retry_at = rotation.written.saturating_add(ROTATE_RETRY_BYTES);
+        };
+        let Ok(_lock) = crate::registry::lock_once_at(&path) else {
+            retry(rotation);
+            return;
+        };
+        // Someone else may have rotated it already (a daemon starting, an
+        // `append`): then the relay only moves on to the current file.
+        let ours = self
+            .out
+            .as_ref()
+            .is_some_and(|out| is_log_of(out, &log_path(&dir)));
+        let full = std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES);
+        if ours && full {
+            let Ok(_previous) = crate::registry::lock_once_at(&previous) else {
+                retry(rotation);
+                return;
+            };
+            // Closed, not synced: the rename moves the file, its data with it.
+            self.out = None;
+            let renamed = std::fs::rename(&path, &previous).is_ok();
+            self.reopen_locked();
+            if !renamed {
+                retry(&mut self.rotate);
+            }
+            return;
+        }
+        if !ours {
+            self.out = None;
+        }
+        self.reopen_locked();
+    }
+
+    /// Open `daemon.log` again, taking its lock, unless a failed attempt was
+    /// too recent.
+    fn reopen(&mut self) {
+        let Some(dir) = &self.rotate.dir else {
+            return;
+        };
+        if self
+            .rotate
+            .reopen_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        if let Ok(_lock) = crate::registry::lock_once_at(&log_path(dir)) {
+            self.reopen_locked();
+        }
+        if self.out.is_none() {
+            self.rotate.reopen_at = Some(std::time::Instant::now() + REOPEN_RETRY);
+        }
+    }
+
+    /// Open `daemon.log` for append (the caller holds its lock) unless the
+    /// relay still has it open, and count what it holds.
+    fn reopen_locked(&mut self) {
+        let rotation = &mut self.rotate;
+        let Some(dir) = &rotation.dir else {
+            return;
+        };
+        if self.out.is_none() {
+            self.out = crate::registry::open_append_private(&log_path(dir)).ok();
+        }
+        if let Some(out) = &self.out {
+            rotation.reopen_at = None;
+            rotation.written = out.metadata().map(|m| m.len()).unwrap_or(0);
+            // A threshold set for the file before is no use for this one (a
+            // failed rename sets its own after this returns).
+            rotation.retry_at = 0;
+        }
+    }
+}
+
+/// The data directory this process runs the daemon for ([`begin_run`]).
+static DAEMON_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The daemon's data directory, if `out` is its `daemon.log` or was until a
+/// rotation made it `daemon.log.1`: then the relay rotates it as it grows, or
+/// moves on to the current `daemon.log` ([`RelayOut::rotate_now`]). Someone
+/// else (a daemon start, an [`append`]) may rotate the log before the relay
+/// first looks.
+fn daemon_log_dir(out: &std::fs::File) -> Option<PathBuf> {
+    let dir = DAEMON_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    let previous = dir.join(format!("{LOG_FILE}.1"));
+    (is_log_of(out, &log_path(&dir)) || is_log_of(out, &previous)).then_some(dir)
+}
+
+/// Whether `out` is the file `path` names now.
+fn is_log_of(out: &std::fs::File, path: &Path) -> bool {
+    let Ok(current) = std::fs::File::open(path) else {
+        return false;
+    };
+    let id = crate::scrub_io::file_id(out).ok();
+    id.is_some() && id == crate::scrub_io::file_id(&current).ok()
 }
 
 fn relay_writer(
     from_reader: std::sync::mpsc::Receiver<RelayMsg>,
     out: std::fs::File,
     done: std::sync::mpsc::Sender<()>,
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut out = RelayOut::new(out);
+    let mut out = RelayOut::new_with(out, std::sync::Arc::clone(&discarding));
     for msg in from_reader {
+        if discarding.load(std::sync::atomic::Ordering::SeqCst) {
+            if let RelayMsg::Sync(ack) = msg {
+                let _ = ack.send(());
+            }
+            break;
+        }
         match msg {
             RelayMsg::Data(bytes) => {
                 out.data(&bytes);
-                let _ = out.out.flush();
+                out.flush();
             }
             RelayMsg::Sync(ack) => {
                 out.drain();
@@ -254,7 +552,9 @@ fn relay_writer(
             }
         }
     }
-    out.drain();
+    if !discarding.load(std::sync::atomic::Ordering::SeqCst) {
+        out.drain();
+    }
     let _ = done.send(());
 }
 
@@ -271,9 +571,13 @@ pub fn sync_stderr_relay(budget: std::time::Duration) {
         return;
     }
     let Some((to_writer, busy, read)) = STDERR_RELAY.try_lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|r| (r.to_writer.clone(), std::sync::Arc::clone(&r.busy), r.read))
+        guard.as_ref().map(|r| {
+            (
+                r.to_writer.clone(),
+                std::sync::Arc::clone(&r.busy),
+                r.read.clone(),
+            )
+        })
     }) else {
         return;
     };
@@ -300,9 +604,9 @@ pub fn sync_stderr_relay(budget: std::time::Duration) {
     // Wait until the reader has taken every written byte out of the pipe and
     // handed it on; then the sync request queues behind all of it.
     while std::time::Instant::now() < deadline {
-        if pipe_unread(read) == 0 && !busy.load(Ordering::SeqCst) {
+        if pipe_unread(read.as_deref()) == 0 && !busy.load(Ordering::SeqCst) {
             std::thread::sleep(SYNC_QUIET);
-            if pipe_unread(read) == 0 && !busy.load(Ordering::SeqCst) {
+            if pipe_unread(read.as_deref()) == 0 && !busy.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -341,10 +645,14 @@ const SYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(2);
 const SYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[cfg(unix)]
-fn pipe_unread(read: usize) -> usize {
+fn pipe_unread(read: Option<&std::fs::File>) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let Some(file) = read else {
+        return 0;
+    };
     let mut n: libc::c_int = 0;
-    // SAFETY: FIONREAD on the relay's own pipe fd, which the reader keeps open.
-    let ok = unsafe { libc::ioctl(read as libc::c_int, libc::FIONREAD, &mut n) } == 0;
+    // SAFETY: FIONREAD on our owned duplicate of the relay pipe's read fd.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut n) } == 0;
     if ok {
         n.max(0) as usize
     } else {
@@ -356,12 +664,12 @@ fn pipe_unread(read: usize) -> usize {
 /// `ReadFile` on the same pipe, so it cannot be asked. The reader takes bytes
 /// as soon as they are written; [`SYNC_QUIET`] gives it the time to.
 #[cfg(windows)]
-fn pipe_unread(_read: usize) -> usize {
+fn pipe_unread(_read: Option<&std::fs::File>) -> usize {
     0
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pipe_unread(_read: usize) -> usize {
+fn pipe_unread(_read: Option<&std::fs::File>) -> usize {
     0
 }
 
@@ -457,7 +765,6 @@ fn install_exit_signal_flush() {}
 struct Redirect {
     reader: std::fs::File,
     original: std::fs::File,
-    read_raw: usize,
     #[cfg(windows)]
     write: usize,
 }
@@ -488,7 +795,6 @@ fn redirect_stderr() -> Option<Redirect> {
         Some(Redirect {
             reader: std::fs::File::from_raw_fd(fds[0]),
             original: std::fs::File::from_raw_fd(original),
-            read_raw: fds[0] as usize,
         })
     }
 }
@@ -599,7 +905,6 @@ fn redirect_stderr() -> Option<Redirect> {
         Some(Redirect {
             reader: std::fs::File::from_raw_handle(read as _),
             original: std::fs::File::from_raw_handle(kept as _),
-            read_raw: read as usize,
             write: write as usize,
         })
     }
@@ -611,9 +916,13 @@ fn redirect_stderr() -> Option<Redirect> {
 }
 
 /// Point stderr somewhere harmless and close this process's write end of the
-/// relay pipe, so the relay reads end-of-file once every writer is done.
+/// relay pipe, so the relay reads end-of-file once every writer is done. True
+/// once that is done.
+///
+/// Unix: `dup2` does not wait for a write running on fd 2, so this cannot
+/// block and needs no budget.
 #[cfg(unix)]
-fn release_stderr(_relay: &Relay) {
+fn release_stderr(_relay: &Relay, _budget: std::time::Duration) -> bool {
     // SAFETY: swaps fd 2 for /dev/null, closing this process's pipe write end.
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -622,29 +931,46 @@ fn release_stderr(_relay: &Relay) {
             libc::close(null);
         }
     }
+    true
 }
 
+/// Windows: flushing the C streams and repointing the CRT's fd 2 take the
+/// locks a native thread holds while its C write to stderr is blocked (the
+/// relay stalled on a destination nobody reads). So the release runs on its
+/// own thread and is waited for only within `budget`; past it, exit goes on
+/// and the stalled thread ends with the process.
 #[cfg(windows)]
-fn release_stderr(relay: &Relay) {
+fn release_stderr(relay: &Relay, budget: std::time::Duration) -> bool {
     use std::os::windows::io::IntoRawHandle as _;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
-    // SAFETY: the NUL handle is leaked on purpose: it stays this process's stderr
-    // until exit. The write end was ours alone once stderr no longer names it;
-    // the CRT's fd 2 duplicate is replaced (and so closed) by a NUL duplicate.
-    unsafe {
-        crt_flush();
-        if let Ok(null) = std::fs::OpenOptions::new().write(true).open("NUL") {
-            let null = null.into_raw_handle();
-            crt_point_fd2(null as _);
-            SetStdHandle(STD_ERROR_HANDLE, null as _);
-        }
-        CloseHandle(relay.write as _);
-    }
+    let write = relay.write;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("toolport-stderr-release".into())
+        .spawn(move || {
+            // SAFETY: the NUL handle is leaked on purpose: it stays this
+            // process's stderr until exit. The write end was ours alone once
+            // stderr no longer names it; the CRT's fd 2 duplicate is replaced
+            // (and so closed) by a NUL duplicate.
+            unsafe {
+                crt_flush();
+                if let Ok(null) = std::fs::OpenOptions::new().write(true).open("NUL") {
+                    let null = null.into_raw_handle();
+                    crt_point_fd2(null as _);
+                    SetStdHandle(STD_ERROR_HANDLE, null as _);
+                }
+                CloseHandle(write as _);
+            }
+            let _ = done_tx.send(());
+        });
+    spawned.is_ok() && done_rx.recv_timeout(budget).is_ok()
 }
 
 #[cfg(not(any(unix, windows)))]
-fn release_stderr(_relay: &Relay) {}
+fn release_stderr(_relay: &Relay, _budget: std::time::Duration) -> bool {
+    true
+}
 
 /// Drain the stderr relay before an explicit exit, so the last lines (a fatal
 /// error, a panic report) are not lost with the process. Bounded: a child still
@@ -659,11 +985,52 @@ pub fn flush_stderr_relay(budget: std::time::Duration) {
     else {
         return;
     };
-    release_stderr(&relay);
+    let released = release_stderr(&relay, budget.saturating_sub(started.elapsed()));
     drop(relay.to_writer);
-    let _ = relay
-        .done
-        .recv_timeout(budget.saturating_sub(started.elapsed()));
+    // Unreleased, the relay never reads end-of-file, so there is nothing to
+    // wait for.
+    let drained = released
+        && relay
+            .done
+            .recv_timeout(budget.saturating_sub(started.elapsed()))
+            .is_ok();
+    if !drained {
+        // The destination has stalled. A thread blocked writing into the
+        // relay holds its C stream's lock, and exit flushes every C stream
+        // under that lock (glibc's `exit`, the Windows C runtime's flush in
+        // the release). Emptying the pipe lets that write finish and the
+        // Set `discarding` before draining so the reader and writer cannot
+        // split a secret across the drain boundary or flush a held prefix in
+        // the clear, then empty the pipe so the blocked writer finishes and
+        // releases its lock.
+        relay
+            .discarding
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        discard_relay_input(relay.read);
+    }
+}
+
+/// Read and drop whatever reaches the relay pipe from now on, on a thread of
+/// its own using the relay's owned duplicate of the read end so it stays valid
+/// regardless of the reader thread's lifecycle.
+fn discard_relay_input(read: Option<std::sync::Arc<std::fs::File>>) {
+    use std::io::Read as _;
+    let Some(own) = read else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("toolport-stderr-drain".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match (&*own).read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
 }
 
 /// Record every panic, on any thread, with its message and location, then run
@@ -734,30 +1101,57 @@ pub fn previous_exit_note() -> Option<String> {
         .clone()
 }
 
-/// The last panic `pid` recorded in the current or previous log.
+/// How much of the end of each log [`last_panic_of`] reads. A panic is among
+/// the last things a crashed daemon writes, and a log written before issue
+/// #1437 was fixed can be gigabytes, so only its tail is read.
+const PANIC_SCAN_BYTES: u64 = 2 * MAX_LOG_BYTES;
+
+/// The last panic `pid` recorded in the current or previous log, from the
+/// last [`PANIC_SCAN_BYTES`] of each.
 fn last_panic_of(dir: &Path, pid: u32) -> Option<String> {
     let needle = format!(" pid={pid} panic ");
-    [dir.join(format!("{LOG_FILE}.1")), log_path(dir)]
+    // Newest first: the current log from its end, then the previous one.
+    [log_path(dir), dir.join(format!("{LOG_FILE}.1"))]
         .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .flat_map(|log| {
+        .filter_map(|path| log_tail(path, PANIC_SCAN_BYTES))
+        .find_map(|log| {
             log.lines()
-                .filter(|line| line.contains(&needle))
-                .map(|line| {
-                    line.split_once(&needle)
-                        .map_or(line, |(_, rest)| rest)
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
+                .rev()
+                .find_map(|line| line.split_once(&needle))
+                .map(|(_, rest)| format!("panic {rest}"))
         })
-        .last()
-        .map(|panic| format!("panic {panic}"))
+}
+
+/// The whole lines in the last `max` bytes of `path`: a line cut off by the
+/// start of the tail is dropped.
+fn log_tail(path: &Path, max: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max);
+    // The byte before the tail too, to tell whether its first line is whole.
+    let before = u64::from(start > 0);
+    file.seek(std::io::SeekFrom::Start(start - before)).ok()?;
+    let mut tail = Vec::new();
+    file.take(max + before).read_to_end(&mut tail).ok()?;
+    let whole = match tail.first() {
+        Some(&b) if before == 1 && b != b'\n' => tail
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(tail.len(), |i| i + 1),
+        _ => before as usize,
+    }
+    .min(tail.len());
+    Some(String::from_utf8_lossy(&tail[whole..]).into_owned())
 }
 
 /// Start this daemon's run: find runs that ended without a clean exit, record
 /// the latest for the app and `toolport_status`, and leave our own marker.
 /// Returns the unclean end it found, if any.
 pub fn begin_run(dir: &Path) -> Option<PreviousExit> {
+    *DAEMON_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir.to_path_buf());
     let me = std::process::id();
     let mut found: Option<PreviousExit> = None;
     if let Ok(entries) = std::fs::read_dir(dir.join(RUNS_DIR)) {
@@ -1740,6 +2134,294 @@ mod tests {
         assert!(text.contains("relayed after release\n"), "{text}");
     }
 
+    /// Write to stderr through C stdio until the write blocks, holding that
+    /// stream's lock from then on: a native library stuck in a C write.
+    /// Exit flushes every C stream under its lock (glibc's `exit`, the
+    /// Windows C runtime's flush), so it waits on this one.
+    #[cfg(unix)]
+    fn c_stderr_flood() {
+        let line = [b'c'; 4096];
+        // SAFETY: a stream of its own over fd 2, unbuffered, written from a
+        // live buffer; it is never closed.
+        unsafe {
+            let stream = libc::fdopen(libc::dup(2), c"w".as_ptr());
+            assert!(!stream.is_null());
+            libc::setvbuf(stream, std::ptr::null_mut(), libc::_IONBF, 0);
+            for _ in 0..FLOOD_LINES {
+                libc::fwrite(line.as_ptr().cast(), 1, line.len(), stream);
+            }
+        }
+    }
+
+    /// 4 MiB per writer: far past the relay's queue and both pipes, so each
+    /// writer blocks; and finite, so one that is let go finishes, as a real
+    /// writer does.
+    const FLOOD_LINES: usize = 1024;
+
+    /// The same through the C runtime's own stderr stream.
+    #[cfg(windows)]
+    fn c_stderr_flood() {
+        extern "C" {
+            fn __acrt_iob_func(index: u32) -> *mut std::ffi::c_void;
+            fn fwrite(
+                buffer: *const std::ffi::c_void,
+                size: usize,
+                count: usize,
+                stream: *mut std::ffi::c_void,
+            ) -> usize;
+        }
+        let line = [b'c'; 4096];
+        // SAFETY: the CRT's stderr stream, written from a live buffer.
+        unsafe {
+            let stream = __acrt_iob_func(2);
+            for _ in 0..FLOOD_LINES {
+                fwrite(line.as_ptr().cast(), 1, line.len(), stream);
+            }
+        }
+    }
+
+    /// Child half of the stalled-exit test: the relay is running and stderr's
+    /// destination is a pipe nobody reads, so a Rust writer and a C writer are
+    /// both stuck, holding their locks, when the process exits.
+    #[test]
+    fn stderr_stalled_exit_child() {
+        let Some(secret) = std::env::var_os("TOOLPORT_STDERR_STALLED_CHILD") else {
+            return;
+        };
+        let secret = secret.to_string_lossy().to_string();
+        let _ = install_stderr_redaction();
+        crate::secret_redact::register("stalled-server", "STALLED_TOKEN", &secret);
+        let state = stderr_redaction_state();
+        println!("state={state:?}");
+        assert_eq!(state, StderrRedaction::Relayed);
+        std::thread::spawn(|| {
+            let line = "r".repeat(4095);
+            for _ in 0..FLOOD_LINES {
+                eprintln!("{line}");
+            }
+        });
+        std::thread::spawn(c_stderr_flood);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        flush_stderr_relay(std::time::Duration::from_millis(500));
+        println!("flushed-ms={}", started.elapsed().as_millis());
+        // How every explicit exit ends (`telemetry::exit_with`).
+        std::process::exit(0);
+    }
+
+    /// Failure mode: with stderr's destination stalled (a client that stopped
+    /// reading it), exit waited on a C writer stuck behind it and never came:
+    /// glibc's `exit` and the Windows C runtime's flush both take the lock that
+    /// writer holds through its blocked write.
+    #[test]
+    fn exit_is_bounded_while_stderr_is_stalled() {
+        use std::io::Read as _;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_stalled_exit_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                "TOOLPORT_STDERR_STALLED_CHILD",
+                "stalled-canary-2Wp6-SECRET",
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Held open and never read, so the relay's destination fills and stalls.
+        let stalled = child.stderr.take();
+        // A hang never ends; this only absorbs a slow start on a loaded runner.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut stdout = String::new();
+        let _ = child.stdout.take().unwrap().read_to_string(&mut stdout);
+        drop(stalled);
+        assert!(stdout.contains("state=Relayed"), "{stdout}");
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "the child did not exit: {stdout}"
+        );
+        let flushed: u128 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("flushed-ms="))
+            .and_then(|ms| ms.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(flushed < 2_000, "the flush took {flushed} ms: {stdout}");
+    }
+
+    /// Setting `discarding` before starting the drain stops `relay_writer` from
+    /// flushing a held secret prefix in the clear or writing chunks sent right
+    /// before the reader stops.
+    #[test]
+    fn discarding_drops_held_secret_prefix_and_later_chunks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = scratch("discard-held-prefix");
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let log = log_path(&dir);
+        let secret = "sk-DiscardSplitSecret99";
+        crate::secret_redact::register("discard-srv", "DISCARD_TOK", secret);
+        let discarding = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RelayMsg>(8);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let file = crate::registry::open_append_private(&log).unwrap();
+        let writer_discarding = std::sync::Arc::clone(&discarding);
+        let handle = std::thread::spawn(move || {
+            relay_writer(rx, file, done_tx, writer_discarding);
+        });
+
+        tx.send(RelayMsg::Data(b"before\nlead sk-Discard".to_vec()))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let current = std::fs::read_to_string(&log).unwrap_or_default();
+            if current.contains("before\nlead ") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("before\nlead "),
+            "relay_writer should flush text before the held prefix"
+        );
+
+        discarding.store(true, Ordering::SeqCst);
+        tx.send(RelayMsg::Data(b"SplitSecret99\nfollowing line\n".to_vec()))
+            .unwrap();
+        drop(tx);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        handle.join().unwrap();
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "before\nlead ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_healthy_flush_child() {
+        if std::env::var_os("TOOLPORT_HEALTHY_FLUSH_CHILD").is_none() {
+            return;
+        }
+        let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RelayMsg>(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for msg in rx {
+                if let RelayMsg::Sync(ack) = msg {
+                    let _ = ack.send(());
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        *STDERR_RELAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Relay {
+            done: done_rx,
+            to_writer: tx,
+            busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discarding: std::sync::Arc::clone(&discarding),
+            read: None,
+        });
+        flush_stderr_relay(std::time::Duration::from_secs(5));
+        assert!(
+            !discarding.load(std::sync::atomic::Ordering::SeqCst),
+            "healthy flush must wait for the relay to drain rather than discarding"
+        );
+    }
+
+    /// Pin Unix `release_stderr`: a healthy flush must wait for the relay's
+    /// drain rather than falling through to `discarding`.
+    #[cfg(unix)]
+    #[test]
+    fn healthy_flush_waits_for_relay_before_exit() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_healthy_flush_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TOOLPORT_HEALTHY_FLUSH_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_stalled_flush_flag_child() {
+        if std::env::var_os("TOOLPORT_STALLED_FLUSH_FLAG_CHILD").is_none() {
+            return;
+        }
+        let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<RelayMsg>(4);
+        let (_done_tx, done_rx) = std::sync::mpsc::channel();
+        *STDERR_RELAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Relay {
+            done: done_rx,
+            to_writer: tx,
+            busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discarding: std::sync::Arc::clone(&discarding),
+            read: None,
+        });
+        flush_stderr_relay(std::time::Duration::from_millis(20));
+        assert!(
+            discarding.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out flush must set discarding before draining"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_flush_sets_discarding_flag() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_stalled_flush_flag_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TOOLPORT_STALLED_FLUSH_FLAG_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// Failure mode: every process that wants redaction starts the relay (two
     /// threads, a pipe, a signal thread) at once, though most installs never
     /// register a secret and so have nothing to redact.
@@ -1996,5 +2678,372 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("src/router.rs:1:2: bad "), "{text}");
         assert!(!text.contains("exit-late-key-M2xP8vKs"), "{text}");
+    }
+
+    fn relay_into(dir: &Path) -> RelayOut {
+        let file = crate::registry::open_append_private(&log_path(dir)).unwrap();
+        RelayOut::rotating(file, dir.to_path_buf())
+    }
+
+    fn line_of(n: usize) -> String {
+        format!("[warn] resource collision gitlab://project/{n:08} kept on a, refused on b\n")
+    }
+
+    /// Issue #1437: the cap was only checked when the log was opened, so one
+    /// noisy daemon run grew `daemon.log` to 4.93 GB. The relay now rotates it
+    /// as it writes: neither file passes the cap by more than one write, and
+    /// the newest lines are in `daemon.log`.
+    #[test]
+    fn the_relay_rotates_daemon_log_as_it_grows() {
+        let dir = scratch("relay-rotate");
+        let mut relay = relay_into(&dir);
+        let line_len = line_of(0).len() as u64;
+        let lines = (3 * MAX_LOG_BYTES / line_len) as usize + 10;
+        for n in 0..lines {
+            relay.data(line_of(n).as_bytes());
+        }
+        relay.drain();
+        let current = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let previous = std::fs::read_to_string(dir.join(format!("{LOG_FILE}.1"))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let bound = MAX_LOG_BYTES + 4 * line_len;
+        assert!(
+            current.len() as u64 <= bound,
+            "daemon.log {}",
+            current.len()
+        );
+        assert!(
+            previous.len() as u64 <= bound,
+            "daemon.log.1 {}",
+            previous.len()
+        );
+        assert!(
+            previous.len() as u64 >= MAX_LOG_BYTES,
+            "rotated only when full"
+        );
+        assert!(
+            current.ends_with(&line_of(lines - 1)),
+            "the newest line is kept"
+        );
+        // Nothing is lost or torn between the two files.
+        let both = format!("{previous}{current}");
+        let first: usize = both[both.find("project/").unwrap() + 8..][..8]
+            .parse()
+            .unwrap();
+        for n in first..lines {
+            assert!(both.contains(&line_of(n)), "line {n} is whole");
+        }
+        assert_eq!(both.lines().count(), lines - first);
+    }
+
+    /// A scrub masking `daemon.log.1` holds its lock; the relay must not wait
+    /// for it (every stderr writer in the daemon would stall behind it), and
+    /// rotates once the lock is free.
+    #[test]
+    fn the_relay_never_waits_for_a_held_log_lock_and_rotates_later() {
+        let dir = scratch("relay-rotate-held");
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        std::fs::write(&previous, "OLD PREVIOUS\n").unwrap();
+        let held = crate::registry::lock_at(&previous).unwrap();
+        let mut relay = relay_into(&dir);
+        let line_len = line_of(0).len() as u64;
+        let started = std::time::Instant::now();
+        let mut n = 0;
+        while std::fs::metadata(log_path(&dir)).unwrap().len() < MAX_LOG_BYTES + line_len {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        // A few more writes, each of which could have tried the held lock.
+        for _ in 0..100 {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the relay waited for the held lock"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&previous).unwrap(),
+            "OLD PREVIOUS\n"
+        );
+        drop(held);
+        let retry_lines = (ROTATE_RETRY_BYTES / line_len) as usize + 2;
+        for _ in 0..retry_lines {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        relay.drain();
+        let previous_len = std::fs::metadata(&previous).unwrap().len();
+        let current = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(previous_len >= MAX_LOG_BYTES, "rotated once the lock freed");
+        assert!((current.len() as u64) < MAX_LOG_BYTES);
+        assert!(current.ends_with(&line_of(n - 1)));
+    }
+
+    /// Another process rotated `daemon.log` under the relay (a daemon start
+    /// renames it): the relay was left writing into `daemon.log.1`, and at
+    /// the cap it moves on to the current `daemon.log` rather than renaming
+    /// that one away.
+    #[test]
+    fn the_relay_follows_a_log_rotated_by_someone_else() {
+        let dir = scratch("relay-rotate-other");
+        let mut relay = relay_into(&dir);
+        relay.data(b"before the rename\n");
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        std::fs::rename(log_path(&dir), &previous).unwrap();
+        std::fs::write(log_path(&dir), "new daemon start\n").unwrap();
+        let mut n = 0;
+        while std::fs::metadata(&previous).unwrap().len() < MAX_LOG_BYTES {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        relay.data(b"after the cap\n");
+        relay.drain();
+        let current = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(current.starts_with("new daemon start\n"), "{current:.80}");
+        assert!(current.ends_with("after the cap\n"), "{current:.80}");
+    }
+
+    /// A relay whose destination is not the daemon's `daemon.log` (a
+    /// terminal, a client's pipe, any other file) is never rotated.
+    #[test]
+    fn only_the_daemons_own_log_is_rotated() {
+        let dir = scratch("relay-not-daemon-log");
+        let other = dir.join("elsewhere.log");
+        let file = crate::registry::open_append_private(&other).unwrap();
+        assert!(!is_log_of(&file, &log_path(&dir)));
+        let mut relay = RelayOut::new(file);
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..(2 * MAX_LOG_BYTES as usize / chunk.len()) {
+            relay.data(&chunk);
+        }
+        relay.data(b"\n");
+        relay.drain();
+        assert!(std::fs::metadata(&other).unwrap().len() > 2 * MAX_LOG_BYTES);
+        assert!(!dir.join(format!("{LOG_FILE}.1")).exists());
+        let file = crate::registry::open_append_private(&log_path(&dir)).unwrap();
+        assert!(is_log_of(&file, &log_path(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A killed daemon leaves its last line unfinished; the next daemon's
+    /// stderr starts below it, and a log that ends cleanly gains nothing.
+    #[test]
+    fn a_new_daemons_stderr_never_continues_a_killed_daemons_line() {
+        use std::io::Write as _;
+        let dir = scratch("stderr-own-line");
+        std::fs::write(log_path(&dir), "toolport: 's' failed: Peer disconnecte").unwrap();
+        for line in ["toolport: watching registry\n", "toolport: next start\n"] {
+            let mut stderr = stderr_file(&dir).unwrap();
+            stderr.write_all(line.as_bytes()).unwrap();
+        }
+        let text = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            text,
+            "toolport: 's' failed: Peer disconnecte\ntoolport: watching registry\n\
+             toolport: next start\n"
+        );
+    }
+
+    /// The relay may stop mid-line; a stamped line appended then starts on a
+    /// line of its own rather than inside the relay's.
+    #[test]
+    fn an_appended_line_never_lands_inside_a_relayed_one() {
+        let dir = scratch("append-own-line");
+        let mut relay = relay_into(&dir);
+        relay.data(b"a line the relay has not ended");
+        relay.flush();
+        append(&dir, "daemon start");
+        relay.data(b" yet\n");
+        relay.drain();
+        let text = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(" daemon start") && l.contains(" pid=")),
+            "{text}"
+        );
+        assert!(
+            text.starts_with("a line the relay has not ended\n"),
+            "{text}"
+        );
+    }
+
+    /// Issue #1437 left logs of gigabytes behind with an unclean run marker,
+    /// and the next start read `daemon.log.1` whole to find the panic and ran
+    /// out of memory before the scrub could start. Only the tail is read.
+    #[test]
+    fn the_last_panic_is_found_in_the_tail_of_a_huge_previous_log() {
+        let dir = scratch("panic-tail");
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        let pid = 4_242_424;
+        let filler = line_of(0).repeat((5 * MAX_LOG_BYTES as usize) / line_of(0).len());
+        std::fs::write(
+            &previous,
+            format!(
+                "1 pid={pid} panic in thread 'old' at src/a.rs:1:1: too early\n{filler}2 pid={pid} panic in thread 'router' at src/router.rs:9:9: boom\n3 pid={pid} exiting\n"
+            ),
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&previous).unwrap().len() > 4 * MAX_LOG_BYTES);
+        let tail = log_tail(&previous, PANIC_SCAN_BYTES).unwrap();
+        assert!(tail.len() as u64 <= PANIC_SCAN_BYTES);
+        assert!(
+            tail.starts_with("[warn] "),
+            "a cut-off first line is dropped"
+        );
+        assert_eq!(
+            last_panic_of(&dir, pid).as_deref(),
+            Some("panic in thread 'router' at src/router.rs:9:9: boom")
+        );
+        assert_eq!(last_panic_of(&dir, pid + 1), None);
+
+        // No panic at all, and one line that never ends.
+        std::fs::write(&previous, &filler).unwrap();
+        assert_eq!(last_panic_of(&dir, pid), None);
+        std::fs::write(&previous, vec![b'x'; 5 * MAX_LOG_BYTES as usize]).unwrap();
+        assert_eq!(last_panic_of(&dir, pid), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tail that starts right after a line end starts with a whole line,
+    /// which is kept: here the only panic.
+    #[test]
+    fn a_panic_starting_exactly_at_the_tail_is_found() {
+        let dir = scratch("panic-tail-edge");
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        let pid = 4_242_425;
+        let panic = format!("2 pid={pid} panic in thread 'router' at src/router.rs:9:9: boom\n");
+        let rest = PANIC_SCAN_BYTES as usize - panic.len();
+        let after = format!("{}\n", "y".repeat(rest - 1));
+        let content = format!("{}\n{panic}{after}", "x".repeat(4_096));
+        std::fs::write(&previous, &content).unwrap();
+        let tail = log_tail(&previous, PANIC_SCAN_BYTES).unwrap();
+        assert_eq!(tail.len() as u64, PANIC_SCAN_BYTES);
+        assert!(tail.starts_with(&panic));
+        assert_eq!(
+            last_panic_of(&dir, pid).as_deref(),
+            Some("panic in thread 'router' at src/router.rs:9:9: boom")
+        );
+        // One byte more and the panic line is cut off, so dropped.
+        let tail = log_tail(&previous, PANIC_SCAN_BYTES - 1).unwrap();
+        assert_eq!(tail, after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The relay writes a line in pieces (whatever cannot be part of a secret
+    /// yet), so a rotation at the cap could split one between `daemon.log.1`
+    /// and `daemon.log`, and with it a secret the scrub learns later and
+    /// masks file by file. Rotation waits for a line end.
+    #[test]
+    fn the_relay_never_splits_a_line_between_the_two_logs() {
+        let dir = scratch("relay-rotate-lines");
+        let mut relay = relay_into(&dir);
+        let line_len = line_of(0).len();
+        let lines = (3 * MAX_LOG_BYTES as usize / line_len) + 10;
+        let all: String = (0..lines).map(line_of).collect();
+        // Chunks that cut lines anywhere, the cap included.
+        for chunk in all.as_bytes().chunks(13) {
+            relay.data(chunk);
+        }
+        relay.drain();
+        let current = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let previous = std::fs::read_to_string(dir.join(format!("{LOG_FILE}.1"))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(previous.len() as u64 >= MAX_LOG_BYTES, "rotated");
+        assert!(previous.ends_with('\n'), "daemon.log.1 ends at a line end");
+        for (name, text) in [("daemon.log.1", &previous), ("daemon.log", &current)] {
+            for line in text.split_inclusive('\n') {
+                let n: usize = line
+                    .strip_prefix("[warn] resource collision gitlab://project/")
+                    .and_then(|rest| rest.get(..8))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| panic!("{name} has a torn line: {line:?}"));
+                assert_eq!(line, line_of(n), "{name}");
+            }
+        }
+        assert!(current.ends_with(&line_of(lines - 1)));
+    }
+
+    /// A line that never ends is still cut once it runs far past the cap, so
+    /// the log stays bounded.
+    #[test]
+    fn a_line_that_never_ends_is_rotated_past_its_ceiling() {
+        let dir = scratch("relay-rotate-endless");
+        let mut relay = relay_into(&dir);
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..(5 * MAX_LOG_BYTES as usize / chunk.len()) {
+            relay.data(&chunk);
+        }
+        relay.drain();
+        let current = std::fs::metadata(log_path(&dir)).unwrap().len();
+        let previous = std::fs::metadata(dir.join(format!("{LOG_FILE}.1")))
+            .unwrap()
+            .len();
+        let _ = std::fs::remove_dir_all(&dir);
+        let bound = MID_LINE_ROTATE_BYTES + chunk.len() as u64;
+        assert!(current <= bound, "daemon.log {current}");
+        assert!(previous <= bound, "daemon.log.1 {previous}");
+        assert!(
+            previous >= MID_LINE_ROTATE_BYTES,
+            "rotated mid-line at the ceiling"
+        );
+    }
+
+    /// The relay learns which directory it writes from [`DAEMON_DIR`] when it
+    /// first reaches the cap. If a daemon start or an `append` rotated the log
+    /// before that, the relay's file is `daemon.log.1`; it used to match only
+    /// `daemon.log`, so the relay never rotated and wrote into `daemon.log.1`
+    /// without bound.
+    #[test]
+    fn the_relay_finds_its_directory_after_someone_else_rotated_the_log() {
+        let _run = RUN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let set_dir = |dir: Option<PathBuf>| {
+            std::mem::replace(
+                &mut *DAEMON_DIR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                dir,
+            )
+        };
+        let saved = set_dir(None);
+        let dir = scratch("relay-dir-late");
+        let file = crate::registry::open_append_private(&log_path(&dir)).unwrap();
+        let mut relay = RelayOut::new(file);
+        relay.data(b"before the rename\n");
+        let previous = dir.join(format!("{LOG_FILE}.1"));
+        std::fs::rename(log_path(&dir), &previous).unwrap();
+        std::fs::write(log_path(&dir), "new daemon start\n").unwrap();
+        // Past the cap with no directory known: nothing to rotate yet.
+        let mut n = 0;
+        while std::fs::metadata(&previous).unwrap().len() < MAX_LOG_BYTES + ROTATE_RETRY_BYTES {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        set_dir(Some(dir.clone()));
+        let line_len = line_of(0).len() as u64;
+        for _ in 0..(2 * ROTATE_RETRY_BYTES / line_len) as usize + 2 {
+            relay.data(line_of(n).as_bytes());
+            n += 1;
+        }
+        relay.data(b"after the cap\n");
+        relay.drain();
+        set_dir(saved);
+        let current = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let previous_len = std::fs::metadata(&previous).unwrap().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(current.starts_with("new daemon start\n"), "{current:.80}");
+        assert!(current.ends_with("after the cap\n"), "{current:.80}");
+        assert!(
+            previous_len <= MAX_LOG_BYTES + 3 * ROTATE_RETRY_BYTES + line_len,
+            "daemon.log.1 kept growing: {previous_len}"
+        );
     }
 }

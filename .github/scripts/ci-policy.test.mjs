@@ -29,6 +29,7 @@ test("docs, packaging and non-CI workflow PRs skip native checks", () => {
     ["packaging/linux/native/PKGBUILD", "packaging/homebrew/toolport.rb"],
     [".github/workflows/release.yml"],
     [".github/workflows/docker-publish.yml", ".github/workflows/winget.yml"],
+    ["parity/scenarios/servers-empty.json", "parity/known-differences.json"],
   ])
     assert.equal(needsRust("pull_request", files), false, files.join());
 });
@@ -85,6 +86,7 @@ function results(selected, packages = "true", installers = "true", full = "true"
     [
       "changes",
       "frontend",
+      "frontend-smoke",
       "linux-packages",
       ...FULL_ONLY,
       "installer-script",
@@ -130,6 +132,7 @@ test("Linux packages only run for relevant PR and push changes", () => {
       "scripts/test-nsis-hooks.sh",
       "scripts/install-nfpm.sh",
       "scripts/ci-apt-install.sh",
+      ".github/actions/apt-install/action.yml",
       "scripts/toolport-preview-rollback.sh",
       ".github/workflows/ci.yml",
       ".github/workflows/linux-packages.yml",
@@ -279,6 +282,8 @@ test("installers only run for packaging inputs on PRs and pushes", () => {
       "package-lock.json",
       "scripts/prepare-sidecar.mjs",
       "scripts/ci-apt-install.sh",
+      ".github/actions/apt-install/action.yml",
+      ".github/actions/win-defender-exclude/action.yml",
       "scripts/patch-appimage.sh",
       "scripts/test-windows-installer.py",
       "scripts/test-nsis-hooks.sh",

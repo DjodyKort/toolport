@@ -279,6 +279,7 @@ fn server_entry(id: &str, log: &Path, behaviour: Behaviour, timeouts: Timeouts) 
         source: Some("manual".to_string()),
         disabled_tools: vec![],
         hide_prompts: false,
+        prefer_modern: false,
         cwd: None,
         client_credentials: None,
         request_timeout_ms: timeouts.request_ms,

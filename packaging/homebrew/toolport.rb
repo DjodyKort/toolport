@@ -1,12 +1,12 @@
 cask "toolport" do
-  version "2.3.7"
+  version "2.4.8"
 
   on_arm do
-    sha256 "73f83874c8a6814c0972e58f6a7049efc8a0f399878e042a420fac420983db0d"
+    sha256 "13663a04e5428896fb1a696a441ada39026ed524349d129a0406f475e22e85ce"
     url "https://github.com/btsouth/toolport/releases/download/v#{version}/Toolport_aarch64-apple-darwin.dmg"
   end
   on_intel do
-    sha256 "acb1da2116214f542e6316272d6f4c28acc53b0d83aa422734a21ad3a02f1195"
+    sha256 "c2d9699a203fb7bf206ef11f1387b0f13ed62f4933eba15f241a6114d101c00c"
     url "https://github.com/btsouth/toolport/releases/download/v#{version}/Toolport_x86_64-apple-darwin.dmg"
   end
 

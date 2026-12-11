@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { EditorSnapshot } from "./secretKeyChanges";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AuditEntry,
   ClientActivity,
@@ -87,6 +89,8 @@ export interface SecurityEvent {
   new_fp?: string;
   /** Captured definition requires review in Settings before bound approval. */
   review_required?: boolean;
+  /** Held by a pending pin whose new definition is not captured yet. */
+  pending_capture?: boolean;
   /** Older unblocked records without a captured fingerprint, shown in history. */
   historical?: boolean;
   parameters?: { added: string[]; removed: string[]; changed: string[] };
@@ -119,6 +123,19 @@ export function getSecurityEvents(limit = 100): Promise<SecurityEvent[]> {
   return invoke<SecurityEvent[]>("get_security_events", { limit });
 }
 
+/** What Activity says about Safety (`integrity::activity_safety`): whether tool
+ * changes ask for review (true when the registry cannot be read) and whether Safety
+ * Off holds nothing. */
+export interface ActivitySafety {
+  toolChangeReviews: boolean;
+  blocksNothing: boolean;
+  /** An authoritative registry read found reviews on: Activity may say protection is active. */
+  reviewsConfirmed: boolean;
+}
+export function getActivitySafety(): Promise<ActivitySafety> {
+  return invoke<ActivitySafety>("activity_safety");
+}
+
 /** Net cl100k_base savings, exact MCP bytes, and separate historical estimates. */
 export function getSavingsSummary(): Promise<SavingsSummary> {
   return invoke<SavingsSummary>("savings_summary");
@@ -138,8 +155,17 @@ export function probeServers(interactive = false): Promise<ProbeResult[]> {
 
 /** Connect to a (possibly unsaved) server entry to verify it works before
  * saving. Typed secret values ride in on `entry.env`; nothing is persisted. */
-export function testServer(entry: ServerEntry): Promise<ProbeResult> {
-  return invoke<ProbeResult>("test_server", { entry });
+export function testServer(
+  entry: ServerEntry,
+  snapshot?: EditorSnapshot,
+): Promise<ProbeResult> {
+  return invoke<ProbeResult>("test_server", { entry, snapshot });
+}
+
+/** Test a saved server from its saved definition, bounded by the probe timeout
+ * (the GTK row menu's check). Unsaved entries use `testServer`. */
+export function probeRegistered(serverId: string): Promise<ProbeResult> {
+  return invoke<ProbeResult>("probe_registered", { serverId });
 }
 
 /** Result of registering an HTTP-bridge client: the updated registry plus the
@@ -165,13 +191,36 @@ export function listServerTools(serverId: string): Promise<McpTool[]> {
   return invoke<McpTool[]>("list_server_tools", { serverId });
 }
 
-/** Invoke one tool on a server and return its raw MCP result. */
+/**
+ * Invoke one tool on a server and return its raw MCP result. With a `runId`,
+ * the Run can be cancelled with {@link cancelToolCall} and reports its phases
+ * through {@link onToolRunProgress}.
+ */
 export function callTool(
   serverId: string,
   tool: string,
   args: Record<string, unknown>,
+  runId?: string,
 ): Promise<ToolCallResult> {
-  return invoke<ToolCallResult>("call_tool", { serverId, tool, arguments: args });
+  return invoke<ToolCallResult>("call_tool", { serverId, tool, arguments: args, runId });
+}
+
+/** Cancel a Tools tab Run, including one still waiting for its server to start. */
+export function cancelToolCall(runId: string): Promise<void> {
+  return invoke<void>("cancel_tool_call", { runId });
+}
+
+/** A Tools tab Run's phase: the gateway is starting its server, or has started it. */
+export interface ToolRunProgress {
+  runId: string;
+  phase: "starting" | "started";
+}
+
+/** Listen for Tools tab Run phases. Resolves to the unlisten function. */
+export function onToolRunProgress(
+  handler: (progress: ToolRunProgress) => void,
+): Promise<() => void> {
+  return listen<ToolRunProgress>("tool-run-progress", (event) => handler(event.payload));
 }
 
 /** List the resources one server advertises (connects on demand). Server > Tools. */
@@ -395,7 +444,7 @@ export function setCodeMode(enabled: boolean): Promise<Registry> {
   return invoke<Registry>("set_code_mode", { enabled });
 }
 
-/** Override one client's discovery mode ("full" | "lazy" | "grouped"), or clear it
+/** Override one client's discovery mode ("full" | "lazy" | "grouped" | "code-mode"), or clear it
  * (`null`) so the client inherits the global mode. Applies live via the gateway's
  * per-client resolution, no reconnect needed. */
 export function setClientDiscovery(
@@ -566,9 +615,15 @@ export function teamInstructionsStatus(): Promise<InstructionsStatusView | null>
   return invoke<InstructionsStatusView | null>("team_instructions_status");
 }
 
+export interface TeamDisconnected {
+  registry: Registry;
+  /** The team is gone, but its keychain token could not be removed. */
+  warning: string | null;
+}
+
 /** Leave the team: remove its merged servers and clear the saved token. */
-export function teamDisconnect(): Promise<Registry> {
-  return invoke<Registry>("team_disconnect");
+export function teamDisconnect(): Promise<TeamDisconnected> {
+  return invoke<TeamDisconnected>("team_disconnect");
 }
 
 export interface ShareDefinitionPreview {
@@ -992,9 +1047,10 @@ export function takePendingTrayApprovals(): Promise<boolean> {
   return invoke<boolean>("take_pending_tray_approvals");
 }
 
-/** Import a shared setup, adding servers not already present. */
-export function importConfig(json: string): Promise<Registry> {
-  return invoke<Registry>("import_config", { json });
+/** Import a shared setup, adding servers not already present. `selected` limits it
+ * to the reviewed server names the user kept checked. */
+export function importConfig(json: string, selected?: string[]): Promise<Registry> {
+  return invoke<Registry>("import_config", { json, selected });
 }
 
 /** Read a shared-setup file from disk (path from an open dialog), size-capped. */
@@ -1057,6 +1113,18 @@ export function addServer(entry: ServerEntry): Promise<Registry> {
   return invoke<Registry>("add_server", { entry });
 }
 
+/**
+ * Add a server from the Add server dialog in one step: its values (secret ones
+ * included), references and launch inputs are saved together or not at all.
+ * `declaredWithoutValue` lists the keys saved without a value; the server stays
+ * off until they have one.
+ */
+export function addServerWithRows(
+  entry: ServerEntry,
+): Promise<{ registry: Registry; declaredWithoutValue: string[] }> {
+  return invoke("add_server_with_rows", { entry });
+}
+
 /** Add a catalog entry as a registry server (the user vaults any keys after). */
 export function addCatalogServer(entry: CatalogEntry): Promise<Registry> {
   const server: ServerEntry = {
@@ -1073,8 +1141,11 @@ export function addCatalogServer(entry: CatalogEntry): Promise<Registry> {
   return addServer(server);
 }
 
-export function updateServer(entry: ServerEntry): Promise<Registry> {
-  return invoke<Registry>("update_server", { entry });
+export function updateServer(
+  entry: ServerEntry,
+  snapshot: EditorSnapshot,
+): Promise<Registry> {
+  return invoke<Registry>("update_server", { entry, snapshot });
 }
 
 export function removeServer(id: string): Promise<Registry> {
@@ -1191,8 +1262,9 @@ export function disconnectAllClients(): Promise<DisconnectResult[]> {
 export function previewClientSetup(
   clientId: string,
   quiet = false,
+  profile?: string,
 ): Promise<import("@/lib/types").ClientSetupReview> {
-  return invoke("preview_client_setup", { clientId, quiet });
+  return invoke("preview_client_setup", { clientId, quiet, profile });
 }
 
 /** Whether a failed Connect all step left the keyring locked. Never asks to unlock. */

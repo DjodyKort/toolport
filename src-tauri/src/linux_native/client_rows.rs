@@ -55,10 +55,12 @@ impl ProfileProduct {
 
 /// The short discovery summary for a connected client, and the full sentence for its tooltip.
 pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) {
-    let capabilities = crate::clients::discovery_capabilities(&client.id);
+    let capabilities = crate::clients::discovery_capabilities(client.entry_owner_id());
+    // An unrecognized override is Auto, so it inherits like the gateway and React do.
     let chosen = client
         .discovery_mode
         .as_deref()
+        .and_then(crate::clients::chosen_discovery_mode)
         .or(client.inherited_discovery.as_deref());
     if let Some(max) = capabilities.auto_full_max_tools_for(chosen) {
         // Auto lists a small catalog in full for this client, then switches to search.
@@ -85,6 +87,12 @@ pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) 
                 "Browse a server, then call tools. Client per-tool permission rules need Full mode.",
             ),
         ),
+        "code-mode" => (
+            crate::i18n::tr("Search and run scripts"),
+            crate::i18n::tr(
+                "Search and run scripts. Client per-tool permission rules need Full mode.",
+            ),
+        ),
         _ => (
             crate::i18n::tr("Search, then call tools"),
             crate::i18n::tr(
@@ -95,7 +103,7 @@ pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) 
 }
 
 /// "just now", "5m ago": the same words the React Clients page uses mid-sentence.
-fn ago(timestamp_ms: u64) -> String {
+pub(super) fn ago(timestamp_ms: u64) -> String {
     let seconds = epoch_ms().saturating_sub(timestamp_ms) / 1000;
     if seconds < 60 {
         return crate::i18n::tr("just now");
@@ -213,12 +221,16 @@ pub(super) fn status_badge(client: &state::ClientView) -> gtk::Label {
     } else {
         "off"
     };
+    style_badge(&badge, class);
+    badge
+}
+
+pub(super) fn style_badge(badge: &gtk::Label, class: &str) {
     badge.add_css_class("toolport-badge");
     badge.add_css_class("caption");
     badge.add_css_class(class);
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
-    badge
 }
 
 /// The width a row's logo and text keep before its controls wrap below them.
@@ -398,13 +410,18 @@ pub(super) fn client_row(
     controls.add_css_class("toolport-client-controls");
     controls.set_sensitive(!client.config_error && (client.app_present || client.config_exists));
     controls.set_valign(gtk::Align::Center);
-    controls.set_halign(gtk::Align::End);
+    // Fill, not End: the row and the flow put each line at the right edge
+    // themselves, and End would cut the flow back to its natural width, so the
+    // access label could never take the room left on its line.
+    controls.set_halign(gtk::Align::Fill);
+    // A growing access menu must not make the row ask for extra room.
+    controls.set_hexpand(false);
     // The status chip, as on React's rows; an unconnected row's Connect button
     // already says it is not connected.
     if client.gateway_state != state::ClientGatewayState::Disconnected {
         controls.append(&status_badge(client));
     }
-    if client.legacy_bearer_argv {
+    if client.legacy_bearer_argv && !client.shared().is_some_and(|shared| shared.joined) {
         let migrate = l10n::button("Review migration to stdio");
         let reviewed_client = client.clone();
         let reviewed_page = page.clone();
@@ -440,9 +457,19 @@ pub(super) fn client_row(
         state::ClientGatewayState::Connected => {
             // The access menu and ⋮ stay side by side on one line.
             let menus = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            menus.append(&client_scope_menu(client.clone(), page.clone()));
+            let scope = client_scope_menu(client.clone(), page.clone());
+            // A joined client uses the carrier's access settings.
+            scope.set_sensitive(!client.shared().is_some_and(|shared| shared.joined));
+            menus.append(&scope);
             menus.append(&connected_client_actions_menu(client.clone(), page.clone()));
             controls.append(&menus);
+            // The controls move at the widths the capped label gives; room left
+            // on their line then goes to the label, so it is whole when it fits.
+            if let Some(label) = scope.child().and_downcast::<gtk::Label>() {
+                label.set_hexpand(true);
+                scope.set_hexpand(true);
+                controls.set_grow(&menus, &label);
+            }
         }
     }
     if shows_remove_location(client)
@@ -792,13 +819,6 @@ pub(super) fn t3_code_gap_lines(others: &[crate::clients::T3CodeOther]) -> Vec<S
             &[("names", &unsupported)],
         ));
     }
-    let private_home = names(crate::clients::T3CodeGap::PrivateHome);
-    if !private_home.is_empty() {
-        lines.push(crate::i18n::trf(
-            "Toolport can't connect {names} yet: T3 Code gives it a private settings folder.",
-            &[("names", &private_home)],
-        ));
-    }
     let malformed = count(crate::clients::T3CodeGap::Malformed);
     if malformed > 0 {
         lines.push(crate::i18n::trf(
@@ -863,28 +883,6 @@ pub(super) fn t3_code_gap_lines(others: &[crate::clients::T3CodeOther]) -> Vec<S
                 "Toolport can't connect {names} yet: their home folders don't exist yet. Start each once in T3 Code, then refresh Clients."
             },
             &[("names", &names(crate::clients::T3CodeGap::MissingHome))],
-        ));
-    }
-    let unlisted_home = count(crate::clients::T3CodeGap::UnlistedHome);
-    if unlisted_home > 0 {
-        lines.push(crate::i18n::trf(
-            if unlisted_home == 1 {
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once {names}'s home folder exists, add it by hand as a client location to connect it."
-            } else {
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once the home folders {names} use exist, add each by hand as a client location to connect it."
-            },
-            &[("names", &names(crate::clients::T3CodeGap::UnlistedHome))],
-        ));
-    }
-    let unlisted_opencode_home = count(crate::clients::T3CodeGap::UnlistedOpenCodeHome);
-    if unlisted_opencode_home > 0 {
-        lines.push(crate::i18n::trf(
-            if unlisted_opencode_home == 1 {
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once {names}'s config folder exists, add the opencode folder inside it by hand as a client location to connect it."
-            } else {
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once the config folders {names} use exist, add the opencode folder inside each by hand as a client location to connect it."
-            },
-            &[("names", &names(crate::clients::T3CodeGap::UnlistedOpenCodeHome))],
         ));
     }
     if let Some(file) = others
@@ -1549,6 +1547,27 @@ mod caption_tests {
             "{text} / {tooltip}"
         );
         assert!(tooltip.contains("Full mode"), "{tooltip}");
+        // Code mode reads as React's Clients page does, from any spelling the gateway takes.
+        for stored in ["code-mode", "codemode", "code_mode"] {
+            client.discovery_mode = Some(stored.into());
+            assert_eq!(
+                discovery_summary(&client),
+                (
+                    "Search and run scripts".to_string(),
+                    "Search and run scripts. Client per-tool permission rules need Full mode."
+                        .to_string()
+                ),
+                "{stored}"
+            );
+            let (text, tooltip) = client_detail(&client, RowStyle::Line);
+            assert!(text.ends_with("Search and run scripts"), "{text}");
+            assert!(tooltip.contains("Full mode"), "{tooltip}");
+        }
+        client.discovery_mode = None;
+        client.inherited_discovery = Some("code-mode".into());
+        assert_eq!(discovery_summary(&client).0, "Search and run scripts");
+        client.inherited_discovery = None;
+        client.discovery_mode = Some("lazy".into());
         // A line with nothing more to say has no tooltip.
         client.gateway_state = state::ClientGatewayState::Disconnected;
         assert_eq!(client_detail(&client, RowStyle::Line).1, "");
@@ -1635,12 +1654,12 @@ mod tests {
                     "Antigravity",
                     "Antigravity",
                     true,
-                    T3CodeGap::PrivateHome
+                    T3CodeGap::MissingHome
                 ),
             ]),
             [
                 "Not supported by Toolport yet: Muse Code, My fx (fx) (off).",
-                "Toolport can't connect Antigravity yet: T3 Code gives it a private settings folder.",
+                "Toolport can't connect Antigravity yet: its home folder doesn't exist yet. Start it once in T3 Code, then refresh Clients.",
             ]
         );
         assert_eq!(
@@ -1715,9 +1734,8 @@ mod tests {
     }
 
     /// React's "counts instances Toolport can't use" and the hostAttribution home tests
-    /// check the same lines: a home outside home, a linked one, a missing one and an
-    /// OpenCode, Grok or Pi one no row covers, each named by its instance only, with a
-    /// next step.
+    /// check the same lines: a home outside home, a linked one and missing ones, each
+    /// named by its instance only, with a next step.
     #[test]
     fn t3_code_gap_lines_say_why_a_home_is_not_used_and_what_to_do() {
         use crate::clients::{T3CodeGap, T3CodeOther};
@@ -1734,14 +1752,13 @@ mod tests {
                 other("Linked", "Claude", false, T3CodeGap::LinkedHome),
                 other("Work", "Claude", true, T3CodeGap::MissingHome),
                 other("Grok", "Grok", true, T3CodeGap::RelativeHome),
-                other("Notes", "OpenCode", true, T3CodeGap::UnlistedOpenCodeHome),
+                other("Notes", "OpenCode", true, T3CodeGap::MissingHome),
             ]),
             [
                 "Toolport can't tell which home folder Grok uses: it is a relative path. Set it to a full path in T3 Code's provider settings.",
                 "Toolport won't use the home folder Away (Codex) uses: it isn't written as a plain folder inside your home folder. Toolport only manages configs inside it; add it by hand as a client location if you trust it.",
                 "Toolport won't use the home folder Linked (Claude) (off) uses: it, or its config file, is a link or not a plain folder or file. Point it at the real folder in T3 Code's provider settings.",
-                "Toolport can't connect Work (Claude) yet: its home folder doesn't exist yet. Start it once in T3 Code, then refresh Clients.",
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once Notes (OpenCode)'s config folder exists, add the opencode folder inside it by hand as a client location to connect it.",
+                "Toolport can't connect Work (Claude), Notes (OpenCode) yet: their home folders don't exist yet. Start each once in T3 Code, then refresh Clients.",
             ]
         );
         assert_eq!(
@@ -1752,17 +1769,12 @@ mod tests {
                 other("D", "Pi", true, T3CodeGap::LinkedHome),
                 other("E", "Grok", true, T3CodeGap::MissingHome),
                 other("F", "Codex", false, T3CodeGap::MissingHome),
-                other("G", "OpenCode", true, T3CodeGap::UnlistedOpenCodeHome),
-                other("H", "Pi", false, T3CodeGap::UnlistedHome),
-                other("I", "Grok", true, T3CodeGap::UnlistedHome),
-                other("J", "OpenCode", false, T3CodeGap::UnlistedOpenCodeHome),
+                other("G", "OpenCode", false, T3CodeGap::MissingHome),
             ]),
             [
                 "Toolport won't use the home folders A (Codex), B (Claude) use: they aren't written as plain folders inside your home folder. Toolport only manages configs inside it; add each by hand as a client location if you trust it.",
                 "Toolport won't use the home folders C (Claude), D (Pi) use: they, or their config files, are links or not plain folders or files. Point each at the real folder in T3 Code's provider settings.",
-                "Toolport can't connect E (Grok), F (Codex) (off) yet: their home folders don't exist yet. Start each once in T3 Code, then refresh Clients.",
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once the home folders H (Pi) (off), I (Grok) use exist, add each by hand as a client location to connect it.",
-                "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once the config folders G (OpenCode), J (OpenCode) (off) use exist, add the opencode folder inside each by hand as a client location to connect it.",
+                "Toolport can't connect E (Grok), F (Codex) (off), G (OpenCode) (off) yet: their home folders don't exist yet. Start each once in T3 Code, then refresh Clients.",
             ]
         );
         // Every enabled one counts as not connected; an off one does not.

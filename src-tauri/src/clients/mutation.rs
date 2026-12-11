@@ -22,6 +22,25 @@ struct Pending {
 
 thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    static UNRECORDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a write that updates no receipt: the owner's recovery was discarded, so
+/// the operation's own backup is its only rollback source.
+pub(super) fn without_receipt<T>(write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNRECORDED.with(|flag| flag.set(false));
+        }
+    }
+    UNRECORDED.with(|flag| flag.set(true));
+    let _reset = Reset;
+    write()
+}
+
+fn recorded() -> bool {
+    !UNRECORDED.with(std::cell::Cell::get)
 }
 
 struct Clear;
@@ -101,14 +120,15 @@ pub(super) fn strict_json(path: &Path) -> bool {
 }
 
 pub(super) fn write(path: &Path, contents: &str) -> Result<(), String> {
+    let leave_absent = nothing_left_in_a_gone_folder(path, contents)?;
     let staged = PENDING.with(|slot| -> Result<bool, String> {
         let mut slot = slot.borrow_mut();
         let Some(pending) = slot.as_mut() else {
             return Ok(false);
         };
         if path == pending.path {
-            pending.output = Some(contents.into());
-            pending.remove = false;
+            pending.output = (!leave_absent).then(|| contents.into());
+            pending.remove = leave_absent;
         } else {
             let dir = crate::registry::conduit_dir().ok_or("Could not resolve data dir")?;
             let parent = path.parent().ok_or("Auxiliary path has no parent")?;
@@ -286,7 +306,7 @@ fn run_inner<T>(
         )
         && !matches!(
             client_id.split('@').next().unwrap_or(client_id),
-            "vscode" | "zed" | "opencode" | "kilo-code" | "openclaw"
+            "vscode" | "vscode-insiders" | "zed" | "opencode" | "kilo-code" | "openclaw" | "codebuddy-code"
         )
         // A `.jsonc` file (Amp's `settings.jsonc`) is read with comments by its client.
         && path.extension().is_none_or(|ext| ext != "jsonc");
@@ -325,6 +345,9 @@ fn run_inner<T>(
         let pending = PENDING.with(|slot| slot.borrow_mut().take().unwrap());
         drop(clear);
         if pending.output.is_none() && !pending.remove {
+            if !recorded() {
+                return Ok(result);
+            }
             super::restore::remember(
                 client_id,
                 path,
@@ -366,19 +389,33 @@ fn run_inner<T>(
                     &backup_storage::encode_recovery(&auxiliary, &text, pending.disconnecting)?,
                 )?;
             }
-            let recovery = super::restore::remember(
-                client_id,
-                path,
-                format,
-                original.as_deref(),
-                output.as_deref(),
-                pending.disconnecting,
-                jsonc_settings,
-            )?;
+            let recovery = recorded()
+                .then(|| {
+                    super::restore::remember(
+                        client_id,
+                        path,
+                        format,
+                        original.as_deref(),
+                        output.as_deref(),
+                        pending.disconnecting,
+                        jsonc_settings,
+                    )
+                })
+                .transpose()?;
             let commit = super::locations::validate_mutation(client_id, path).and_then(|()| {
-                crate::registry::client_file::commit(path, &revision, output.as_deref())
+                match super::folder_gone_message(client_id) {
+                    Some(missing) => crate::registry::client_file::commit_in_existing_folder(
+                        path,
+                        &revision,
+                        output.as_deref(),
+                        missing,
+                    ),
+                    None => {
+                        crate::registry::client_file::commit(path, &revision, output.as_deref())
+                    }
+                }
             });
-            if commit.is_err() {
+            if let Some(recovery) = recovery.filter(|_| commit.is_err()) {
                 recovery.rollback()?;
             }
             commit
@@ -412,6 +449,55 @@ fn run_inner<T>(
         }
     }
     Err(format!("Client config {} keeps changing; retry after the client finishes saving. Config unchanged.", path.display()))
+}
+
+/// A Disconnect of a client from [`super::folder_gone_message`] whose folder is gone,
+/// when the file was absent and would be put back with no servers and no settings,
+/// and Toolport owes it nothing: no servers moved into the gateway and no original
+/// text with content. The app and its folder were removed, so the file stays absent.
+/// When something is owed, the write goes ahead and stops at the missing folder, which
+/// keeps the move record and recovery copies for a retry once the folder is back.
+fn nothing_left_in_a_gone_folder(path: &Path, contents: &str) -> Result<bool, String> {
+    let Some((client_id, original_absent, disconnecting)) = PENDING.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|pending| pending.path == path)
+            .map(|pending| {
+                (
+                    pending.client_id.clone(),
+                    pending.original.is_none(),
+                    pending.disconnecting,
+                )
+            })
+    }) else {
+        return Ok(false);
+    };
+    if !disconnecting
+        || !original_absent
+        || super::folder_gone_message(&client_id).is_none()
+        || path.parent().is_some_and(Path::is_dir)
+        || !empty_config(contents)
+        || super::moved::matches_path(&client_id, path)?
+    {
+        return Ok(false);
+    }
+    Ok(super::restore::original_text(&client_id, path)?.is_none_or(|text| empty_config(&text)))
+}
+
+/// A blank file, `{}` or `{"mcpServers": {}}`: a config with no servers and no
+/// settings. Blank text counts as empty, as it does when Connect reads it.
+fn empty_config(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.trim().is_empty()
+        || serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|root| root.as_object().cloned())
+            .is_some_and(|root| {
+                root.iter().all(|(key, value)| {
+                    key == "mcpServers"
+                        && value.as_object().is_some_and(|servers| servers.is_empty())
+                })
+            })
 }
 
 #[cfg(test)]

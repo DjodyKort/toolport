@@ -24,6 +24,8 @@ export interface ParsedSnippetServer {
   args: string[];
   url: string | null;
   env: { key: string; value: string | null; secret?: boolean }[];
+  bearerEnv?: string;
+  skippedEnv?: string[];
 }
 
 /** Ownership of the gateway entry under our name in a client config (SOU-406). */
@@ -62,6 +64,21 @@ export interface DetectedClient {
   claudeProfile?: ClaudeProfile;
   /** T3 Code instances that run this client as a provider. Omitted when none. */
   t3Code?: T3CodeUse[];
+  /** What Import would add under the backend's connection identity rule, each named
+   * as it would be saved (`github (2)` beside an unrelated `github`). */
+  importableServers?: McpServer[];
+  /** Connection keys of `importableServers`, comparable across clients. */
+  importableKeys?: string[];
+  /** Lowercased names of this client's servers already in Toolport. */
+  managedServerNames?: string[];
+  /** Servers only the keychain could match to Toolport's; review checks them. */
+  unconfirmedServers?: McpServer[];
+  /** Connection keys of `unconfirmedServers`, as review items carry them. */
+  unconfirmedKeys?: string[];
+  /** One Toolport entry shared through one config file: `joined` uses the entry
+   * `with` names; otherwise `with` lists the clients that stay on it. */
+  shared?:
+    { joined: true; with: string; carrierId: string } | { joined: false; with: string };
 }
 
 /** A T3 Code instance that uses a client row (src-tauri/src/clients/t3code.rs). */
@@ -78,29 +95,22 @@ export interface T3CodeOther {
   providerName: string;
   displayName: string;
   enabled: boolean;
-  /** `unsupported`: no Toolport client yet. `privateHome`: T3 Code gives it a private
-   * settings folder (Antigravity). `unreadable`: T3 Code's settings file can't be read.
+  /** `unsupported`: no Toolport client yet. `unreadable`: T3 Code's settings file can't be read.
    * `malformed`: this instance's entry or config can't be read. `hiddenHome`: its home
    * folder variable is sensitive or not plain text. `relativeHome`: its home folder is a
    * relative path. `outsideHome`: its home folder isn't inside the user's home (judged by
    * its text alone). `linkedHome`: its home folder or config file is a link or not a plain
-   * folder or file. `missingHome`: its home folder doesn't exist yet. `unlistedHome`: a
-   * Grok or Pi home, existing or not, that no Clients row covers; Toolport makes rows only
-   * for Claude Code and Codex homes. `unlistedOpenCodeHome`: the same for OpenCode, whose
-   * hand-added location is the `opencode` folder inside its config folder. `providerName` is empty when the driver
-   * can't be shown. */
+   * folder or file. `missingHome`: its home folder doesn't exist yet. `providerName` is
+   * empty when the driver can't be shown. */
   gap:
     | "unsupported"
-    | "privateHome"
     | "unreadable"
     | "malformed"
     | "hiddenHome"
     | "relativeHome"
     | "outsideHome"
     | "linkedHome"
-    | "missingHome"
-    | "unlistedHome"
-    | "unlistedOpenCodeHome";
+    | "missingHome";
 }
 
 /** What tells one Claude Code profile apart (src-tauri/src/clients/claude_profiles.rs). */
@@ -133,6 +143,8 @@ export interface ClientSetupReview {
   gatewaySettings?: string[];
   /** Reading this review asked to unlock the keyring and the ask was dismissed. */
   keyringAsked?: boolean;
+  /** Set when this Connect uses another client's entry in a shared file. */
+  sharedNotice?: string;
 }
 
 export interface MigrateResult {
@@ -473,6 +485,8 @@ export interface ImportItem {
   referenceReview?: string[];
   credentials?: { key: string; secret: boolean; present: boolean; required: boolean }[];
   unsupported?: string | null;
+  /** A remote server's environment variables the import leaves out (names only). */
+  skippedEnv?: string[];
   envKeys?: string[];
   /** Opaque key used to confirm a detected-client import. Absent for shared setups. */
   key?: string;
@@ -481,9 +495,13 @@ export interface ImportItem {
   command: string | null;
   args: string[];
   url: string | null;
-  /** False if a server with this name is already present (import skips it). */
+  /** False if a server with this connection is already in Toolport (import skips it). */
   isNew: boolean;
   updates?: string[];
+  /** The client's own name when `name`, the name the import saves, differs. */
+  sourceName?: string;
+  /** Opaque connection id matching `DetectedClient.importableKeys`. */
+  connection?: string;
 }
 
 export interface CatalogSearch {
@@ -598,6 +616,9 @@ export interface ServerEntry {
   /** Keep this server's MCP prompts out of clients' prompt lists (often shown
    * as slash commands) while its tools stay available. Unset = exposed. */
   hidePrompts?: boolean;
+  /** Probe the 2026-07-28 server/discover handshake before legacy initialize,
+   * so a dual-era server connects as modern (#1438). Unset = legacy-first. */
+  preferModern?: boolean;
   /** Headless outbound OAuth (SBS-524). Present = this server uses the
    * client-credentials flow instead of the interactive browser one. */
   clientCredentials?: ClientCredentials | null;
@@ -694,6 +715,7 @@ export interface ToolOverride {
 }
 
 export interface Registry {
+  secretsGeneration?: number;
   version: number;
   servers: ServerEntry[];
   profiles: Profile[];
@@ -742,7 +764,7 @@ export interface Registry {
   injectionBlockExempt?: Record<string, boolean>;
   /** Global switch: expose 4 meta-tools instead of the full catalog. */
   lazyDiscovery?: boolean;
-  /** Global discovery mode ("full" | "lazy" | "grouped"). Takes precedence over
+  /** Global discovery mode ("full" | "lazy" | "grouped" | "code-mode"). Takes precedence over
    * `lazyDiscovery`; absent = fall back to the `lazyDiscovery` bool. */
   discoveryMode?: string | null;
   /** Set when a 1.x upgrade kept 1.x's Lazy default for every client. */
@@ -754,7 +776,8 @@ export interface Registry {
    * calls in one server-side script. Off by default; opt in under Advanced. */
   codeMode?: boolean;
   /** Per-client discovery-mode override, keyed by client id (e.g. "cursor" ->
-   * "grouped"). Absent = Auto from the client capability table. */
+   * "grouped"; one of "full" | "lazy" | "grouped" | "code-mode"). Absent = Auto from
+   * the client capability table. */
   clientDiscovery?: Record<string, string>;
   /** Connection to a Toolport Teams server, if joined. Token lives in the keychain. */
   team?: TeamConnection | null;
@@ -889,11 +912,14 @@ export function hasLegacyBearerArgv(server: McpServer): boolean {
 
 /** Servers a client has (config + plugins) that Toolport doesn't manage yet.
  * These are the only client-side entries worth surfacing - they're import
- * candidates. Toolport's own gateway entry is never importable. */
+ * candidates. Toolport's own gateway entry is never importable. Detection sends
+ * them from the backend, which matches connections rather than names; the name
+ * match below only serves clients without that field (test fixtures). */
 export function importableServers(
   client: DetectedClient,
   registry: Registry | null,
 ): McpServer[] {
+  if (client.importableServers) return client.importableServers;
   const have = new Set((registry?.servers ?? []).map((s) => s.name.toLowerCase()));
   return [...client.servers, ...client.pluginServers].filter(
     (server) =>

@@ -1,5 +1,5 @@
 import { msg, Trans, translate, useI18n, type SourceMessage } from "@/lib/i18n";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -11,7 +11,6 @@ import {
   Puzzle,
   RefreshCw,
   TriangleAlert,
-  X,
 } from "lucide-react";
 import {
   importServers,
@@ -35,7 +34,7 @@ import {
 } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ErrorCallout } from "@/components/ui/status-card";
+import { ErrorCallout, StatusCard } from "@/components/ui/status-card";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 
@@ -49,11 +48,20 @@ import {
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ConnectReviewDialog } from "@/components/ConnectReviewDialog";
 import { GatewaySettingsNotice } from "@/components/GatewaySettingsNotice";
-import { ImportReviewDialog } from "@/components/ImportReviewDialog";
+import { DisclosureSummary, ImportReviewDialog } from "@/components/ImportReviewDialog";
 import { clientRestartHint, clientRestartHintAfterRemoval } from "@/lib/clientConnect";
 import { ClientRecoveryBanners } from "@/components/ClientRecoveryBanners";
 import { clientDiscovery } from "@/lib/clientDiscovery";
 import { PlusClientDirect } from "@/plus/clients/slots";
+import {
+  clearListNotice,
+  dismissClientNotice,
+  noticeFor,
+  releaseDetailNotice,
+  setConnectNotice,
+  setDetailNotice,
+  useClientNotices,
+} from "@/lib/clientNotice";
 
 interface Props {
   client: DetectedClient;
@@ -69,6 +77,9 @@ const DISCOVERY_HINT: Record<string, SourceMessage> = {
     "Browse a server, then call tools. Client per-tool permission rules need Full mode.",
   ),
   full: msg("Full tool list. Client per-tool permission rules need Full mode."),
+  "code-mode": msg(
+    "Search and run scripts. Client per-tool permission rules need Full mode.",
+  ),
 };
 
 export function ClientDetail({ client, registry, onChanged, onRegistryChange }: Props) {
@@ -85,6 +96,8 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   // Snapshotted at dialog-open time so a registry-changed event mid-review can't
   // reshuffle `toImport` out from under the indices the user already confirmed.
   const [bulkImportServers, setBulkImportServers] = useState<ImportItem[] | null>(null);
+  // A refused import shows in the review that is still open, not behind it.
+  const [bulkImportError, setBulkImportError] = useState<string>();
   // Empty uses the default access; named access sets narrow enabled servers.
   const [profile, setProfile] = useState("");
   const [migrateOpen, setMigrateOpen] = useState(false);
@@ -118,6 +131,8 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   }, [resetRequest, client.id]);
   const installed = client.gatewayInstalled;
   const customized = client.entryState === "customized";
+  const joined = client.shared?.joined ? client.shared.with : null;
+  const keeps = client.shared && !client.shared.joined ? client.shared.with : null;
   const legacyBearer = client.servers.some(hasLegacyBearerArgv);
   // Whether the client app is actually on this machine. We allow Disconnect even
   // when absent (to clean up a stale entry), but block a fresh Connect, writing a
@@ -125,7 +140,17 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   const present = client.appPresent;
   const profiles = useMemo(() => registry?.profiles ?? [], [registry?.profiles]);
   // The access Toolport last connected this client with (empty uses the default). Keep the picker in sync with it as the selected client changes.
-  const currentScope = registry?.clientScopes?.[client.id] ?? "";
+  const scopeOwner = client.shared?.joined ? client.shared.carrierId : client.id;
+  const accessContext = registry?.defaultAccessContextId ?? "";
+  let currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
+  if (currentScope === `@all-enabled:${accessContext}`) {
+    currentScope = "@all-enabled";
+  } else if (
+    !registry?.defaultAccessProfileId &&
+    currentScope === `@default-access:${accessContext}`
+  ) {
+    currentScope = "";
+  }
   useEffect(() => {
     if (!currentScope) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset the editable access picker when the selected client or saved scope changes.
@@ -143,12 +168,20 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   // Keyed by client id rather than cleared in an effect: selecting another client must
   // not carry the previous one's advice across, and deriving that from the key avoids a
   // cascading-render setState-in-effect.
-  const [restartNotice, setRestartNotice] = useState<{
-    clientId: string;
-    title: string;
-    text: string;
-  } | null>(null);
-  const showRestartNotice = restartNotice?.clientId === client.id ? restartNotice : null;
+  // The notice lives in a small store: the connect reminder also shows on the Clients
+  // list, and dismissing it in either place clears both (as GTK does).
+  const showRestartNotice = noticeFor(useClientNotices(), client.id);
+  const setRestartNotice = setDetailNotice;
+  // Feedback that arrives after this page closed is dropped: it would replace another
+  // client's notice, or this client's list reminder, in the shared store.
+  const pageOpen = useRef(true);
+  useEffect(() => {
+    pageOpen.current = true;
+    return () => {
+      pageOpen.current = false;
+      releaseDetailNotice();
+    };
+  }, []);
   const [actionError, setActionError] = useState<{
     clientId: string;
     text: string;
@@ -160,11 +193,16 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
    * Both need a restart, for opposite reasons, and the connect wording ("so it loads
    * Toolport") reads as a failed disconnect on the removal path. */
   function showFeedback(title: string, text = "") {
+    if (!pageOpen.current) return;
     setRestartNotice({ clientId: client.id, title, text });
   }
 
-  function noteRestartNeeded(kind: "applied" | "removed", warnings: string[] = []) {
-    setRestartNotice({
+  function noteRestartNeeded(
+    kind: "applied" | "removed",
+    warnings: string[] = [],
+    connected = false,
+  ) {
+    (connected ? setConnectNotice : setRestartNotice)({
       clientId: client.id,
       title:
         kind === "applied"
@@ -302,9 +340,19 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
 
   const movable = client.servers.filter((s) => !isGatewayDetected(s));
   const importedNames = new Set(
-    (registry?.servers ?? []).map((s) => s.name.toLowerCase()),
+    client.managedServerNames ??
+      (registry?.servers ?? []).map((s) => s.name.toLowerCase()),
   );
-  const pluginNames = new Set(client.pluginServers.map((s) => s.name.toLowerCase()));
+  // Import candidates can carry a saved name (`github (2)`), so a plugin is
+  // recognized by its connection, as the GTK shell does.
+  const sameConnection = (a: McpServer, b: McpServer) =>
+    a.transport === b.transport &&
+    a.command === b.command &&
+    a.url === b.url &&
+    JSON.stringify(a.args) === JSON.stringify(b.args);
+  const isPluginServer = (server: McpServer) =>
+    !client.servers.some((s) => sameConnection(s, server)) &&
+    client.pluginServers.some((s) => sameConnection(s, server));
 
   // Every client-side server worth showing, deduped by name, minus Toolport's
   // own gateway entry. These exist here only as import candidates.
@@ -313,26 +361,55 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
     if (isGatewayDetected(s)) continue;
     if (!byName.has(s.name.toLowerCase())) byName.set(s.name.toLowerCase(), s);
   }
-  const allServers = [...byName.values()];
   const toImport = importableServers(client, registry);
+  // Only review can check these: listed, never imported blind or called in Toolport.
+  const unconfirmed = client.unconfirmedServers ?? [];
+  // What Import would add, what review must check, then what is already in Toolport.
+  const allServers = client.importableServers
+    ? [
+        ...toImport,
+        ...unconfirmed,
+        ...[...byName.values()].filter((s) => importedNames.has(s.name.toLowerCase())),
+      ]
+    : [...byName.values()];
   const bulkImportPreview = bulkImportServers;
 
   async function reviewServers(servers: McpServer[]) {
     try {
       const preview = await previewImportServers(client.id);
-      const items = servers.map((server) =>
-        preview.find(
-          (item) =>
-            item.name === server.name &&
-            item.command === server.command &&
-            item.url === server.url &&
-            JSON.stringify(item.args) === JSON.stringify(server.args),
-        ),
+      const items = servers.map((server) => {
+        // By the backend's connection id: the saved name can differ between the list
+        // and the review, and two servers whose secrets differ can look alike here.
+        const connection = unconfirmed.includes(server)
+          ? client.unconfirmedKeys?.[unconfirmed.indexOf(server)]
+          : client.importableKeys?.[toImport.indexOf(server)];
+        return preview.find((item) =>
+          connection
+            ? item.connection === connection
+            : item.name === server.name &&
+              item.command === server.command &&
+              item.url === server.url &&
+              JSON.stringify(item.args) === JSON.stringify(server.args),
+        );
+      });
+      // Review lists only what Import would change; an unconfirmed server it leaves
+      // out is already in Toolport.
+      const inToolport = servers.filter(
+        (server, index) => !items[index] && unconfirmed.includes(server),
       );
+      if (inToolport.length && inToolport.length === servers.length) {
+        showFeedback(
+          translate("{value0} is already in Toolport.", {
+            value0: inToolport.map((server) => server.name).join(", "),
+          }),
+        );
+        return;
+      }
       if (items.some((item) => !item?.key))
         throw new Error(
           translate("Server changed. Refresh the client and review again."),
         );
+      setBulkImportError(undefined);
       setBulkImportServers(items as ImportItem[]);
     } catch (error) {
       showFeedback(String(error));
@@ -360,8 +437,10 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
         translate("Imported selected servers. Check their status under Servers."),
       );
       setBulkImportServers(null);
+      // Detection decides what is in Toolport now; scan again.
+      onChanged();
     } catch (error) {
-      showFeedback(String(error));
+      setBulkImportError(String(error));
     } finally {
       setBusy(false);
     }
@@ -384,6 +463,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
           return;
         }
         // The disconnect already committed, even if loading notices later fails.
+        clearListNotice(client.id);
         onChanged();
         setRecoveryEpoch((value) => value + 1);
         const restored = outcome.restored?.length ?? 0;
@@ -460,6 +540,11 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
           ) : (
             <Badge variant="off" className="mb-1">
               {t("Not installed")}
+            </Badge>
+          )}
+          {joined && (
+            <Badge variant="info" className="mb-1 ml-1">
+              {t("Shared with {client}", { client: joined })}
             </Badge>
           )}
           <p className="truncate font-mono text-meta text-muted-foreground">
@@ -578,7 +663,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             >
               <SelectTrigger
                 aria-label={translate("Access")}
-                disabled={busy || !!client.error}
+                disabled={busy || !!client.error || !!joined}
                 size="sm"
                 className="w-auto max-w-full min-w-[min(13rem,100%)]"
               >
@@ -597,13 +682,20 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               </SelectContent>
             </Select>
           )}
-          {installed && !customized && profile !== currentScope && (
+          {joined && (
+            <span className="text-meta text-muted-foreground">
+              {t("Uses {client}'s access settings (they share one config file).", {
+                client: joined,
+              })}
+            </span>
+          )}
+          {installed && !customized && !joined && profile !== currentScope && (
             <Button size="sm" onClick={applyScope} disabled={busy || !!client.error}>
               <Check className="size-4" />
               {translate("Apply access")}
             </Button>
           )}
-          {(customized || legacyBearer) && (
+          {!joined && (customized || legacyBearer) && (
             <ConfirmDialog
               open={resetOpen}
               onOpenChange={changeResetOpen}
@@ -655,7 +747,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
           {installed ? (
             <ConfirmDialog
               trigger={
-                <Button size="sm" variant="outline" disabled={busy || !!client.error}>
+                <Button size="sm" variant="destructive" disabled={busy || !!client.error}>
                   <Trans
                     message={msg("{value1}Disconnect")}
                     values={{ value1: <Plug className="size-4" /> }}
@@ -664,13 +756,23 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               }
               title={t("Disconnect Toolport from {value1}?", { value1: client.name })}
               description={
-                customized
+                joined
                   ? t(
-                      "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                      "This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.",
+                      { client: client.name, member: joined },
                     )
-                  : t(
-                      "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
-                    )
+                  : keeps
+                    ? t(
+                        "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.",
+                        { member: keeps, client: client.name },
+                      )
+                    : customized
+                      ? t(
+                          "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                        )
+                      : t(
+                          "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
+                        )
               }
               confirmLabel={t("Disconnect")}
               destructive
@@ -710,29 +812,29 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
       )}
 
       {showRestartNotice && (
-        <div
+        <StatusCard
           role="status"
-          className="flex select-text items-start gap-2 toolport-alert border-info bg-info/8 px-3 py-2 text-sm text-info"
-        >
-          <RefreshCw className="mt-0.5 size-4 shrink-0" />
-          <div className="min-w-0 flex-1">
-            <p className="font-semibold">{showRestartNotice.title}</p>
-            <p className="mt-0.5 break-words text-meta">{showRestartNotice.text}</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setRestartNotice(null)}
-            aria-label={t("Dismiss restart reminder")}
-            className="rounded p-0.5 text-info transition-colors hover:bg-info/10 hover:text-info focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-info"
-          >
-            <X className="size-3.5" />
-          </button>
-        </div>
+          variant="info"
+          className="select-text"
+          icon={<RefreshCw />}
+          title={showRestartNotice.title}
+          detail={showRestartNotice.text}
+          actions={
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => dismissClientNotice(showRestartNotice)}
+            >
+              {t("Dismiss")}
+            </Button>
+          }
+        />
       )}
 
       {!customized && (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
+          <div className="min-w-[min(15rem,100%)] flex-1">
             <div className="text-meta font-medium text-foreground">
               {translate("Discovery mode")}
               {!clientMode && (
@@ -746,14 +848,14 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             </p>
           </div>
           <Select
+            disabled={busy || !!client.error || !!joined}
             value={clientMode || "__auto__"}
             onValueChange={(v) => applyDiscovery(v === "__auto__" ? "" : v)}
           >
             <SelectTrigger
               size="sm"
               aria-label={translate("Discovery mode")}
-              className="w-44 shrink-0"
-              disabled={busy || !!client.error}
+              className="w-auto max-w-full"
             >
               <SelectValue />
             </SelectTrigger>
@@ -764,6 +866,9 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               <SelectItem value="lazy">{translate("Lazy · search")}</SelectItem>
               <SelectItem value="grouped">{translate("Grouped · per-server")}</SelectItem>
               <SelectItem value="full">{translate("Full · every tool")}</SelectItem>
+              <SelectItem value="code-mode">
+                {translate("Code mode · scripts")}
+              </SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -897,9 +1002,9 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             </div>
           </div>
           <details className="mb-2">
-            <summary className="cursor-pointer text-meta font-medium text-muted-foreground hover:text-foreground">
+            <DisclosureSummary className="text-meta font-medium text-muted-foreground hover:text-foreground">
               {t("How importing works")}
-            </summary>
+            </DisclosureSummary>
             <ul className="mt-1.5 mb-1 space-y-0.5 text-meta text-muted-foreground">
               <li>
                 <Trans
@@ -949,12 +1054,17 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
           )}
 
           <div className="grid gap-2 sm:grid-cols-2">
-            {allServers.map((server) => (
+            {allServers.map((server, index) => (
               <ServerMiniCard
-                key={server.name}
+                key={`${index}-${server.name}`}
                 server={server}
-                isPlugin={pluginNames.has(server.name.toLowerCase())}
-                imported={importedNames.has(server.name.toLowerCase())}
+                isPlugin={isPluginServer(server)}
+                imported={
+                  client.importableServers
+                    ? index >= toImport.length + unconfirmed.length
+                    : importedNames.has(server.name.toLowerCase())
+                }
+                unconfirmed={unconfirmed.includes(server)}
                 busy={busy || !!client.error}
                 // Same review dialog as "Import all": a per-row import must show the
                 // same shell/private-host warnings before anything is added.
@@ -963,7 +1073,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             ))}
           </div>
 
-          {toImport.length === 0 && (
+          {toImport.length === 0 && unconfirmed.length === 0 && (
             <p className="mt-3 inline-flex items-center gap-1.5 text-meta text-success">
               <Trans
                 message={msg(
@@ -991,12 +1101,12 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
         <ConnectReviewDialog
           clientId={client.id}
           clientName={client.name}
-          profile={profile || undefined}
+          profile={profile || (currentScope ? "" : undefined)}
           force={customized}
           onClose={() => setMigrateOpen(false)}
           onConnected={(next) => {
             onRegistryChange(next);
-            noteRestartNeeded("applied");
+            noteRestartNeeded("applied", [], true);
             onChanged();
           }}
         />
@@ -1005,6 +1115,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
         open={bulkImportPreview !== null}
         items={bulkImportPreview ?? []}
         busy={busy}
+        error={bulkImportError}
         title={t("Review {value1} servers", { value1: client.name })}
         onOpenChange={(open) => {
           if (!open && !busy) setBulkImportServers(null);
@@ -1082,12 +1193,14 @@ function ServerMiniCard({
   server,
   isPlugin,
   imported,
+  unconfirmed,
   busy,
   onImport,
 }: {
   server: McpServer;
   isPlugin: boolean;
   imported: boolean;
+  unconfirmed: boolean;
   busy: boolean;
   onImport: () => void;
 }) {
@@ -1110,6 +1223,11 @@ function ServerMiniCard({
             ? [server.command, ...server.args].join(" ")
             : (server.url ?? "")}
         </code>
+        {unconfirmed && (
+          <p className="text-meta text-muted-foreground">
+            {t("Open the review to check whether this is already in Toolport.")}
+          </p>
+        )}
         <div className="flex justify-end">
           {imported ? (
             <span className="inline-flex items-center gap-1 text-meta text-success">
@@ -1126,10 +1244,14 @@ function ServerMiniCard({
               onClick={onImport}
               disabled={busy}
             >
-              <Trans
-                message={msg("{value1}Import")}
-                values={{ value1: <Download className="size-3" /> }}
-              />
+              {unconfirmed ? (
+                t("Review")
+              ) : (
+                <Trans
+                  message={msg("{value1}Import")}
+                  values={{ value1: <Download className="size-3" /> }}
+                />
+              )}
             </Button>
           )}
         </div>

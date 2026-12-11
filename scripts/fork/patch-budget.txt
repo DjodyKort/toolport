@@ -1,4 +1,4 @@
-# Upstream files the fork patches, against v2.3.7 (c077301b7).
+# Upstream files the fork patches, against v2.4.8 (76001535b).
 # <changed lines (added + removed)><TAB><path>. Regenerate with
 # scripts/fork/patch-budget.py --update and review the diff like code.
 # Lines starting with # between entries give the reason for a patch; --update drops them.
@@ -89,7 +89,12 @@
 #      offers a stdio server 2025-11-25 (it answers with the lower revision it speaks) and an HTTP server
 #      2025-06-18 as before, because a server may declare `tasks` only to a client that offers 2025-11-25 and the
 #      HTTP transport's MCP-Protocol-Version header keeps naming PROTOCOL_VERSION. Era::Legacy already records the answer.
-46	src-tauri/src/downstream.rs
+#   +30 since v2.4.8, no new behaviour: upstream split the handshake into legacy_initialize, discover_modern
+#      and the two handshake_*_first orders, so the server id the handshake lines above need is passed through
+#      each of them (14), and upstream moved the timeout text into timeout_error, so the cancel on a deadline
+#      sits next to that call instead of in place of upstream's inline text, and timeout_error takes the cap
+#      note (16). Upstream's paused_deadline keeps its cap; `wait` charges what it credits back to the clock.
+76	src-tauri/src/downstream.rs
 2	src-tauri/src/http_client.rs
 # lib.rs, 3 lines: the two fork modules, and seam is pub (was pub(crate)) so the gateway binary can call
 # seam::gateway_tick.
@@ -126,7 +131,10 @@
 # templates.
 # +1 line for the Tasks relay: the idle shutdown of a server also waits for the tasks last seen working
 # (seam::tasks_running), so a server running a task is not stopped silently.
-7	src-tauri/src/router.rs
+# +5 since v2.4.8: upstream scoped template ownership to the caller (`permit`); the resource-link fallback
+# takes the same two checks (policy.allows_server and permit), so a link never routes a caller to a server
+# outside its scope.
+12	src-tauri/src/router.rs
 # secrets.rs, 20 changed lines for the login-keychain mode and the vault backup, all forwarding to seam.rs:
 #   2: `mod platform` becomes pub(crate), so the adapter reaches read/ensure_master_key
 #   2: `add_with_shared_access` becomes pub(crate), so the adapter can rewrite the ACL
@@ -158,7 +166,7 @@
 #   9: PlusServerDetail after the detail card (Finish setup and the Operations list)
 # Tasks screen (S6), 4 more lines: PlusViews gets onOpenSettings, which opens Settings > General where Launch at
 # login lives (upstream's Settings has no anchor, so the Tasks screen links without highlighting).
-39	src/App.tsx
+38	src/App.tsx
 # AppSidebar.tsx, 6 changed lines: the Claude group under upstream's nav (1), the footer bell (1), the Puzzle icon
 # of the new Settings page in the position-based icon array (2), and the imports (2).
 6	src/components/AppSidebar.tsx
@@ -177,17 +185,17 @@
 # types.ts: `View` becomes UpstreamView | PlusView, so the group's three view ids typecheck everywhere.
 4	src/lib/types.ts
 2	src/lib/updater.ts
-# Shell labels of the Claude group and the Settings page, 8 changed lines per language: Claude, Library, Context,
+# Shell labels of the Claude group and the Settings page, 6 changed lines per language: Claude, Library, Context,
 # Tasks, Toolport+ and the page description, so the sidebar translates like upstream's own entries.
-8	src/locales/shell/de.json
-8	src/locales/shell/en.json
-8	src/locales/shell/es.json
-8	src/locales/shell/fr.json
-8	src/locales/shell/ja.json
-8	src/locales/shell/ko.json
-8	src/locales/shell/pt-BR.json
-8	src/locales/shell/zh-CN.json
-8	src/locales/shell/zh-TW.json
+6	src/locales/shell/de.json
+6	src/locales/shell/en.json
+6	src/locales/shell/es.json
+6	src/locales/shell/fr.json
+6	src/locales/shell/ja.json
+6	src/locales/shell/ko.json
+6	src/locales/shell/pt-BR.json
+6	src/locales/shell/zh-CN.json
+6	src/locales/shell/zh-TW.json
 # browser-fixture.tsx, 8 changed lines: the fixture answers the three plus_ctl IPC commands, and the
 # secret_status command the Finish setup line reads, with the in-memory toolportctl of src/plus/fixtures
 # (an unknown command still fails), as upstream's fixture rule asks. Two lines call plusFixtureAccess, which

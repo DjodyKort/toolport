@@ -49,6 +49,12 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("vscode", "JsonServers", |h, p| {
         roaming(h, p).join("Code").join("User").join("mcp.json")
     }),
+    ("vscode-insiders", "JsonServers", |h, p| {
+        roaming(h, p)
+            .join("Code - Insiders")
+            .join("User")
+            .join("mcp.json")
+    }),
     ("amp", "JsonAmpMcpServers", |h, _| {
         h.join(".config/amp/settings.json")
     }),
@@ -132,6 +138,21 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     }),
     ("command-code", "JsonMcpServers", |h, _| {
         h.join(".commandcode/mcp.json")
+    }),
+    ("workbuddy", "JsonMcpServers", |h, _| {
+        h.join(".workbuddy/mcp.json")
+    }),
+    ("workbuddy-ai", "JsonMcpServers", |h, _| {
+        h.join(".workbuddy-ai/mcp.json")
+    }),
+    ("codebuddy-code", "JsonMcpServers", |h, _| {
+        h.join(".codebuddy/.mcp.json")
+    }),
+    ("aiderdesk", "JsonMcpServers", |h, _| {
+        h.join(".aider-desk/mcp-servers.json")
+    }),
+    ("cortex-code", "JsonDroidMcpServers", |h, _| {
+        h.join(".snowflake/cortex/mcp.json")
     }),
     ("tabnine", "JsonMcpServers", |h, _| {
         h.join(".tabnine/mcp_servers.json")
@@ -336,6 +357,7 @@ fn every_moved_location_is_listed_as_legacy_on_the_right_os() {
             "omp",
             "openclaw",
             "vscode",
+            "vscode-insiders",
         ] {
             assert!(legacy(id).is_empty(), "{id} on {platform:?}");
         }
@@ -1308,4 +1330,876 @@ fn an_upgraders_goose_connection_moves_from_application_support_on_macos() {
         .expect("Toolport's Goose connection is in the file Goose reads");
     assert_eq!(gateway.command.as_deref(), Some(fixture.gateway()));
     assert_eq!(names(&legacy), vec!["native".to_string()]);
+}
+
+#[test]
+fn each_workbuddy_build_is_detected_only_from_its_own_folder() {
+    let fixture = Fixture::new("workbuddy-detect");
+    let present = |id: &str| read_client(&find_def(id).unwrap()).app_present;
+    let china = fixture.home.join(".workbuddy");
+    let international = fixture.home.join(".workbuddy-ai");
+    assert!(!present("workbuddy") && !present("workbuddy-ai"));
+    assert!(
+        !china.exists() && !international.exists(),
+        "detection creates nothing"
+    );
+
+    std::fs::create_dir_all(&china).unwrap();
+    assert!(present("workbuddy") && !present("workbuddy-ai"));
+    std::fs::create_dir_all(&international).unwrap();
+    assert!(present("workbuddy") && present("workbuddy-ai"));
+    std::fs::remove_dir_all(&china).unwrap();
+    assert!(!present("workbuddy") && present("workbuddy-ai"));
+
+    // A stray file with the folder's name is not an install.
+    std::fs::write(&china, "not a folder").unwrap();
+    assert!(!present("workbuddy"));
+    assert!(client_metadata()
+        .iter()
+        .any(|row| row.id == "workbuddy" && !row.app_present));
+    for row in client_metadata() {
+        if row.id == "workbuddy-ai" {
+            assert!(row.app_present);
+        }
+    }
+}
+
+/// Each build connects, imports and disconnects only its own file. The other build's
+/// file holds an older Toolport entry and keeps it, byte for byte, and each row shows
+/// its own file's state.
+#[test]
+fn each_workbuddy_build_connects_only_its_own_file() {
+    for (id, own, other) in [
+        ("workbuddy", ".workbuddy", ".workbuddy-ai"),
+        ("workbuddy-ai", ".workbuddy-ai", ".workbuddy"),
+    ] {
+        let fixture = Fixture::new("workbuddy-own");
+        let file = fixture.home.join(own).join("mcp.json");
+        let other_file = fixture.home.join(other).join("mcp.json");
+        for path in [&file, &other_file] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let original = concat!(
+            "{\n",
+            "    \"mcpServers\": {\n",
+            "        \"files\": {\"command\": \"npx\", \"args\": [\"-y\", \"files-mcp\"], \"env\": {\"ROOT\": \"/tmp\"}},\n",
+            "        \"map\": {\"url\": \"https://mcp.map.example/sse?key=k\"},\n",
+            "        \"mail\": {\"type\": \"streamableHttp\", \"url\": \"https://mail.example/mcp\",\n",
+            "                 \"headers\": {\"Authorization\": \"Bearer t\"}, \"timeout\": 30000},\n",
+            "        \"feed\": {\"type\": \"sse\", \"url\": \"https://feed.example/sse\"}\n",
+            "    }\n",
+            "}\n"
+        );
+        std::fs::write(&file, original).unwrap();
+        let stale = format!(
+            "{{\"mcpServers\": {{\"toolport\": {{\"command\": \"/opt/old/toolport-gateway\", \"env\": {{\"TOOLPORT_CLIENT_ID\": \"{id}\"}}}}}}}}\n"
+        );
+        std::fs::write(&other_file, &stale).unwrap();
+        let other_id = if id == "workbuddy" {
+            "workbuddy-ai"
+        } else {
+            "workbuddy"
+        };
+
+        let def = find_def(id).unwrap();
+        let row = read_client(&def);
+        assert!(row.app_present && row.config_exists, "{id}");
+        assert_eq!(Path::new(&row.config_path), file, "{id}");
+        assert!(!row.gateway_installed, "{id} reads only its own file");
+        assert!(read_client(&find_def(other_id).unwrap()).gateway_installed);
+        let server = |name: &str| {
+            row.servers
+                .iter()
+                .find(|server| server.name == name)
+                .unwrap_or_else(|| panic!("{name} in {:?}", row.servers))
+                .clone()
+        };
+        let files = server("files");
+        assert_eq!(files.transport, "stdio");
+        assert_eq!(files.command.as_deref(), Some("npx"));
+        assert_eq!(files.args, ["-y", "files-mcp"]);
+        assert_eq!(files.env_keys, ["ROOT"]);
+        for (name, transport, url) in [
+            ("map", "http", "https://mcp.map.example/sse?key=k"),
+            ("mail", "http", "https://mail.example/mcp"),
+            ("feed", "sse", "https://feed.example/sse"),
+        ] {
+            assert_eq!(server(name).transport, transport, "{id} {name}");
+            assert_eq!(server(name).url.as_deref(), Some(url), "{id} {name}");
+        }
+
+        install_gateway(id, None).unwrap();
+        let connected = read(&file);
+        let entry = &connected["mcpServers"]["toolport"];
+        assert!(entry["command"].as_str().is_some(), "{id}: {connected}");
+        assert_eq!(entry["env"]["TOOLPORT_CLIENT_ID"], id);
+        let before: serde_json::Value = serde_json::from_str(original).unwrap();
+        for name in ["files", "map", "mail", "feed"] {
+            assert_eq!(connected["mcpServers"][name], before["mcpServers"][name]);
+        }
+        assert!(read_client(&def).gateway_installed);
+        assert_eq!(std::fs::read_to_string(&other_file).unwrap(), stale, "{id}");
+
+        uninstall_gateway(id).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "{id}");
+        assert_eq!(std::fs::read_to_string(&other_file).unwrap(), stale, "{id}");
+        drop(fixture);
+    }
+}
+
+/// The data folder can go away after the Clients page found it, or the config can be
+/// a link into a folder that does not exist: Connect then refuses and creates nothing.
+#[test]
+fn workbuddy_connect_never_creates_a_folder() {
+    for (id, own, other, message) in [
+        (
+            "workbuddy",
+            ".workbuddy",
+            ".workbuddy-ai",
+            "WorkBuddy's folder is gone",
+        ),
+        (
+            "workbuddy-ai",
+            ".workbuddy-ai",
+            ".workbuddy",
+            "WorkBuddy AI's folder is gone",
+        ),
+    ] {
+        let fixture = Fixture::new("workbuddy-gone");
+        let folder = fixture.home.join(own);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(read_client(&find_def(id).unwrap()).app_present);
+
+        let removed = folder.clone();
+        mutation::BEFORE_COMMIT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                std::fs::remove_dir_all(&removed).unwrap();
+            }));
+        });
+        let error = install_gateway(id, None).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(!folder.exists(), "{id}: the folder was created again");
+
+        // Gone before Connect started, too.
+        let error = install_gateway(id, None).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(
+            !folder.exists() && !fixture.home.join(other).exists(),
+            "{id}"
+        );
+
+        drop(fixture);
+    }
+}
+
+/// A config that is a dangling link into a folder that does not exist: Connect follows
+/// the link, then refuses instead of creating the link target's folder.
+#[cfg(unix)]
+#[test]
+fn workbuddy_connect_never_creates_a_link_targets_folder() {
+    for (id, own, other, message) in [
+        (
+            "workbuddy",
+            ".workbuddy",
+            ".workbuddy-ai",
+            "WorkBuddy's folder is gone",
+        ),
+        (
+            "workbuddy-ai",
+            ".workbuddy-ai",
+            ".workbuddy",
+            "WorkBuddy AI's folder is gone",
+        ),
+    ] {
+        let fixture = Fixture::new("workbuddy-link");
+        let folder = fixture.home.join(own);
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = fixture.home.join(other).join("mcp.json");
+        std::os::unix::fs::symlink(&target, folder.join("mcp.json")).unwrap();
+        let error = install_gateway(id, None).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(
+            !fixture.home.join(other).exists(),
+            "{id}: the link target's folder"
+        );
+        drop(fixture);
+    }
+}
+
+/// WorkBuddy was uninstalled after Connect: Disconnect has nothing to put back, so it
+/// succeeds, clears Toolport's record and writes and creates nothing.
+#[test]
+fn workbuddy_disconnect_succeeds_once_its_folder_is_gone() {
+    for (id, own) in [
+        ("workbuddy", ".workbuddy"),
+        ("workbuddy-ai", ".workbuddy-ai"),
+    ] {
+        for original in [
+            None,
+            Some("{\"mcpServers\": {}}\n"),
+            Some(""),
+            Some(" \n\t"),
+        ] {
+            let fixture = Fixture::new("workbuddy-uninstalled");
+            let folder = fixture.home.join(own);
+            std::fs::create_dir_all(&folder).unwrap();
+            if let Some(text) = original {
+                std::fs::write(folder.join("mcp.json"), text).unwrap();
+            }
+            crate::registry_controller::connect_client_stdio(id, None, false).unwrap();
+            assert!(crate::registry::load()
+                .unwrap()
+                .client_managed_entries
+                .contains_key(id));
+
+            std::fs::remove_dir_all(&folder).unwrap();
+            crate::registry_controller::disconnect_client(id)
+                .unwrap_or_else(|error| panic!("{id} {original:?}: {error}"));
+            assert!(!crate::registry::load()
+                .unwrap()
+                .client_managed_entries
+                .contains_key(id));
+            assert!(!folder.exists(), "{id} {original:?}");
+            drop(fixture);
+        }
+    }
+}
+
+/// A stray file with a build's folder name: the full scan and the quick inventory
+/// agree that there is no install and no config, with no error.
+#[test]
+fn a_file_named_like_a_workbuddy_folder_is_no_install_in_either_scan() {
+    let fixture = Fixture::new("workbuddy-file");
+    for (id, own) in [
+        ("workbuddy", ".workbuddy"),
+        ("workbuddy-ai", ".workbuddy-ai"),
+    ] {
+        std::fs::write(fixture.home.join(own), "not a folder").unwrap();
+        let full = read_client(&find_def(id).unwrap());
+        assert!(!full.app_present && !full.config_exists, "{id} full scan");
+        assert_eq!(full.error, None, "{id}");
+        let quick = client_metadata()
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(
+            (quick.app_present, quick.config_exists),
+            (full.app_present, full.config_exists),
+            "{id}: both scans agree"
+        );
+    }
+}
+
+/// Servers moved into the gateway are owed back. With the folder gone, Disconnect
+/// refuses and keeps the move record and recovery copies; once the folder is back,
+/// a retry puts the original file back.
+#[test]
+fn workbuddy_disconnect_keeps_moved_servers_until_the_folder_is_back() {
+    for (id, own, message) in [
+        ("workbuddy", ".workbuddy", "WorkBuddy's folder is gone"),
+        (
+            "workbuddy-ai",
+            ".workbuddy-ai",
+            "WorkBuddy AI's folder is gone",
+        ),
+    ] {
+        let fixture = Fixture::new("workbuddy-moved");
+        let folder = fixture.home.join(own);
+        let file = folder.join("mcp.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        let original = "{\n  \"mcpServers\": {\"files\": {\"command\": \"npx\", \"args\": [\"files-mcp\"]}}\n}\n";
+        std::fs::write(&file, original).unwrap();
+        let revision = setup_revision(id).unwrap();
+        migrate_reviewed(id, None, &["files".to_string()], &revision, || Ok(())).unwrap();
+        let moved_in = read(&file);
+        assert!(moved_in["mcpServers"].get("files").is_none(), "{moved_in}");
+        assert!(moved::matches_path(id, &file).unwrap());
+        let copies = restore::recovery_copies(id, &file).unwrap();
+
+        let away = fixture.home.join(format!("{own}-trash"));
+        std::fs::rename(&folder, &away).unwrap();
+        let error = uninstall_gateway(id).unwrap_err();
+        assert!(error.contains(message), "{id}: {error}");
+        assert!(!folder.exists(), "{id}");
+        assert!(
+            moved::matches_path(id, &file).unwrap(),
+            "{id}: move record kept"
+        );
+        assert_eq!(restore::recovery_copies(id, &file).unwrap(), copies, "{id}");
+
+        std::fs::rename(&away, &folder).unwrap();
+        let outcome = uninstall_gateway(id).unwrap();
+        finish_uninstall(id, &outcome).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "{id}");
+        drop(fixture);
+    }
+}
+
+/// The registry update fails after Disconnect, with the folder removed meanwhile:
+/// the rollback reports it instead of creating the folder again.
+#[test]
+fn workbuddy_disconnect_rollback_never_creates_its_folder() {
+    for (id, own) in [
+        ("workbuddy", ".workbuddy"),
+        ("workbuddy-ai", ".workbuddy-ai"),
+    ] {
+        let fixture = Fixture::new("workbuddy-rollback");
+        let folder = fixture.home.join(own);
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::registry_controller::connect_client_stdio(id, None, false).unwrap();
+        let removed = folder.clone();
+        let result = crate::registry_controller::disconnect_client_stdio_with(id, false, |_| {
+            std::fs::remove_dir_all(&removed).unwrap();
+            Err("registry write failed".into())
+        });
+        assert!(result.is_err(), "{id}");
+        assert!(!folder.exists(), "{id}: rollback created the folder");
+        drop(fixture);
+    }
+}
+
+/// A blank original file comes back with its exact bytes on Disconnect.
+#[test]
+fn workbuddy_disconnect_restores_a_blank_original_exactly() {
+    for (id, own) in [
+        ("workbuddy", ".workbuddy"),
+        ("workbuddy-ai", ".workbuddy-ai"),
+    ] {
+        for original in ["", " \n\t"] {
+            let fixture = Fixture::new("workbuddy-blank");
+            let file = fixture.home.join(own).join("mcp.json");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, original).unwrap();
+            install_gateway(id, None).unwrap();
+            assert!(read(&file)["mcpServers"].get("toolport").is_some(), "{id}");
+            let outcome = uninstall_gateway(id).unwrap();
+            finish_uninstall(id, &outcome).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                original,
+                "{id} {original:?}"
+            );
+            drop(fixture);
+        }
+    }
+}
+
+/// Detection checks the folder through the native path, so a home folder whose name
+/// is not valid UTF-8 still finds both builds in both scans. macOS file systems refuse
+/// such names (EILSEQ), so the case cannot arise there.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn workbuddy_detection_checks_the_native_folder_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new("workbuddy-native");
+    let home = fixture.home.join(std::ffi::OsStr::from_bytes(b"h\xffome"));
+    let _home = TestHome::set(&home);
+    for (id, own) in [
+        ("workbuddy", ".workbuddy"),
+        ("workbuddy-ai", ".workbuddy-ai"),
+    ] {
+        std::fs::create_dir_all(home.join(own)).unwrap();
+        std::fs::write(home.join(own).join("mcp.json"), "{}").unwrap();
+        let full = read_client(&find_def(id).unwrap());
+        assert!(full.app_present && full.config_exists, "{id} full scan");
+        let quick = client_metadata()
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(
+            quick.app_present && quick.config_exists,
+            "{id} quick inventory"
+        );
+    }
+}
+
+/// The folder disappears after the temp file is written, just before the first
+/// config is published: Connect reports the folder-gone message and creates nothing.
+#[test]
+fn workbuddy_connect_reports_a_folder_removed_while_publishing() {
+    for (id, own, message) in [
+        ("workbuddy", ".workbuddy", "WorkBuddy's folder is gone"),
+        (
+            "workbuddy-ai",
+            ".workbuddy-ai",
+            "WorkBuddy AI's folder is gone",
+        ),
+    ] {
+        let fixture = Fixture::new("workbuddy-publish");
+        let folder = fixture.home.join(own);
+        std::fs::create_dir_all(&folder).unwrap();
+        let removed = folder.clone();
+        crate::registry::client_file::HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "commit",
+                Box::new(move |_| std::fs::remove_dir_all(&removed).unwrap()),
+            ))
+        });
+        let error = install_gateway(id, None).unwrap_err();
+        assert!(error.contains(message), "{id}: {error}");
+        assert!(!folder.exists(), "{id}");
+        drop(fixture);
+    }
+}
+
+/// CodeBuddy Code reads the first existing of `.mcp.json` and `mcp.json` in its user
+/// folder and `.codebuddy.json` in the base folder, and creates the first when none
+/// exists. `CODEBUDDY_CONFIG_DIR` moves all three.
+#[test]
+fn codebuddy_code_follows_its_config_dir_and_legacy_files() {
+    for platform in Platform::ALL {
+        let home = mock_home(platform);
+        assert!(same(
+            &resolve_codebuddy_path(&home, &no_env),
+            &home.join(".codebuddy").join(".mcp.json")
+        ));
+    }
+    let root = std::env::temp_dir().join(format!("toolport-codebuddy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let dir = home.join(".codebuddy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let primary = dir.join(".mcp.json");
+    assert_eq!(resolve_codebuddy_path(&home, &no_env), primary);
+    // The folder alone (CodeBuddy creates it on first run) still means `.mcp.json`.
+    let app_state = home.join(".codebuddy.json");
+    std::fs::write(&app_state, "{\"projects\": {}}").unwrap();
+    assert_eq!(resolve_codebuddy_path(&home, &no_env), app_state);
+    std::fs::write(dir.join("mcp.json"), "{}").unwrap();
+    assert_eq!(resolve_codebuddy_path(&home, &no_env), dir.join("mcp.json"));
+    std::fs::write(&primary, "{}").unwrap();
+    assert_eq!(resolve_codebuddy_path(&home, &no_env), primary);
+    // A folder with the file's name is not the file.
+    std::fs::remove_file(&primary).unwrap();
+    std::fs::create_dir(&primary).unwrap();
+    assert_eq!(resolve_codebuddy_path(&home, &no_env), dir.join("mcp.json"));
+    std::fs::remove_dir(&primary).unwrap();
+
+    let custom = root.join("custom");
+    let padded = format!(" {} ", custom.display());
+    let env = |key: &str| (key == "CODEBUDDY_CONFIG_DIR").then(|| padded.clone().into());
+    // The default files are ignored once the variable names another folder.
+    assert_eq!(
+        resolve_codebuddy_path(&home, &env),
+        custom.join(".mcp.json")
+    );
+    assert_eq!(codebuddy_home(&home, &env), custom);
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join(".codebuddy.json"), "{}").unwrap();
+    assert_eq!(
+        resolve_codebuddy_path(&home, &env),
+        custom.join(".codebuddy.json")
+    );
+    std::fs::write(custom.join("mcp.json"), "{}").unwrap();
+    assert_eq!(resolve_codebuddy_path(&home, &env), custom.join("mcp.json"));
+    std::fs::write(custom.join(".mcp.json"), "{}").unwrap();
+    assert_eq!(
+        resolve_codebuddy_path(&home, &env),
+        custom.join(".mcp.json")
+    );
+    // Blank and relative values fall back to the default folder; an absolute one,
+    // through the same lookup, does not.
+    let custom_text = custom.display().to_string();
+    for (value, folder, file) in [
+        ("", &dir, dir.join("mcp.json")),
+        ("  ", &dir, dir.join("mcp.json")),
+        ("relative/dir", &dir, dir.join("mcp.json")),
+        (custom_text.as_str(), &custom, custom.join(".mcp.json")),
+    ] {
+        let env = |key: &str| (key == "CODEBUDDY_CONFIG_DIR").then(|| value.into());
+        assert_eq!(&codebuddy_home(&home, &env), folder, "{value:?}");
+        assert_eq!(resolve_codebuddy_path(&home, &env), file, "{value:?}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A link to the config is used as the config, and a broken one is skipped, the way
+/// CodeBuddy's `existsSync` check treats them.
+#[cfg(unix)]
+#[test]
+fn codebuddy_code_follows_linked_config_files() {
+    let root = std::env::temp_dir().join(format!("toolport-codebuddy-ln-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let dir = home.join(".codebuddy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(home.join(".codebuddy.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(root.join("missing.json"), dir.join(".mcp.json")).unwrap();
+    assert_eq!(
+        resolve_codebuddy_path(&home, &no_env),
+        home.join(".codebuddy.json")
+    );
+    std::fs::write(root.join("missing.json"), "{}").unwrap();
+    assert_eq!(
+        resolve_codebuddy_path(&home, &no_env),
+        dir.join(".mcp.json")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn codebuddy_code_is_detected_from_its_folder_or_any_config_file() {
+    let fixture = Fixture::new("codebuddy-detect");
+    let present = || read_client(&find_def("codebuddy-code").unwrap()).app_present;
+    let dir = fixture.home.join(".codebuddy");
+    assert!(!present());
+    assert!(!dir.exists(), "detection creates nothing");
+    // The legacy file in the home folder is evidence on its own.
+    std::fs::write(fixture.home.join(".codebuddy.json"), "{}").unwrap();
+    assert!(present());
+    std::fs::remove_file(fixture.home.join(".codebuddy.json")).unwrap();
+    assert!(!present());
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(present());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let custom = fixture.data.dir.join("codebuddy-custom");
+    let _env = EnvRestore::set("CODEBUDDY_CONFIG_DIR", &custom);
+    assert!(!present());
+    std::fs::create_dir_all(&custom).unwrap();
+    let row = read_client(&find_def("codebuddy-code").unwrap());
+    assert!(row.app_present);
+    assert_eq!(Path::new(&row.config_path), custom.join(".mcp.json"));
+    // The default folder does not count while the variable points elsewhere.
+    std::fs::remove_dir_all(&custom).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!present());
+    drop(_env);
+    assert!(present());
+}
+
+/// Connect adds only Toolport's entry to the JSONC file CodeBuddy reads, keeping its
+/// comments, trailing commas and other servers, and Disconnect restores it byte for
+/// byte. Project `.mcp.json` files and the other candidates stay untouched.
+#[test]
+fn codebuddy_code_connects_its_jsonc_file_and_restores_it_exactly() {
+    for (name, in_home) in [
+        (".mcp.json", false),
+        ("mcp.json", false),
+        (".codebuddy.json", true),
+    ] {
+        let fixture = Fixture::new("codebuddy-connect");
+        let dir = fixture.home.join(".codebuddy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = if in_home {
+            fixture.home.join(name)
+        } else {
+            dir.join(name)
+        };
+        let original = concat!(
+            "// CodeBuddy user MCP servers\n",
+            "{\n",
+            "  /* kept */\n",
+            "  \"projects\": {\"/work/app\": {\"mcpServers\": {}}},\n",
+            "  \"mcpServers\": {\n",
+            "    \"files\": {\"command\": \"npx\", \"args\": [\"-y\", \"files-mcp\",],}, // trailing\n",
+            "    \"docs\": {\"type\": \"http\", \"url\": \"https://docs.example/mcp\"},\n",
+            "  },\n",
+            "}\n"
+        );
+        std::fs::write(&file, original).unwrap();
+        let project = fixture.home.join("work").join("app").join(".mcp.json");
+        let project_text = "{\"mcpServers\": {\"local\": {\"command\": \"local-mcp\"}}}\n";
+        write(&project, &json!({}));
+        std::fs::write(&project, project_text).unwrap();
+
+        let def = find_def("codebuddy-code").unwrap();
+        let row = read_client(&def);
+        assert!(
+            row.app_present && row.config_exists && row.error.is_none(),
+            "{name}: {row:?}"
+        );
+        assert_eq!(Path::new(&row.config_path), file, "{name}");
+        let names: Vec<_> = row.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["docs", "files"], "{name}");
+
+        install_gateway("codebuddy-code", None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        for kept in [
+            "// CodeBuddy user MCP servers",
+            "/* kept */",
+            "// trailing",
+            "\"projects\": {\"/work/app\": {\"mcpServers\": {}}}",
+            "\"docs\": {\"type\": \"http\", \"url\": \"https://docs.example/mcp\"}",
+        ] {
+            assert!(text.contains(kept), "{name} lost {kept:?}:\n{text}");
+        }
+        let connected = read(&file);
+        assert_eq!(
+            connected["mcpServers"]["toolport"]["env"]["TOOLPORT_CLIENT_ID"],
+            "codebuddy-code"
+        );
+        assert_eq!(
+            connected["mcpServers"]["files"]["args"],
+            json!(["-y", "files-mcp"])
+        );
+        assert!(read_client(&def).gateway_installed, "{name}");
+        // No competing `.mcp.json` appears beside a legacy file.
+        if name != ".mcp.json" {
+            assert!(!dir.join(".mcp.json").exists(), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), project_text);
+
+        let outcome = uninstall_gateway("codebuddy-code").unwrap();
+        finish_uninstall("codebuddy-code", &outcome).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "{name}");
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), project_text);
+        drop(fixture);
+    }
+}
+
+/// With no config yet, Connect creates `.mcp.json` in the user folder, and Disconnect
+/// leaves no Toolport entry behind.
+#[test]
+fn codebuddy_code_connect_starts_the_primary_file() {
+    let fixture = Fixture::new("codebuddy-new");
+    let dir = fixture.home.join(".codebuddy");
+    std::fs::create_dir_all(&dir).unwrap();
+    install_gateway("codebuddy-code", None).unwrap();
+    let file = dir.join(".mcp.json");
+    assert!(read(&file)["mcpServers"].get("toolport").is_some());
+    assert!(!dir.join("mcp.json").exists() && !fixture.home.join(".codebuddy.json").exists());
+    let outcome = uninstall_gateway("codebuddy-code").unwrap();
+    finish_uninstall("codebuddy-code", &outcome).unwrap();
+    assert!(!file.exists() || read(&file)["mcpServers"].get("toolport").is_none());
+}
+
+/// If Connect wrote `~/.codebuddy.json` and the user later creates `~/.codebuddy/.mcp.json`,
+/// Disconnect cleans both so removing `.mcp.json` does not resurrect a leftover entry.
+#[test]
+fn codebuddy_code_disconnect_cleans_earlier_candidate_after_switch() {
+    let fixture = Fixture::new("codebuddy-switch");
+    let dir = fixture.home.join(".codebuddy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = fixture.home.join(".codebuddy.json");
+    let legacy_original = "{\"mcpServers\": {\"existing\": {\"command\": \"npx\"}}}\n";
+    std::fs::write(&legacy, legacy_original).unwrap();
+
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&legacy)["mcpServers"].get("toolport").is_some());
+
+    // A higher-precedence file appears later.
+    let primary = dir.join(".mcp.json");
+    let primary_original = "{\"mcpServers\": {\"newer\": {\"command\": \"uvx\"}}}\n";
+    std::fs::write(&primary, primary_original).unwrap();
+
+    // Disconnecting directly without reconnecting cleans the earlier candidate too.
+    let outcome = uninstall_gateway("codebuddy-code").unwrap();
+    finish_uninstall("codebuddy-code", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+
+    // Reconnecting when both exist cleans any stale Toolport entry from the lower file
+    // without disturbing unrelated settings.
+    std::fs::remove_file(&primary).unwrap();
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&legacy)["mcpServers"].get("toolport").is_some());
+    std::fs::write(&primary, primary_original).unwrap();
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&primary)["mcpServers"].get("toolport").is_some());
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+
+    let outcome = uninstall_gateway("codebuddy-code").unwrap();
+    finish_uninstall("codebuddy-code", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+}
+
+#[test]
+fn aiderdesk_path_resolution_and_env_overrides() {
+    let fixture = Fixture::new("aiderdesk-paths");
+    let home = &fixture.home;
+    let empty_env = |_: &str| None;
+
+    // 1. Default path
+    assert_eq!(
+        resolve_aiderdesk_path(home, &empty_env),
+        home.join(".aider-desk").join("mcp-servers.json")
+    );
+
+    // 2. AIDER_DESK_HOME_DIR absolute override
+    let custom_home = fixture.data.dir.join("custom-aiderdesk");
+    let home_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &home_override),
+        custom_home.join("mcp-servers.json")
+    );
+
+    // 2a. Absolute override preserves intentional leading/trailing whitespace
+    let spaced_home = fixture.data.dir.join(" custom-aiderdesk ");
+    let spaced_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(spaced_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &spaced_override),
+        spaced_home.join("mcp-servers.json")
+    );
+
+    // 2b. Absolute override works even when the system home is unavailable
+    let no_home_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path_without_home(None, &no_home_override),
+        Some(custom_home.join("mcp-servers.json"))
+    );
+
+    // 3. AIDER_DESK_HOME_DIR relative path is rejected (falls back to default)
+    let relative_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(std::ffi::OsString::from("relative/path"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &relative_override),
+        home.join(".aider-desk").join("mcp-servers.json")
+    );
+
+    // 4. AIDER_DESK_DIR valid single folder name override
+    let dir_override = |k: &str| {
+        if k == "AIDER_DESK_DIR" {
+            Some(std::ffi::OsString::from(".custom-aider"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &dir_override),
+        home.join(".custom-aider").join("mcp-servers.json")
+    );
+
+    // 5. AIDER_DESK_DIR path traversal / separators are rejected (falls back to default)
+    for invalid in [
+        "../escape",
+        "..\\escape",
+        "..",
+        ".",
+        "foo/bar",
+        "foo\\bar",
+        "",
+        "   ",
+    ] {
+        let invalid_override = |k: &str| {
+            if k == "AIDER_DESK_DIR" {
+                Some(std::ffi::OsString::from(invalid))
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            resolve_aiderdesk_path(home, &invalid_override),
+            home.join(".aider-desk").join("mcp-servers.json"),
+            "failed rejection for '{invalid}'"
+        );
+    }
+
+    // 6. Precedence: AIDER_DESK_HOME_DIR takes precedence over AIDER_DESK_DIR
+    let both_env = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else if k == "AIDER_DESK_DIR" {
+            Some(std::ffi::OsString::from(".custom-aider"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &both_env),
+        custom_home.join("mcp-servers.json")
+    );
+}
+
+#[test]
+fn aiderdesk_connect_and_disconnect_round_trip() {
+    let fixture = Fixture::new("aiderdesk-connect");
+    let dir = fixture.home.join(".aider-desk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp-servers.json");
+    let original = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"other-server\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"other-mcp\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+    std::fs::write(&file, original).unwrap();
+
+    let def = find_def("aiderdesk").unwrap();
+    let row = read_client(&def);
+    assert_eq!(Path::new(&row.config_path), file);
+
+    install_gateway("aiderdesk", None).unwrap();
+    let connected = std::fs::read_to_string(&file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&connected).unwrap();
+    assert!(parsed["mcpServers"]["other-server"].is_object());
+    assert!(parsed["mcpServers"]["toolport"].is_object());
+
+    let outcome = uninstall_gateway("aiderdesk").unwrap();
+    finish_uninstall("aiderdesk", &outcome).unwrap();
+    let restored = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn cortex_code_ignores_relative_snowflake_home() {
+    let fixture = Fixture::new("cortex-code-relative-home");
+    let _env = EnvRestore::set("SNOWFLAKE_HOME", Path::new("relative-snowflake-home"));
+    assert_eq!(
+        cortex_code_path(),
+        Some(fixture.home.join(".snowflake/cortex/mcp.json"))
+    );
+}
+
+#[test]
+fn cortex_code_detects_only_the_active_config_directory() {
+    let fixture = Fixture::new("cortex-code-detect");
+    let detect = || detect_client("cortex-code").unwrap();
+    let default = fixture.home.join(".snowflake/cortex/mcp.json");
+    {
+        let _env = EnvRestore::unset("SNOWFLAKE_HOME");
+        let row = detect();
+        assert_eq!(Path::new(&row.config_path), default);
+        assert!(!row.app_present);
+    }
+
+    // The fixture sets SNOWFLAKE_HOME to an empty value.
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    let row = detect();
+    assert_eq!(Path::new(&row.config_path), default);
+    assert!(row.app_present);
+    assert!(!row.config_exists);
+    write(&default, &json!({"mcpServers": {}}));
+
+    let override_root = fixture.data.dir.join("override-snowflake");
+    let override_path = override_root.join("cortex/mcp.json");
+    let _env = EnvRestore::set("SNOWFLAKE_HOME", &override_root);
+    let row = detect();
+    assert_eq!(Path::new(&row.config_path), override_path);
+    assert!(!row.app_present);
+    assert!(!row.config_exists);
+    assert!(!override_root.exists());
+
+    std::fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+    let row = detect();
+    assert!(row.app_present);
+    assert!(!row.config_exists);
 }

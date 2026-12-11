@@ -35,6 +35,35 @@ use serde_json::Value;
 
 /// Secrets shorter than this (in chars) are redacted only as a whole token.
 pub const SHORT_SECRET_CHARS: usize = 6;
+/// Values shorter than this (trimmed, in chars) are skipped by the shared
+/// matcher, so they are never redacted from logs or from any other output it
+/// covers (tool replies included): a 1 to 3 character value such as the `1` of
+/// `PYTHONUTF8=1` would otherwise scrub every timestamp, loopback address and
+/// matching digit in a tool's JSON. The status notes name each one. Four
+/// characters (a PIN) still are redacted, as whole tokens. Client config
+/// backups do not use this matcher: their exact redaction protects a value of
+/// any length.
+pub const MIN_LOG_REDACT_CHARS: usize = 4;
+
+fn below_log_floor(value: &str) -> bool {
+    value.trim().chars().count() < MIN_LOG_REDACT_CHARS
+}
+
+/// `server/key` of registered values under [`MIN_LOG_REDACT_CHARS`], named
+/// (never shown) in the status notes, per [`Scope`] like the registry.
+static BELOW_FLOOR: std::sync::LazyLock<Mutex<HashMap<Scope, std::collections::BTreeSet<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A secret was deleted: it is no longer named as an unredacted short value.
+pub fn forget_short_value(owner: &str, key: &str) {
+    if let Some(below) = BELOW_FLOOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&scope_now())
+    {
+        below.remove(&format!("{owner}/{key}"));
+    }
+}
 /// Fewest digits a numeric secret needs before a JSON number equal to it is
 /// replaced (see [`Matcher::numeric_secret`]).
 pub const MIN_NUMERIC_SECRET_DIGITS: usize = 6;
@@ -2469,6 +2498,14 @@ fn owned(text: Cow<'_, str>) -> Option<String> {
 type Scope = Option<PathBuf>;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many distinct values this process has learned. It moves when a value is
+/// registered that the redactor did not know, so text screened before it moved
+/// (a downstream's cached lists, a built `tools/list`) may need screening again.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 type Registries = std::collections::HashMap<Scope, Registry>;
 static REGISTRY: RwLock<Option<Registries>> = RwLock::new(None);
 
@@ -2486,6 +2523,31 @@ fn scope_now() -> Scope {
             !cfg!(test) && crate::brand::env_var("TOOLPORT_DATA_DIR", "CONDUIT_DATA_DIR").is_some();
         explicit.then(crate::registry::conduit_dir).flatten()
     })
+}
+
+/// Wait until the main matcher of this scope covers every registered value
+/// (the background rebuild a registration starts has finished), up to
+/// `timeout`. For benchmarks that must time a whole rebuild.
+#[cfg(any(test, feature = "test-support"))]
+pub fn wait_for_main_build(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let settled = REGISTRY
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|map| map.get(&scope_now()))
+            .is_none_or(|reg| {
+                reg.secrets.len() == reg.main_len && reg.whole_gen == reg.main_whole_gen
+            });
+        if settled {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
@@ -2765,7 +2827,7 @@ pub fn register_whole(owner: &str, key: &str, value: &str) {
 }
 
 fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
-    if value.trim().is_empty() {
+    if value.trim().is_empty() || below_log_floor(value) {
         return false;
     }
     let triple = (id.to_string(), name.to_string(), value.to_string());
@@ -2793,6 +2855,9 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
     match index {
         Ok(index) => {
             cover(scope, index);
+            // After the cover, so a reader that sees the new generation also
+            // redacts the new value.
+            GENERATION.fetch_add(1, Ordering::AcqRel);
             wake_builder();
             true
         }
@@ -2810,7 +2875,29 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
 /// credential, a JSON blob (OAuth state) registers its token, secret and password
 /// fields, and a URL registers its password and secret-named query values.
 pub fn register(owner: &str, key: &str, value: &str) {
+    register_with_floor_update(owner, key, value, true);
+}
+
+fn register_with_floor_update(owner: &str, key: &str, value: &str, update_floor: bool) {
     if value.trim().is_empty() {
+        return;
+    }
+    // Checked before any derived form (`Bearer <value>`, base64, hex, JSON).
+    let short = below_log_floor(value);
+    if update_floor {
+        let mut floor = BELOW_FLOOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let below = floor.entry(scope_now()).or_default();
+        let id = format!("{owner}/{key}");
+        if short && !owner.starts_with("__toolport_internal__") {
+            below.insert(id);
+        } else {
+            // A value long enough now: no longer named as unredacted.
+            below.remove(&id);
+        }
+    }
+    if short {
         return;
     }
     let scope = scope_now();
@@ -2889,6 +2976,12 @@ fn register_forms(scope: &Scope, id: &str, key: &str, value: &str) -> bool {
             for (name, v) in url.query_pairs() {
                 if crate::import_credentials::secret_url_name(&name) {
                     added |= add(scope, &id, key, &v);
+                }
+            }
+            for segment in crate::import_credentials::capability_url_path_segments(&url) {
+                added |= add(scope, &id, key, &segment);
+                if let Ok(decoded) = urlencoding::decode(&segment) {
+                    added |= add(scope, &id, key, &decoded);
                 }
             }
         }
@@ -3803,7 +3896,26 @@ pub fn redact_outgoing_json(json: String) -> String {
     // forms only, as in [`redact_outgoing`].
     match m.main().redact_definition_line(&json) {
         Cow::Borrowed(_) => json,
-        Cow::Owned(out) => out,
+        Cow::Owned(out) => keep_request_id(&json, out),
+    }
+}
+
+/// `edited` with the `id` of `original` put back: a request's id is the
+/// gateway's own (or the server's), and the client answers by it, so it is
+/// never redacted, as a reply's id is not ([`redact_reply`]).
+fn keep_request_id(original: &str, edited: String) -> String {
+    let Ok(Value::Object(before)) = serde_json::from_str::<Value>(original) else {
+        return edited;
+    };
+    let Some(id) = before.get("id") else {
+        return edited;
+    };
+    match serde_json::from_str::<Value>(&edited) {
+        Ok(Value::Object(mut after)) if after.get("id") != Some(id) => {
+            after.insert("id".to_string(), id.clone());
+            Value::Object(after).to_string()
+        }
+        _ => edited,
     }
 }
 
@@ -3878,25 +3990,87 @@ pub fn persisted_log_files(dir: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let rotated = [
-                "audit.jsonl.",
-                "security.jsonl.",
-                "gateway.log.",
-                "inspect.jsonl.",
-                // Tool catalogs and held (quarantined) definitions, which hold
-                // upstream definition text.
-                "tool-cache",
-                "quarantine",
-                "team-activity-",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix) && !name.ends_with(".lock"));
+            let rotated = SCRUBBED_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix) && !name.ends_with(".lock"))
+                // A write in flight: its writer renames it into place. One a
+                // crashed writer left is removed by `remove_orphaned_temp_writes`.
+                && !name.ends_with(".conduit-tmp");
             if rotated && !files.contains(&path) {
                 files.push(path);
             }
         }
     }
     files
+}
+
+/// Rotated logs (`audit.jsonl.1`, `gateway.log.old`, ...), tool catalogs and held
+/// (quarantined) definitions, which hold upstream definition text.
+const SCRUBBED_PREFIXES: &[&str] = &[
+    "audit.jsonl.",
+    "security.jsonl.",
+    "gateway.log.",
+    "inspect.jsonl.",
+    "tool-cache",
+    "quarantine",
+    "team-activity-",
+];
+
+/// Delete the temp copies (`<file>.<pid>.<seq>.conduit-tmp`) of the scrubbed
+/// files that a writer which has since exited left behind, with any lock beside
+/// them. Such a write was never renamed into place, so the file itself is
+/// unchanged; the copy could still hold a secret the scrub would not reach.
+/// A copy whose writer is still running is in flight and stays, unless it is
+/// older than any write takes: then its pid belongs to another process now.
+/// An error means such a copy may remain, so the scrub is not finished.
+fn remove_orphaned_temp_writes(dir: &Path) -> std::io::Result<()> {
+    /// Far longer than a temp write takes; a copy this old is no write in flight.
+    const STALE_WRITE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let remove = |path: &Path| match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid) = name
+            .strip_suffix(".conduit-tmp")
+            .filter(|_| SCRUBBED_PREFIXES.iter().any(|p| name.starts_with(p)))
+            .and_then(|base| base.rsplit_once('.'))
+            .and_then(|(base, seq)| seq.parse::<u64>().ok().and(base.rsplit_once('.')))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > STALE_WRITE);
+        let writer_running = pid == std::process::id() || crate::daemon::process_exists(pid);
+        if writer_running && !stale {
+            continue;
+        }
+        remove(&path)?;
+        remove(&dir.join(format!("{name}.lock")))?;
+    }
+    Ok(())
 }
 
 /// Rewrite one file with every registered secret redacted, under the same lock its
@@ -3931,12 +4105,352 @@ fn mask_in_place(matcher: &Matcher, dir: &Path, path: &Path) -> std::io::Result<
     mask_locked(matcher, dir, path)
 }
 
+/// Logical bytes [`mask_locked`] searches at once. The undecided tail of each
+/// window (what [`Stream`] would hold) is searched again with the next, so a
+/// file of any size is masked in bounded memory. Decoding a window's encoded
+/// spellings costs some tens of bytes per byte, so windows stay small.
+const MASK_WINDOW_BYTES: usize = 256 * 1024;
+
+/// Longest line [`mask_locked`] reads whole (and parses as JSON). A longer
+/// line is never tokenized as JSON: it is searched as plain text, in parts
+/// that continue one another. Its secrets are still found in every spelling
+/// the text search knows (whole, wrapped, encoded, JSON-escaped), but a value
+/// split over two string values of that line is not joined as it would be in
+/// a line read whole, and its keys and numbers are searched with its text.
+const MASK_LINE_BYTES: usize = 1024 * 1024;
+
+/// Ranges [`mask_locked`] collects before masking them (one journaled pass),
+/// so a file full of secrets does not grow its memory either.
+const MASK_BATCH_RANGES: usize = 64 * 1024;
+
+/// The sizes [`mask_locked`] works in; tests use tiny ones to cross every
+/// boundary.
+#[derive(Clone, Copy)]
+struct MaskLimits {
+    window: usize,
+    line: usize,
+    batch: usize,
+}
+
+const MASK_LIMITS: MaskLimits = MaskLimits {
+    window: MASK_WINDOW_BYTES,
+    line: MASK_LINE_BYTES,
+    batch: MASK_BATCH_RANGES,
+};
+
+/// Destination for masked byte ranges produced by [`mask_stream_with`].
+trait MaskSink {
+    fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()>;
+    fn flush(&mut self) -> std::io::Result<()>;
+}
+
+/// Ranges to mask, by marker, flushed to the file in journaled batches.
+struct MaskRanges<'a> {
+    dir: &'a Path,
+    path: &'a Path,
+    groups: Vec<(String, Vec<(u64, u64)>)>,
+    count: usize,
+    batch: usize,
+    masked: bool,
+    /// The identity of the file the ranges are found in: a batch is never
+    /// written into a file that replaced it.
+    id: (u64, u64),
+}
+
+impl MaskSink for MaskRanges<'_> {
+    /// Queue the ranges of one span (its pieces in the file), flushing only
+    /// between spans so a span split over pieces is journaled as one.
+    fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()> {
+        if span.is_empty() {
+            return Ok(());
+        }
+        self.count += span.len();
+        match self.groups.iter_mut().find(|(m, _)| *m == marker) {
+            Some((_, ranges)) => ranges.extend(span),
+            None => self.groups.push((marker, span)),
+        }
+        if self.count >= self.batch {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// One journaled pass per distinct marker, each range masked with it.
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if !self.groups.is_empty() {
+            tests::MASK_BATCHES.with(|b| {
+                b.borrow_mut()
+                    .push(self.groups.iter().flat_map(|(_, r)| r.clone()).collect())
+            });
+        }
+        for (marker, ranges) in std::mem::take(&mut self.groups) {
+            let mask = |len: usize| -> Vec<u8> {
+                if marker.len() <= len {
+                    marker.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                }
+            };
+            self.masked |=
+                crate::scrub_io::mask_ranges(self.dir, self.path, &ranges, &mask, Some(self.id))?;
+        }
+        self.count = 0;
+        Ok(())
+    }
+}
+
+/// One logical text of a file being masked (the string values and text lines,
+/// or the keys and numbers), searched a window at a time.
+#[derive(Default)]
+struct MaskText {
+    logical: Vec<u8>,
+    /// `(logical offset, file offset)` of each run of bytes that is contiguous
+    /// in the file, ascending; a run ends where the next begins.
+    segs: Vec<(usize, u64)>,
+    /// Logical offsets where a piece starts, ascending, without repeats.
+    starts: Vec<usize>,
+}
+
+impl MaskText {
+    /// Append `bytes`, found at `offset` in the file; `piece` when they start
+    /// a piece (a string value or a line) rather than continue one.
+    fn push(&mut self, offset: u64, bytes: &[u8], piece: bool) {
+        let at = self.logical.len();
+        if piece && self.starts.last() != Some(&at) {
+            self.starts.push(at);
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        // The parts of one long line are one run, so a mask over them is one.
+        let continues = self
+            .segs
+            .last()
+            .is_some_and(|&(s, o)| o + (at - s) as u64 == offset);
+        if !continues {
+            self.segs.push((at, offset));
+        }
+        self.logical.extend_from_slice(bytes);
+        #[cfg(test)]
+        tests::MASK_PEAK.with(|p| p.set(p.get().max(self.logical.len())));
+    }
+
+    /// Search what is held and queue the masks for every span that is decided;
+    /// keep the undecided tail (all of it is decided at the `end`). A tail held
+    /// past [`MAX_HELD_BYTES`] is masked whole, as [`Stream`] withholds it.
+    fn search(&mut self, m: &Matcher, end: bool, out: &mut impl MaskSink) -> std::io::Result<()> {
+        if self.logical.is_empty() {
+            self.starts.clear();
+            return Ok(());
+        }
+        // The held text always starts a piece, as a stream's does.
+        let mut starts = Vec::with_capacity(self.starts.len() + 1);
+        if self.starts.first() != Some(&0) {
+            starts.push(0);
+        }
+        starts.extend_from_slice(&self.starts);
+        let spans = m.byte_spans(&self.logical, &starts);
+        let len = self.logical.len();
+        // Short of the end, the cut also keeps the last FRAGMENT_CHARS chars
+        // before the hold: a fragment window or the boundary of a whole-token
+        // match that the next window continues is then decided with the text
+        // after it, as one search over the whole file decides it.
+        let (mut cut, margin) = if end {
+            (len, 0)
+        } else {
+            let hold = mask_hold(m, &self.logical, &starts);
+            let fragment = FRAGMENT_CHARS.max(1);
+            let mut cut = back_chars(&self.logical, hold, fragment);
+            // An encoded fragment takes more source bytes per char: keep
+            // enough of them for the fragment to be decoded whole next time.
+            let wide = back_chars(&self.logical, hold, fragment * ENCODED_CHAR_BYTES);
+            if crate::secret_normalize::has_encoding(&String::from_utf8_lossy(
+                &self.logical[wide..hold],
+            )) {
+                cut = wide;
+            }
+            (cut, hold - cut)
+        };
+        // A span crossing the cut would be masked in part.
+        while let Some((s, _, _)) = spans.iter().find(|(s, e, _)| *s < cut && cut < *e) {
+            cut = *s;
+        }
+        for (s, e, names) in spans.iter().filter(|(s, _, _)| *s < cut) {
+            self.queue(*s, (*e).min(cut), m.marker(names), out)?;
+        }
+        if len - cut > MAX_HELD_BYTES + margin {
+            self.queue(cut, len, m.marker(&[]), out)?;
+            cut = len;
+        }
+        self.drain(cut);
+        Ok(())
+    }
+
+    /// Queue `marker` over logical `s..e`, in each run of the file it covers.
+    fn queue(
+        &self,
+        s: usize,
+        e: usize,
+        marker: String,
+        out: &mut impl MaskSink,
+    ) -> std::io::Result<()> {
+        let first = self
+            .segs
+            .partition_point(|&(p, _)| p <= s)
+            .saturating_sub(1);
+        let mut span = Vec::new();
+        for k in first..self.segs.len() {
+            let (ls, offset) = self.segs[k];
+            let le = self.segs.get(k + 1).map_or(self.logical.len(), |&(p, _)| p);
+            if ls >= e {
+                break;
+            }
+            let (from, to) = (s.max(ls), e.min(le));
+            if from < to {
+                span.push((offset + (from - ls) as u64, (to - from) as u64));
+            }
+        }
+        out.add(marker, span)
+    }
+
+    /// Drop logical `..cut`, keeping the rest at the start.
+    fn drain(&mut self, cut: usize) {
+        let k = self.segs.partition_point(|&(p, _)| p <= cut);
+        let mut segs: Vec<(usize, u64)> = Vec::with_capacity(self.segs.len() - k + 1);
+        if cut < self.logical.len() && k > 0 {
+            let (ls, offset) = self.segs[k - 1];
+            segs.push((0, offset + (cut - ls) as u64));
+        }
+        segs.extend(self.segs[k..].iter().map(|&(p, o)| (p - cut, o)));
+        debug_assert!(segs.first().is_none_or(|&(p, _)| p == 0));
+        self.segs = segs;
+        self.starts = self
+            .starts
+            .iter()
+            .filter(|&&p| p > cut)
+            .map(|&p| p - cut)
+            .collect();
+        self.logical.drain(..cut);
+    }
+}
+
+/// Where a window of logical bytes may be cut: [`Matcher::hold_from`] over its
+/// tail, which is all a live prefix can reach (the tail scanned is twice
+/// [`MAX_HELD_BYTES`], and a tail held past that is withheld anyway). Bytes
+/// that are not text cannot be in a live prefix, so only the text after the
+/// last of them is checked.
+fn mask_hold(m: &Matcher, bytes: &[u8], starts: &[usize]) -> usize {
+    let mut from = bytes.len().saturating_sub(2 * MAX_HELD_BYTES);
+    let (text, limit) = loop {
+        match std::str::from_utf8(&bytes[from..]) {
+            Ok(text) => break (text, bytes.len()),
+            Err(e) => match e.error_len() {
+                Some(bad) => from += e.valid_up_to() + bad,
+                // Cut off inside a char: hold from it.
+                None => {
+                    let to = from + e.valid_up_to();
+                    let text = std::str::from_utf8(&bytes[from..to]).expect("valid up to");
+                    break (text, to);
+                }
+            },
+        }
+    };
+    let mut rel = Vec::with_capacity(8);
+    rel.push(0);
+    rel.extend(
+        starts
+            .iter()
+            .filter(|&&p| p > from && p < limit)
+            .map(|&p| p - from),
+    );
+    (from + m.hold_with(text, &rel, true)).min(limit)
+}
+
+/// The offset `n` chars before `at` in `bytes` (UTF-8 continuation bytes are
+/// not counted), or 0. A step is one char of at most 4 bytes, or one byte of a
+/// run of continuation bytes that is not UTF-8, so it never goes back more
+/// than `4 * n` bytes.
+fn back_chars(bytes: &[u8], mut at: usize, n: usize) -> usize {
+    for _ in 0..n {
+        if at == 0 {
+            break;
+        }
+        let end = at;
+        at -= 1;
+        while at > 0 && end - at < 4 && bytes[at] & 0xC0 == 0x80 {
+            at -= 1;
+        }
+        // Not the lead byte of a char ending at `end`: one byte only.
+        if bytes[at] & 0xC0 == 0x80 || std::str::from_utf8(&bytes[at..end]).is_err() {
+            at = end - 1;
+        }
+    }
+    at
+}
+
+/// The source bytes an encoded char can take: `&#0000090;` is ten, and a
+/// percent or JSON escape (or two levels of them) fewer.
+const ENCODED_CHAR_BYTES: usize = 10;
+
+/// Read the rest of a line of `reader` into `line` (with its `\n`), until it
+/// holds `cap` bytes. Returns whether the line ended (at `\n` or at the end of
+/// the file).
+fn read_line_capped(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<bool> {
+    loop {
+        let room = cap.saturating_sub(line.len());
+        if room == 0 {
+            return Ok(false);
+        }
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(true);
+        }
+        let take = &buf[..buf.len().min(room)];
+        match take.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                line.extend_from_slice(&take[..=i]);
+                reader.consume(i + 1);
+                return Ok(true);
+            }
+            None => {
+                let n = take.len();
+                line.extend_from_slice(take);
+                reader.consume(n);
+            }
+        }
+    }
+}
+
 /// [`mask_in_place`] for a caller that already holds the file's lock. The
 /// file's text is searched as the pieces of one text, as the rewrite does: the
 /// string values of each JSON line, and each other line without its ending, so
 /// a value split over strings or wrapped over lines is masked where each piece
 /// is. A file with other hard links is never changed ([`multi_link`]).
+///
+/// The file is streamed, never read whole: each [`MASK_WINDOW_BYTES`] window
+/// of the text is searched and its decided spans masked, and the undecided
+/// tail (what [`Stream`] would hold) is searched again with the next window,
+/// so a secret split over windows is found as in one search. A log of any size
+/// costs bounded memory.
 fn mask_locked(matcher: &Matcher, dir: &Path, path: &Path) -> std::io::Result<bool> {
+    mask_locked_with(matcher, dir, path, MASK_LIMITS)
+}
+
+fn mask_locked_with(
+    matcher: &Matcher,
+    dir: &Path,
+    path: &Path,
+    limits: MaskLimits,
+) -> std::io::Result<bool> {
     let file = match crate::scrub_io::open_inside(dir, path)? {
         Ok(file) => file,
         Err(skip) => return skipped(path, skip),
@@ -3944,83 +4458,96 @@ fn mask_locked(matcher: &Matcher, dir: &Path, path: &Path) -> std::io::Result<bo
     if crate::scrub_io::link_count(&file)? > 1 {
         return multi_link(path);
     }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut &file, &mut bytes)?;
-    drop(file);
-    // (offset in the file, length) of each piece, in order: string values and
-    // text lines are one text; keys and numbers another.
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    let mut others: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let body_len = line
-            .iter()
-            .rposition(|&b| b != b'\n' && b != b'\r')
-            .map_or(0, |i| i + 1);
-        let body = &line[..body_len];
-        let tokens = std::str::from_utf8(body)
-            .ok()
-            .filter(|t| t.trim_start().starts_with(['{', '[']))
-            .and_then(json_tokens);
-        match tokens {
-            Some(t) => {
-                for (s, e, _) in t.values {
-                    pieces.push((at + s, e - s));
+    let mut out = MaskRanges {
+        dir,
+        path,
+        groups: Vec::new(),
+        count: 0,
+        batch: limits.batch.max(1),
+        masked: false,
+        id: crate::scrub_io::file_id(&file)?,
+    };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    mask_stream_with(matcher, reader, &mut out, limits)?;
+    Ok(out.masked)
+}
+
+fn mask_stream_with(
+    matcher: &Matcher,
+    mut reader: impl std::io::BufRead,
+    out: &mut impl MaskSink,
+    limits: MaskLimits,
+) -> std::io::Result<()> {
+    // String values and text lines are one text; keys and numbers another.
+    let mut text = MaskText::default();
+    let mut others = MaskText::default();
+    let mut line = Vec::new();
+    let mut offset = 0u64;
+    // Inside a line longer than `limits.line`, read in parts.
+    let mut long = false;
+    loop {
+        let ended = read_line_capped(&mut reader, &mut line, limits.line.max(4))?;
+        if line.is_empty() {
+            break;
+        }
+        if ended && !long {
+            let body_len = line
+                .iter()
+                .rposition(|&b| b != b'\n' && b != b'\r')
+                .map_or(0, |i| i + 1);
+            let body = &line[..body_len];
+            let tokens = std::str::from_utf8(body)
+                .ok()
+                .filter(|t| t.trim_start().starts_with(['{', '[']))
+                .and_then(json_tokens);
+            match tokens {
+                Some(t) => {
+                    for (s, e, _) in t.values {
+                        text.push(offset + s as u64, &body[s..e], true);
+                    }
+                    for (s, e) in t.keys.into_iter().chain(t.numbers) {
+                        others.push(offset + s as u64, &body[s..e], true);
+                    }
                 }
-                for (s, e) in t.keys.into_iter().chain(t.numbers) {
-                    others.push((at + s, e - s));
-                }
+                None => text.push(offset, body, true),
             }
-            None => pieces.push((at, body_len)),
-        }
-        at += line.len();
-    }
-    // One journaled pass per distinct marker, each range masked with it; a
-    // span over several pieces is masked in each of them.
-    let mut groups: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
-    for pieces in [pieces, others] {
-        let mut logical = Vec::with_capacity(bytes.len());
-        let mut starts = Vec::with_capacity(pieces.len());
-        for &(s, len) in &pieces {
-            starts.push(logical.len());
-            logical.extend_from_slice(&bytes[s..s + len]);
-        }
-        let spans = matcher.byte_spans(&logical, &starts);
-        for (start, end, names) in &spans {
-            let marker = matcher.marker(names);
-            let first = starts.partition_point(|&p| p <= *start) - 1;
-            for k in first..starts.len() {
-                let (ls, len) = (starts[k], pieces[k].1);
-                if ls >= *end {
-                    break;
-                }
-                let (s, e) = ((*start).max(ls), (*end).min(ls + len));
-                if s >= e {
-                    continue;
-                }
-                let range = ((pieces[k].0 + s - ls) as u64, (e - s) as u64);
-                match groups.iter_mut().find(|(m, _)| *m == marker) {
-                    Some((_, ranges)) => ranges.push(range),
-                    None => groups.push((marker.clone(), vec![range])),
-                }
-            }
-        }
-    }
-    if groups.is_empty() {
-        return Ok(false);
-    }
-    let mut masked = false;
-    for (marker, ranges) in groups {
-        let mask = |len: usize| -> Vec<u8> {
-            if marker.len() <= len {
-                marker.as_bytes().to_vec()
+            offset += line.len() as u64;
+            line.clear();
+        } else {
+            // A part of a long line, searched as text continuing the part
+            // before it. A char cut off at its end waits for the next part.
+            let keep = if ended {
+                line.iter()
+                    .rposition(|&b| b != b'\n' && b != b'\r')
+                    .map_or(0, |i| i + 1)
             } else {
-                Vec::new()
+                let keep = match std::str::from_utf8(&line) {
+                    Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
+                    _ => line.len(),
+                };
+                // A `\r` at the end may be the start of a `\r\n` the next part
+                // ends: it waits for it, and is text only if no `\n` follows.
+                match line[..keep].iter().rposition(|&b| b != b'\r') {
+                    Some(i) if keep == line.len() => i + 1,
+                    _ => keep,
+                }
+            };
+            let used = if ended { line.len() } else { keep };
+            text.push(offset, &line[..keep], !long);
+            offset += used as u64;
+            line.drain(..used);
+            long = !ended;
+        }
+        for t in [&mut text, &mut others] {
+            if t.logical.len() >= limits.window {
+                t.search(matcher, false, out)?;
             }
-        };
-        masked |= crate::scrub_io::mask_ranges(dir, path, &ranges, &mask)?;
+        }
     }
-    Ok(masked)
+    drop(reader);
+    text.search(matcher, true, out)?;
+    others.search(matcher, true, out)?;
+    out.flush()
 }
 
 /// Per scope, the files the last scrub could not clean, with the reason
@@ -4208,6 +4735,7 @@ impl<'m> ScrubLines<'m> {
 /// Scrub every log file in `dir` for secrets not yet scrubbed there, then record
 /// their ids (names only, never values) in the marker so later starts skip the work.
 pub fn scrub_data_dir(dir: &Path) -> std::io::Result<usize> {
+    remove_orphaned_temp_writes(dir)?;
     // Nothing on disk to scrub: create no lock or marker either, so a directory
     // that was just purged (or never used) stays exactly as it is.
     if !persisted_log_files(dir).iter().any(|path| path.is_file()) {
@@ -4289,6 +4817,14 @@ pub fn scrub_data_dir(dir: &Path) -> std::io::Result<usize> {
 /// counted by [`crate::secrets`].
 pub static RETIRED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Retired values the bounded cleanup list let go of before their log
+/// cleanup succeeded, in this process.
+pub static RETIRED_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What the Windows stderr relay covers. Windows has no `dup2` for handles, so
+/// two writers cannot be moved onto the relay once they hold the original.
+pub const WINDOWS_RELAY_COVERAGE: &str = "stderr is redacted for this process's standard error handle, its C runtime and the servers it starts. Two cases are not covered: a native library with its own C runtime writes through its own stderr, and code that saved the standard error handle before redaction started keeps writing to the original. Windows cannot redirect either one afterwards.";
+
 /// Lines for `toolport_status` about redaction. A secret under
 /// [`SHORT_SECRET_CHARS`] characters is only matched as a whole token, so a
 /// copy of it inside a longer word would still be written; it is named (never
@@ -4302,6 +4838,9 @@ pub fn status_notes() -> Vec<String> {
         crate::daemon_log::StderrRedaction::Unprotected { reason } => notes.push(format!(
             "stderr is not redacted: {reason}. Restart Toolport; until then a secret a server prints to stderr may reach the terminal or the client's log."
         )),
+        crate::daemon_log::StderrRedaction::Relayed if cfg!(windows) => {
+            notes.push(WINDOWS_RELAY_COVERAGE.to_string())
+        }
         _ => {}
     }
     if current().is_some_and(|layers| layers.0.iter().any(|m| m.is_broken())) {
@@ -4341,10 +4880,28 @@ pub fn status_notes() -> Vec<String> {
             short_numbers.join(", ")
         ));
     }
+    let tiny: Vec<String> = BELOW_FLOOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&scope_now())
+        .map(|below| below.iter().cloned().collect())
+        .unwrap_or_default();
+    if !tiny.is_empty() {
+        notes.push(format!(
+            "secret(s) shorter than {MIN_LOG_REDACT_CHARS} characters are not redacted in logs or tool output (they would match timestamps, addresses and numbers); client backups still protect them: {} (server/key). Use a longer value where the service allows it.",
+            tiny.join(", ")
+        ));
+    }
     if !short.is_empty() {
         notes.push(format!(
             "secret(s) shorter than {SHORT_SECRET_CHARS} characters are redacted only as whole words, so a copy run into other text may be logged: {} (server/key). Use a longer value where the service allows it.",
             short.join(", ")
+        ));
+    }
+    let dropped = RETIRED_DROPPED.load(Ordering::Relaxed);
+    if dropped > 0 {
+        notes.push(format!(
+            "{dropped} replaced or deleted secret(s) left the bounded cleanup list before their log cleanup succeeded, so an older log may still hold them. Rotate them if that matters."
         ));
     }
     let retired = RETIRED_PENDING.load(Ordering::Relaxed);
@@ -4377,10 +4934,20 @@ static SCRUBBED: std::sync::LazyLock<Mutex<std::collections::HashMap<Scope, usiz
 /// every other scrub of the directory. An error means a log may still hold the
 /// value; the caller keeps it recoverable until a later scrub succeeds.
 pub fn scrub_value_now(owner: &str, key: &str, value: &str) -> Result<(), String> {
-    register(owner, key, value);
+    // Never redacted, so there is nothing to scrub and nothing to retire.
+    if below_log_floor(value) {
+        return Ok(());
+    }
+    // Scrubbing a retired (old) value must never clear a BELOW_FLOOR note
+    // recorded for the new short value replacing it.
+    register_with_floor_update(owner, key, value, false);
     let Some(dir) = scrub_dir_now() else {
         return Ok(());
     };
+    // A copy a crashed writer left is deleted, not scrubbed: it must be gone
+    // before the caller lets the value go.
+    remove_orphaned_temp_writes(&dir)
+        .map_err(|error| format!("scrub before retiring secret '{key}' failed: {error}"))?;
     if !persisted_log_files(&dir).iter().any(|path| path.is_file()) {
         return Ok(());
     }
@@ -4776,6 +5343,70 @@ mod tests {
         assert_eq!(obj.len(), 3);
         assert!(obj.contains_key("[secret:KEY]") && obj.contains_key("[secret:KEY]#2"));
         assert!(!keyed.to_string().contains("abc123456"));
+    }
+
+    #[test]
+    fn values_under_four_characters_never_reach_log_redaction() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-floor-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        register("floor-srv", "PYTHONUTF8", "1");
+        register("floor-srv", "SHORT", " ab ");
+        register("floor-srv", "AUTH", "Bearer xy");
+        register("floor-srv", "PIN", "4821");
+        let line = "2026-11-28T04:04:1.050Z 127.0.0.1:50672 ab xy pin 4821 x48211";
+        let redacted = redact_log_text(line);
+        assert!(
+            redacted.contains("2026-11-28T04:04:1.050Z 127.0.0.1:50672 ab xy"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains(" 4821 "), "{redacted}");
+        assert!(redacted.contains("x48211"), "{redacted}");
+        // Never redacted, so never kept for a later cleanup either.
+        assert_eq!(scrub_value_now("floor-srv", "PYTHONUTF8", "1"), Ok(()));
+        let notes = status_notes().join("\n");
+        assert!(notes.contains("floor-srv/PYTHONUTF8"), "{notes}");
+        assert!(
+            notes.contains("shorter than 4 characters are not redacted"),
+            "{notes}"
+        );
+        assert!(notes.contains("floor-srv/SHORT"), "{notes}");
+        // Updated to a longer value, or deleted: no longer named.
+        register("floor-srv", "SHORT", "abcd-long-enough");
+        forget_short_value("floor-srv", "PYTHONUTF8");
+        let notes = status_notes().join("\n");
+        assert!(!notes.contains("floor-srv/SHORT"), "{notes}");
+        assert!(!notes.contains("floor-srv/PYTHONUTF8"), "{notes}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Short-value notes belong to their data directory, as the registry
+    /// does: another directory neither sees nor clears them.
+    #[test]
+    fn short_value_notes_are_scoped_to_their_data_directory() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let a = std::env::temp_dir().join(format!("tp-floor-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("tp-floor-b-{}", std::process::id()));
+        let notes = || status_notes().join("\n");
+        {
+            let _data = crate::registry::DataDirOverride::set(&a);
+            register("scoped-srv", "FLAG", "1");
+            assert!(notes().contains("scoped-srv/FLAG"));
+        }
+        {
+            let _data = crate::registry::DataDirOverride::set(&b);
+            assert!(!notes().contains("scoped-srv/FLAG"), "{}", notes());
+            forget_short_value("scoped-srv", "FLAG");
+            register("scoped-srv", "FLAG", "long-enough-value");
+        }
+        {
+            let _data = crate::registry::DataDirOverride::set(&a);
+            assert!(notes().contains("scoped-srv/FLAG"), "{}", notes());
+            forget_short_value("scoped-srv", "FLAG");
+            assert!(!notes().contains("scoped-srv/FLAG"));
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
@@ -5405,16 +6036,64 @@ mod tests {
         );
     }
 
+    struct StderrStateReset;
+    impl Drop for StderrStateReset {
+        fn drop(&mut self) {
+            crate::daemon_log::set_stderr_redaction_state_for_test(
+                crate::daemon_log::StderrRedaction::NotInstalled,
+            );
+        }
+    }
+
+    /// Windows: the relay cannot reach a library with its own C runtime or a
+    /// handle saved before the swap, so status says what it covers rather than
+    /// calling stderr protected. Elsewhere a relayed stderr needs no note.
+    #[test]
+    fn status_says_what_the_relay_covers_on_windows() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
+        crate::daemon_log::set_stderr_redaction_state_for_test(
+            crate::daemon_log::StderrRedaction::Relayed,
+        );
+        let notes = status_notes();
+        let _ = std::fs::remove_dir_all(&dir);
+        let coverage = notes
+            .iter()
+            .find(|n| n.starts_with("stderr is redacted for this process"));
+        assert_eq!(coverage.is_some(), cfg!(windows), "{notes:?}");
+        if let Some(coverage) = coverage {
+            assert!(coverage.contains("own C runtime"), "{coverage}");
+            assert!(
+                coverage.contains("saved the standard error handle"),
+                "{coverage}"
+            );
+        }
+        assert!(
+            !notes.iter().any(|n| {
+                n.starts_with("stderr is discarded") || n.starts_with("stderr is not redacted")
+            }),
+            "{notes:?}"
+        );
+    }
+
     #[test]
     fn status_reports_stderr_that_is_not_relayed() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-silenced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
         let silenced = crate::daemon_log::StderrRedaction::Silenced {
             reason: "relay pipe unavailable".to_string(),
         };
         crate::daemon_log::set_stderr_redaction_state_for_test(silenced);
         let notes = status_notes().join("\n");
-        crate::daemon_log::set_stderr_redaction_state_for_test(
-            crate::daemon_log::StderrRedaction::NotInstalled,
-        );
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             notes.contains("stderr is discarded") && notes.contains("relay pipe unavailable"),
             "{notes}"
@@ -6551,17 +7230,35 @@ mod tests {
             );
 
             // File scrub: the pieces as string values of a JSON line, and the
-            // same text wrapped over the lines of a text log.
+            // same text wrapped over the lines of a text log. Run real on-disk
+            // atomic rewrites on the first 20 cases and the exact same
+            // `ScrubLines` engine in memory on all 500 cases.
             let values: Vec<Value> = texts.iter().map(|t| Value::String(t.clone())).collect();
             let line = serde_json::json!({"parts": values, "id": case}).to_string();
-            let audit = dir.join("audit.jsonl");
-            std::fs::write(&audit, format!("{line}\n{{\"plain\":\"innocent\"}}\n")).unwrap();
-            let log = dir.join("gateway.log");
-            std::fs::write(&log, &stderr).unwrap();
-            scrub_file_with(&m, &audit).unwrap();
-            scrub_file_with(&m, &log).unwrap();
-            let audit_text = std::fs::read_to_string(&audit).unwrap();
-            let log_text = std::fs::read_to_string(&log).unwrap();
+            let audit_input = format!("{line}\n{{\"plain\":\"innocent\"}}\n");
+            let (audit_text, log_text) = if case < 20 {
+                let audit = dir.join("audit.jsonl");
+                std::fs::write(&audit, &audit_input).unwrap();
+                let log = dir.join("gateway.log");
+                std::fs::write(&log, &stderr).unwrap();
+                scrub_file_with(&m, &audit).unwrap();
+                scrub_file_with(&m, &log).unwrap();
+                (
+                    std::fs::read_to_string(&audit).unwrap(),
+                    std::fs::read_to_string(&log).unwrap(),
+                )
+            } else {
+                let scrub_mem = |input: &str| {
+                    let mut sc = ScrubLines::new(&m, false);
+                    let mut out = Vec::with_capacity(input.len());
+                    for piece in input.split_inclusive('\n') {
+                        sc.feed(Some(piece.as_bytes()), &mut out);
+                    }
+                    sc.feed(None, &mut out);
+                    String::from_utf8(out).unwrap()
+                };
+                (scrub_mem(&audit_input), scrub_mem(&stderr))
+            };
             let first = audit_text.lines().next().unwrap();
             let parsed: Value =
                 serde_json::from_str(first).unwrap_or_else(|e| panic!("{e}: {first} {ctx}"));
@@ -6604,6 +7301,82 @@ mod tests {
         );
         // Inside a word it is still not one.
         assert_eq!(m.redact_text("xab12y"), "xab12y");
+    }
+
+    #[test]
+    fn registering_agent_inception_url_scrubs_low_entropy_capability_code() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-inception-url-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        register(
+            "inception-srv",
+            crate::secrets::IMPORTED_URL_KEY,
+            "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb",
+        );
+        let out = redact_text("world code aaaaaaaaaaaaaaaabbbb failed");
+        assert!(!out.contains("aaaaaaaaaaaaaaaabbbb"), "{out}");
+        assert!(out.contains("[secret:"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The benchmark's rebuild wait: false while the build is still due, true
+    /// once the main matcher covers every registered value.
+    #[test]
+    fn the_main_build_wait_returns_once_every_value_is_covered() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-main-wait-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        for i in 0..50 {
+            register(
+                "wait-srv",
+                &format!("K{i}"),
+                &format!("main-wait-value-{i:03}-Xq7"),
+            );
+        }
+        assert!(wait_for_main_build(std::time::Duration::from_secs(30)));
+        {
+            let guard = REGISTRY.read().unwrap();
+            let reg = guard.as_ref().unwrap().get(&scope_now()).unwrap();
+            assert_eq!(reg.main_len, reg.secrets.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Failure mode: a request the gateway sends to a client (sampling,
+    /// elicitation, roots) was edited in place as one line, id included, so an
+    /// id equal to a secret came back changed and the client's answer could
+    /// not be matched to it.
+    #[test]
+    fn a_request_to_the_client_keeps_its_id_and_redacts_its_params() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-push-id-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        register("push-srv", "PIN", "482193");
+        register("push-srv", "KEY", "sk-PushBodySecret77");
+        for id in [
+            serde_json::json!(482193),
+            serde_json::json!("sk-PushBodySecret77"),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "sampling/createMessage",
+                "params": {"messages": [{"content": {"type": "text", "text": "key sk-PushBodySecret77 pin 482193"}}]}
+            });
+            let out: Value =
+                serde_json::from_str(&redact_outgoing_json(request.to_string())).unwrap();
+            assert_eq!(out["id"], id);
+            assert_eq!(out["jsonrpc"], "2.0");
+            assert_eq!(
+                out["params"]["messages"][0]["content"]["text"],
+                "key [secret:KEY] pin [secret:PIN]"
+            );
+        }
+        // A notification has no id to keep, and is redacted as before.
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"sk-PushBodySecret77"}}"#;
+        assert_eq!(
+            redact_outgoing_json(note.to_string()),
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"[secret:KEY]"}}"#
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6860,6 +7633,88 @@ mod tests {
         assert!(!out.contains("sk-SECRE"), "{}", &out[..40]);
     }
 
+    /// A tool cache write in flight is not scrubbed: its writer renames it into
+    /// place, and the scrub's lock on it was left behind after data removal.
+    #[test]
+    fn the_scrub_skips_temp_files_of_writes_in_flight() {
+        let dir = std::env::temp_dir().join(format!("tp-scrub-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = format!("tool-cache-v2-{}.json", "c".repeat(64));
+        for name in [cache.clone(), format!("{cache}.7842.4.conduit-tmp")] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let files = persisted_log_files(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(files.contains(&dir.join(&cache)));
+        assert!(
+            !files
+                .iter()
+                .any(|path| path.to_string_lossy().ends_with(".conduit-tmp")),
+            "{files:?}"
+        );
+    }
+
+    /// A temp copy a crashed writer left could hold a secret the scrub skips:
+    /// the scrub deletes it, with its lock, and keeps a copy still in flight.
+    #[test]
+    fn the_scrub_deletes_temp_copies_a_crashed_writer_left() {
+        let dir = std::env::temp_dir().join(format!("tp-scrub-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = format!("tool-cache-v2-{}.json", "c".repeat(64));
+        // No process has this pid (above Linux's pid_max and any Windows pid in use here).
+        let gone = 4_194_399u32;
+        let orphan = format!("{cache}.{gone}.4.conduit-tmp");
+        let live = format!("{cache}.{}.5.conduit-tmp", std::process::id());
+        // A running pid on a copy far older than any write: the pid was reused.
+        let reused = format!("{cache}.{}.6.conduit-tmp", std::process::id());
+        let other = format!("registry.json.{gone}.1.conduit-tmp");
+        // No scrubbed file itself, so the scrub stops after the cleanup and
+        // takes no lock of its own here.
+        for name in [&orphan, &format!("{orphan}.lock"), &live, &reused, &other] {
+            std::fs::write(dir.join(name), "sk-OrphanedTempSecret1").unwrap();
+        }
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(&reused))
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        assert_eq!(scrub_data_dir(&dir).unwrap(), 0);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut expected = vec![live, other];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    /// A copy the cleanup cannot delete keeps the scrub unfinished.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_copy_that_cannot_be_deleted_leaves_the_scrub_unfinished() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tp-scrub-stuck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan = format!(
+            "tool-cache-v2-{}.json.4194399.4.conduit-tmp",
+            "c".repeat(64)
+        );
+        std::fs::write(dir.join(&orphan), "sk-OrphanedTempSecret1").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = scrub_data_dir(&dir);
+        let still_there = dir.join(&orphan).exists();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Root may delete it anyway; then the scrub may finish.
+        if still_there {
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
+
     #[test]
     fn blank_lines_after_a_live_prefix_cost_linear_work_and_are_capped() {
         let m = m(&[("KEY", "sk-AbC123xyZ")]);
@@ -6918,5 +7773,459 @@ mod tests {
         out.push_str(&s.push_with(&m, "123xyZ\n"));
         out.push_str(&s.finish_with(&m));
         assert_eq!(out, format!("x [secret:KEY]{}", "\n".repeat(1_001)));
+    }
+
+    /// Every byte percent-encoded, as a tool might print a secret in a URL.
+    fn percent_all(text: &str) -> String {
+        text.bytes().map(|b| format!("%{b:02X}")).collect()
+    }
+
+    /// Every char as a JSON `\u` escape, in a text line.
+    fn json_escape_all(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", c as u32))
+            .collect()
+    }
+
+    fn mask_fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tp-mask-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// In-memory [`MaskSink`] applying the exact same marker/star overwrite
+    /// as [`crate::scrub_io::mask_ranges`] without per-batch disk fsyncs.
+    struct MemoryMask {
+        bytes: Vec<u8>,
+    }
+
+    impl MaskSink for MemoryMask {
+        fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()> {
+            for (offset, len) in span {
+                let start = offset as usize;
+                let len = len as usize;
+                if len == 0 || start.checked_add(len).is_none_or(|e| e > self.bytes.len()) {
+                    continue;
+                }
+                let mut mask = if marker.len() <= len {
+                    marker.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                };
+                mask.resize(len, b'*');
+                self.bytes[start..start + len].copy_from_slice(&mask);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `content` masked through the exact same streaming window/line loop in memory.
+    fn masked_in_memory(m: &Matcher, content: &[u8], limits: MaskLimits) -> Vec<u8> {
+        let mut out = MemoryMask {
+            bytes: content.to_vec(),
+        };
+        mask_stream_with(m, std::io::Cursor::new(content), &mut out, limits).unwrap();
+        assert_eq!(out.bytes.len(), content.len(), "masking never moves bytes");
+        out.bytes
+    }
+
+    /// `content` masked in place as `daemon.log` with `limits`.
+    fn masked_with(m: &Matcher, dir: &Path, content: &[u8], limits: MaskLimits) -> Vec<u8> {
+        let log = dir.join("daemon.log");
+        std::fs::write(&log, content).unwrap();
+        mask_locked_with(m, dir, &log, limits).unwrap();
+        let out = std::fs::read(&log).unwrap();
+        assert_eq!(out.len(), content.len(), "masking never moves bytes");
+        let journals: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".mask-journal-")
+            })
+            .collect();
+        assert!(journals.is_empty(), "every batch removes its journal");
+        out
+    }
+
+    const ONE_WINDOW: MaskLimits = MaskLimits {
+        window: usize::MAX,
+        line: usize::MAX,
+        batch: usize::MAX,
+    };
+
+    /// The streamed mask finds exactly what one search over the whole file
+    /// finds, wherever the windows fall: a secret wrapped over lines, split
+    /// over JSON string values, in a key, percent-encoded or JSON-escaped, and
+    /// several per window.
+    #[test]
+    fn a_streamed_mask_matches_one_search_over_the_whole_file() {
+        let secret = "sk-live-9Qx7Lm2Pw4Rt8Zk";
+        let other = "ghp_T6vB3nM8qW1eR5yU0iO";
+        let m = m(&[("KEY", secret), ("GH", other)]);
+        let (a, b) = secret.split_at(9);
+        let mut content = String::new();
+        content.push_str("[info] starting up\n");
+        content.push_str(&format!("[warn] token {secret} rejected\n"));
+        content.push_str(&format!("[warn] wrapped {a}\n{b} end\n"));
+        content.push_str(&format!("{{\"msg\":\"{a}\",\"more\":\"{b}\",\"n\":1}}\n"));
+        content.push_str(&format!("{{\"{secret}\":true}}\n"));
+        content.push_str(&format!("GET /x?k={} 401\n", percent_all(secret)));
+        content.push_str(&format!("echo \"{}\"\n", json_escape_all(other)));
+        for i in 0..40 {
+            content.push_str(&format!("[debug] line {i} nothing to see here\n"));
+            if i % 7 == 0 {
+                content.push_str(&format!("[debug] {other} and {secret} again\n"));
+            }
+        }
+        content.push_str(&format!("last {a}"));
+        content.push_str(b);
+        let dir = mask_fixture("stream-eq");
+        let whole = masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW);
+        let whole_text = String::from_utf8(whole.clone()).unwrap();
+        assert!(
+            !whole_text.contains(secret) && !whole_text.contains(other),
+            "{whole_text}"
+        );
+        assert!(!whole_text.contains(&percent_all(secret)), "{whole_text}");
+        assert!(
+            !whole_text.contains(&json_escape_all(other)),
+            "{whole_text}"
+        );
+        assert!(
+            !whole_text.contains(&format!("{a}\",\"more\":\"{b}")),
+            "{whole_text}"
+        );
+        assert!(whole_text.starts_with("[info] starting up\n"));
+        for window in [1, 2, 3, 5, 8, 13, 31, 64, 200, 1_000] {
+            let limits = MaskLimits {
+                window,
+                line: usize::MAX,
+                batch: usize::MAX,
+            };
+            let streamed = masked_in_memory(&m, content.as_bytes(), limits);
+            assert_eq!(
+                String::from_utf8_lossy(&streamed),
+                whole_text,
+                "in-memory window {window}"
+            );
+        }
+        // Exercise real on-disk journaled batching across small/large windows and batch sizes.
+        for window in [1, 13, 200] {
+            for batch in [1, 3, usize::MAX] {
+                let limits = MaskLimits {
+                    window,
+                    line: usize::MAX,
+                    batch,
+                };
+                let streamed = masked_with(&m, &dir, content.as_bytes(), limits);
+                assert_eq!(
+                    String::from_utf8_lossy(&streamed),
+                    whole_text,
+                    "disk window {window} batch {batch}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line longer than the line limit is read in parts that continue one
+    /// another, so a secret across a part boundary (or a multibyte char cut
+    /// by one) is still masked, and nothing else changes.
+    #[test]
+    fn a_line_longer_than_the_line_limit_is_masked_across_its_parts() {
+        let secret = "pässwörd-Ünïcode-7Hk2Lq9";
+        let m = m(&[("PW", secret)]);
+        let filler = "é-".repeat(300);
+        let content = format!(
+            "{filler}{secret}{filler}{}{filler}\n{{\"v\":\"{secret}\"}}\ntail {secret}",
+            percent_all(secret)
+        );
+        let dir = mask_fixture("long-line");
+        for line in [4, 5, 7, 16, 33, 100, 1_000] {
+            for window in [1, 9, 4_096] {
+                let limits = MaskLimits {
+                    window,
+                    line,
+                    batch: 2,
+                };
+                let out = if line == 5 && window == 9 {
+                    masked_with(&m, &dir, content.as_bytes(), limits)
+                } else {
+                    masked_in_memory(&m, content.as_bytes(), limits)
+                };
+                let text = String::from_utf8(out).unwrap_or_else(|e| {
+                    panic!("masking split a char: line {line} window {window}: {e}")
+                });
+                assert!(
+                    !text.contains(secret),
+                    "line {line} window {window}: {text}"
+                );
+                assert!(
+                    !text.contains(&percent_all(secret)),
+                    "line {line} window {window}"
+                );
+                assert_eq!(
+                    text.matches(&filler).count(),
+                    3,
+                    "line {line} window {window}: {text}"
+                );
+                assert!(text.contains("[secret:PW]"), "line {line} window {window}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fragment of a long secret, or a short secret whose whole-token
+    /// boundary is the next char, straddling a window cut is decided as one
+    /// search over the whole file decides it: the cut keeps the last
+    /// FRAGMENT_CHARS chars before the hold for the next window.
+    #[test]
+    fn fragments_and_short_tokens_across_a_window_cut_match_a_whole_search() {
+        let secret = "Vq8mZ2rT5wK9pL3x";
+        let short = "Q7z";
+        let m = m(&[("LONG", secret), ("SHORT", short)]);
+        let mut content = String::new();
+        for i in 0..12 {
+            content.push_str(&format!(
+                "[debug] {i} piece {} here\n",
+                &secret[i % 5..i % 5 + 9]
+            ));
+            content.push_str(&format!("[debug] {i} token {short} alone\n"));
+            content.push_str(&format!("[debug] {i} word {short}abc kept\n"));
+            content.push_str(&format!("[debug] {i} end {short}"));
+            content.push_str(if i % 2 == 0 { "\n" } else { "Zed\n" });
+        }
+        content.push_str(&format!("tail {}", &secret[3..12]));
+        let dir = mask_fixture("fragment-cut");
+        let whole =
+            String::from_utf8(masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW)).unwrap();
+        assert!(whole.contains("token *** alone"), "{whole}");
+        assert!(whole.contains(&format!("{short}abc kept")), "{whole}");
+        assert!(!whole.contains(&secret[3..12]), "{whole}");
+        // Lines read in parts put the cut anywhere inside a line.
+        for line in [4, 5, 6, 7, 9, 11, 13, 17, 23, usize::MAX] {
+            for window in 1..=40 {
+                let limits = MaskLimits {
+                    window,
+                    line,
+                    batch: 2,
+                };
+                let streamed = masked_in_memory(&m, content.as_bytes(), limits);
+                assert_eq!(
+                    String::from_utf8_lossy(&streamed),
+                    whole,
+                    "line {line} window {window}"
+                );
+            }
+        }
+        // Verify on-disk journaled masking matches the same cut boundaries.
+        let disk_streamed = masked_with(
+            &m,
+            &dir,
+            content.as_bytes(),
+            MaskLimits {
+                window: 7,
+                line: 9,
+                batch: 2,
+            },
+        );
+        assert_eq!(String::from_utf8_lossy(&disk_streamed), whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An 8-char fragment percent-encoded takes 24 source bytes, so a cut
+    /// keeping 8 source chars would leave it truncated for the next window.
+    #[test]
+    fn an_encoded_fragment_across_a_window_cut_matches_a_whole_search() {
+        let secret = "Vq8mZ2rT5wK9pL3x";
+        let m = m(&[("LONG", secret)]);
+        let mut content = String::new();
+        for i in 0..8 {
+            let piece = &secret[i..i + 9];
+            content.push_str(&format!(
+                "[debug] {i} GET /x?k={} 401\n",
+                percent_all(piece)
+            ));
+            content.push_str(&format!(
+                "[debug] {i} echo {} done\n",
+                json_escape_all(piece)
+            ));
+        }
+        let dir = mask_fixture("encoded-fragment-cut");
+        let whole =
+            String::from_utf8(masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW)).unwrap();
+        assert!(!whole.contains(&percent_all(&secret[2..11])), "{whole}");
+        for line in [4, 7, 13, 29, usize::MAX] {
+            for window in 1..=60 {
+                let limits = MaskLimits {
+                    window,
+                    line,
+                    batch: 2,
+                };
+                let streamed = masked_in_memory(&m, content.as_bytes(), limits);
+                assert_eq!(
+                    String::from_utf8_lossy(&streamed),
+                    whole,
+                    "line {line} window {window}"
+                );
+            }
+        }
+        let disk_streamed = masked_with(
+            &m,
+            &dir,
+            content.as_bytes(),
+            MaskLimits {
+                window: 13,
+                line: 7,
+                batch: 2,
+            },
+        );
+        assert_eq!(String::from_utf8_lossy(&disk_streamed), whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `\r\n` split by the line limit is a line end, not text: the secret
+    /// wrapped at it is masked as when the line is read whole.
+    #[test]
+    fn a_crlf_split_by_the_line_limit_still_ends_the_line() {
+        let secret = "sk-live-9Qx7Lm2Pw4Rt8Zk";
+        let m = m(&[("KEY", secret)]);
+        let dir = mask_fixture("crlf-split");
+        for split in 1..secret.len() {
+            let (a, b) = secret.split_at(split);
+            let first = format!("[warn] wrapped {a}\r\n");
+            let content = format!("{first}{b} end\r\nnext\r\r\nlast\r");
+            let whole = if split == 1 {
+                String::from_utf8(masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW)).unwrap()
+            } else {
+                String::from_utf8(masked_in_memory(&m, content.as_bytes(), ONE_WINDOW)).unwrap()
+            };
+            assert!(!whole.contains(secret), "{whole}");
+            assert_eq!(whole.matches("\r\n").count(), 3, "{whole:?}");
+            // `first.len() - 1` ends the first part with the `\r`.
+            for line in [4, 9, first.len() - 1, first.len()] {
+                for window in [1, 7, usize::MAX] {
+                    let limits = MaskLimits {
+                        window,
+                        line,
+                        batch: 2,
+                    };
+                    let streamed = if split == 1 && line == first.len() - 1 && window == 7 {
+                        masked_with(&m, &dir, content.as_bytes(), limits)
+                    } else {
+                        masked_in_memory(&m, content.as_bytes(), limits)
+                    };
+                    assert_eq!(
+                        String::from_utf8_lossy(&streamed),
+                        whole,
+                        "split {split} line {line} window {window}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each piece of one match split over lines is journaled in the same
+    /// batch, however small batches are, so no piece is masked without the
+    /// others.
+    #[test]
+    fn a_split_match_is_journaled_in_one_batch() {
+        let secret = "sk-live-9Qx7Lm2Pw4Rt8Zk";
+        let m = m(&[("KEY", secret)]);
+        let (a, b) = secret.split_at(9);
+        let content = format!("[warn] wrapped {a}\n{b} end\n");
+        let dir = mask_fixture("split-batch");
+        MASK_BATCHES.with(|b| b.borrow_mut().clear());
+        let limits = MaskLimits {
+            window: usize::MAX,
+            line: usize::MAX,
+            batch: 1,
+        };
+        let out = String::from_utf8(masked_with(&m, &dir, content.as_bytes(), limits)).unwrap();
+        assert!(!out.contains(a) && !out.contains(b), "{out}");
+        let batches = MASK_BATCHES.with(|b| b.take());
+        assert_eq!(batches.len(), 1, "{batches:?}");
+        assert_eq!(batches[0].len(), 2, "{batches:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run of continuation bytes that is not UTF-8 counts a byte a step, so
+    /// the cut never scans back further than four bytes a char.
+    #[test]
+    fn back_chars_is_bounded_by_bytes() {
+        let mut bytes = vec![b'a'];
+        bytes.extend(std::iter::repeat_n(0x80, 100_000));
+        let len = bytes.len();
+        assert_eq!(back_chars(&bytes, len, 8), len - 8);
+        assert_eq!(back_chars(&bytes, len, len + 5), 0);
+        let text = "aé€😀b".as_bytes();
+        assert_eq!(back_chars(text, text.len(), 1), text.len() - 1);
+        assert_eq!(back_chars(text, text.len(), 2), text.len() - 5);
+        assert_eq!(back_chars(text, text.len(), 4), 1);
+        assert_eq!(back_chars(text, text.len(), 5), 0);
+        // A cut-off char is one byte a step.
+        let cut = &text[..text.len() - 2];
+        assert_eq!(back_chars(cut, cut.len(), 1), cut.len() - 1);
+    }
+
+    thread_local! {
+        pub(super) static MASK_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static MASK_BATCHES: std::cell::RefCell<Vec<Vec<(u64, u64)>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Memory stays bounded by the window, the longest line and the held
+    /// tail, however long the file is; issue #1437 was a multi-GB
+    /// `daemon.log.1` read whole (and copied, and decoded) until the commit
+    /// limit killed both processes.
+    #[test]
+    fn a_large_log_is_masked_in_bounded_memory() {
+        let secret = "glpat-Zx8Cv7Bn6Mm5Ll4Kk3";
+        let m = m(&[("GL", secret)]);
+        let mut content = String::new();
+        for i in 0..20_000 {
+            content.push_str(&format!(
+                "[2026-11-25 10:00:00] resource collision gitlab://x/{i} owned by a\n"
+            ));
+            if i % 997 == 0 {
+                let (a, b) = secret.split_at(i % secret.len());
+                content.push_str(&format!("{{\"a\":\"{a}\",\"b\":\"{b}\"}}\n"));
+            }
+        }
+        let dir = mask_fixture("bounded");
+        MASK_PEAK.with(|p| p.set(0));
+        let limits = MaskLimits {
+            window: 4_096,
+            line: 1_024,
+            batch: 4,
+        };
+        let out = masked_with(&m, &dir, content.as_bytes(), limits);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(secret));
+        let windows: Vec<&str> = (0..=secret.len() - 6).map(|i| &secret[i..i + 6]).collect();
+        let mut split = 0;
+        for line in text.lines().filter(|l| l.starts_with('{')) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let joined = format!("{}{}", v["a"].as_str().unwrap(), v["b"].as_str().unwrap());
+            assert!(!windows.iter().any(|w| joined.contains(w)), "{line}");
+            split += 1;
+        }
+        assert_eq!(split, 21);
+        let peak = MASK_PEAK.with(std::cell::Cell::get);
+        assert!(peak > 0, "the peak is recorded");
+        assert!(
+            peak < 4_096 + 1_024 + 2 * secret.len(),
+            "held {peak} bytes of a {}-byte file",
+            content.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ below for you, so you never have to edit these by hand.
 | Factory Droid           | `~/.factory/mcp.json`                                                                                                                                                        | JSON (`mcpServers`)                |
 | Crush                   | `$CRUSH_GLOBAL_CONFIG/crush.json`, or `$XDG_CONFIG_HOME/crush/crush.json` (`~/.config/...` by default, Windows too)                                                          | JSON (`mcp`)                       |
 | VS Code                 | `<config>/Code/User/mcp.json`                                                                                                                                                | JSON (`servers`, `type: stdio`)    |
+| VS Code Insiders        | `<config>/Code - Insiders/User/mcp.json`                                                                                                                                     | JSON (`servers`, `type: stdio`)    |
 | Devin Desktop (Cascade) | Shared with Devin Local / CLI                                                                                                                                                | JSON (`mcpServers`)                |
 | Devin Local / CLI       | `%APPDATA%/devin/mcp_config.json` (Windows), `$XDG_CONFIG_HOME/devin/mcp_config.json` (`~/.config/...` by default)                                                           | JSON (`mcpServers`)                |
 | OpenCode                | `$OPENCODE_CONFIG`, or `opencode.json(c)` in `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` (`~/.config/...` by default)                                              | JSON (`mcp`, or 2.x `mcp.servers`) |
@@ -39,6 +40,11 @@ below for you, so you never have to edit these by hand.
 | nanobot (HKUDS)         | `~/.nanobot/config.json`                                                                                                                                                     | JSON (`tools.mcpServers`)          |
 | ZCode                   | `~/.zcode/cli/config.json`                                                                                                                                                   | JSON (`mcp.servers`)               |
 | Command Code            | `~/.commandcode/mcp.json`                                                                                                                                                    | JSON (`mcpServers`)                |
+| WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
+| WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
+| CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
+| AiderDesk               | `~/.aider-desk/mcp-servers.json` (or `AIDER_DESK_HOME_DIR`, `AIDER_DESK_DIR`)                                                                                                | JSON (`mcpServers`)                |
+| Snowflake Cortex Code   | `$SNOWFLAKE_HOME/cortex/mcp.json` (default `~/.snowflake/cortex/mcp.json`)                                                                                                   | JSON (`mcpServers`, `type`)        |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
 | Tabnine CLI             | `~/.tabnine/agent/settings.json`                                                                                                                                             | JSON (`mcpServers`)                |
 | Zed                     | `~/.config/zed/settings.json`                                                                                                                                                | JSON (`context_servers`)           |
@@ -348,6 +354,61 @@ disabled for review. Migration and pasted imports refuse disabled ZCode
 entries. Settings that the import model cannot preserve, such as a working
 directory, custom timeout, protocol version, or OAuth configuration, require
 manual setup. Toolport checks these before importing or migrating a ZCode config.
+
+### WorkBuddy setup
+
+WorkBuddy comes as two separate apps, and Toolport lists each as its own client:
+WorkBuddy (the China build) keeps its MCP servers in `~/.workbuddy/mcp.json`, and
+WorkBuddy AI (the international build) in `~/.workbuddy-ai/mcp.json`, under
+`%USERPROFILE%` on Windows. Each is found only when its own folder exists, and
+each Connect and Disconnect touches only its own file. Connect adds one `toolport`
+entry and keeps your other server definitions and settings; restart the app
+afterward. When the file existed before Connect and has not changed since,
+Disconnect puts it back byte for byte; edits you made in between are kept and
+merged.
+Toolport never creates either folder. Per-project `.workbuddy/mcp.json` files are
+left alone. WorkBuddy is a separate product from CodeBuddy Code, which Toolport
+lists as its own client (see below).
+
+### CodeBuddy Code setup
+
+CodeBuddy Code (the `codebuddy` CLI) keeps its user MCP servers under `mcpServers`
+in `~/.codebuddy/.mcp.json`, under `%USERPROFILE%` on Windows. When that file does
+not exist, CodeBuddy reads `~/.codebuddy/mcp.json` or else `~/.codebuddy.json`, and
+Toolport edits whichever of those you already have instead of starting a second
+file. `CODEBUDDY_CONFIG_DIR` moves all three into the folder it names. CodeBuddy
+Code is found when its folder or one of these files exists.
+
+The file may contain comments and trailing commas. Connect adds one `toolport`
+entry and keeps your comments, other servers and settings, including the
+per-project entries in `~/.codebuddy.json`; restart CodeBuddy afterward. When the
+file has not changed since Connect, Disconnect puts it back byte for byte.
+Project `.mcp.json` files are left alone.
+
+### AiderDesk
+
+AiderDesk stores its user-scoped MCP configuration under `mcpServers` in
+`~/.aider-desk/mcp-servers.json` across all operating systems.
+
+The location can be overridden with environment variables:
+
+- `AIDER_DESK_HOME_DIR`: an absolute path overriding the complete configuration directory.
+- `AIDER_DESK_DIR`: a single directory name relative to the user's home directory.
+
+When connecting, Toolport manages the `toolport` server key inside `mcpServers`
+without modifying unrelated servers.
+
+### Snowflake Cortex Code
+
+Cortex Code CLI and Desktop share a user-level MCP file. On Windows the default
+is `%USERPROFILE%\.snowflake\cortex\mcp.json`. Toolport uses an absolute
+`SNOWFLAKE_HOME` even if the selected directory is missing. It ignores empty or
+relative overrides and falls back to the default path.
+
+Toolport writes explicit `stdio`, `http`, and `sse` types and can read entries
+that omit `type`. Cortex Code can move credentials from `env` and `headers` into
+the OS keychain. File-based imports use the credentials in `mcp.json`.
+[Snowflake MCP configuration and credential storage](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file)
 
 ### Tabnine Agent setup
 

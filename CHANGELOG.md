@@ -6,6 +6,464 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.8] - 2026-12-10
+
+Toolport 2.4.8 adds support for AiderDesk and Snowflake Cortex Code and makes
+the desktop apps, gateway, and command line faster and quieter in the
+background.
+
+### Added
+
+- Support for Snowflake Cortex Code (`cortex-code`), reading and writing the
+  shared CLI and Desktop MCP configuration at `~/.snowflake/cortex/mcp.json`
+  (or `$SNOWFLAKE_HOME/cortex/mcp.json`). (#1483, #1527)
+- Support for AiderDesk (`aiderdesk`), managing its
+  `~/.aider-desk/mcp-servers.json` configuration (or `AIDER_DESK_HOME_DIR` /
+  `AIDER_DESK_DIR`). (#1484, #1521)
+
+### Changed
+
+- Desktop app responsiveness and idle usage: moved blocking desktop commands
+  off the main thread and cut background polling while idle or hidden. On
+  Linux (GTK), unchanged Settings and Clients screens no longer rebuild on
+  background ticks, redraws wait while menus are open, and keyring polling
+  pauses while hidden in the tray. (#1530, #1532)
+- Gateway performance: the HTTP proxy reuses its cached daemon descriptor
+  instead of probing on every request and waits on blocking socket accepts
+  instead of polling, destructive tool checks no longer clone full tool
+  schemas, and reading spilled large results no longer blocks other gateway
+  work. (#1529)
+- Command-line startup and logging: skipped unnecessary retries when no
+  registry file exists yet, capped session-start hook lock waits at 250 ms,
+  and trimmed rotated logs by byte size so large log files stop rewriting on
+  every append. (#1528)
+
+### Thanks
+
+- AiderDesk support came from @raghavendrashivam474 (#1521) and Snowflake
+  Cortex Code support from @stan270 (#1527).
+
+## [2.4.7] - 2026-12-07
+
+Toolport 2.4.7 improves the command line. The scan now finds API keys stored
+in plain text in a project's MCP files and tells you when a newer release is
+out. Each release also includes a standalone Linux gateway. The desktop apps
+get a security update to their JSON parser and no other changes.
+
+### Added
+
+- `toolport` and `toolport scan` now say when a newer Toolport release is
+  available, with how to update this copy. They check at most once a day, only
+  in a terminal and outside CI; set `TOOLPORT_NO_UPDATE_CHECK=1` to turn it off.
+  The gateway, daemon and stdio adapters never check; `toolport_status` repeats
+  the last result the command line saw. The headless guide now leads with the
+  container image and covers how each install stays up to date.
+- Each release now includes a standalone Linux x86_64 gateway,
+  `toolport-gateway-linux-x86_64.tar.gz`, with a `.sha256` checksum, so a
+  headless server can run `toolport-gateway` without Docker or a source build.
+- `toolport scan` now also checks the project's `.mcp.json`, `.cursor/mcp.json`
+  and `.vscode/mcp.json` for credentials stored in plain text, with the same
+  rules as agent configs, and `scan --check` now fails on a plaintext key in one
+  of them. Values are never printed, and `toolport fix` leaves these files alone.
+- The first `toolport scan` in a terminal prints one line asking for a GitHub
+  star. It shows once, contacts nothing, and `TOOLPORT_NO_UPDATE_CHECK=1` turns
+  it off.
+
+### Security
+
+- Updated `serde_json` to 1.0.157, which fixes two advisories published for the
+  JSON parser Toolport uses (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). One let
+  untrusted JSON overflow the stack while it was being parsed.
+
+## [2.4.6] - 2026-12-06
+
+Toolport 2.4.6 is a bug fix and security release. Personal sync no longer
+sends the same change again and again or checks in every few seconds, editing
+a server keeps its credentials in the keychain, and large results are screened
+in full.
+
+### Security
+
+- Large tool results are now screened in full for prompt injection and
+  personal data, not only up to a size limit. Downstream MCP messages that
+  skipped injection screening are screened too. (#1493)
+- Editing a server no longer writes a credential typed into its arguments or
+  URL to the registry file. Both apps save the server and its keychain values
+  together, keep a value when its row is renamed, and ask you to reopen the
+  editor if the credentials changed while it was open. (#1495)
+- Importing or pasting an HTTP or SSE server no longer turns unrelated
+  environment rows into bearer tokens. The import review names the variables
+  it leaves out, and both server editors refuse such rows on remote
+  connections. (#1494)
+- A secret Toolport learns after a server's lists were cached is now hidden in
+  those lists, in folder launches and in `/openapi.json`. (#1497, #1507)
+
+### Added
+
+- Support for VS Code Insiders (`vscode-insiders`), reading and writing its
+  `Code - Insiders/User/mcp.json` configuration. (#1477, #1491)
+- `toolport usage` reads OpenCode history, groups usage by Git repository and
+  shows rolling 5-hour and 7-day totals. `--by-project` lists every project
+  and `--windows` shows per-client activity and the busiest 5-hour block.
+  (#1500)
+- agent-inception is in the server catalog. (#1473)
+
+### Fixed
+
+- Personal sync no longer gets stuck on an edit the server stores in its own
+  form, such as a URL with a trailing slash added or a credential removed. The
+  edit used to stay "waiting to sync", come back as a conflict, and after
+  "Keep mine" be sent again on every sync. Values the server removes stay on
+  this machine. (#1505)
+- An idle personal sync device no longer repeats a full sync every few
+  seconds. It now waits on the sync service for changes like a team member
+  does, publishes local edits as soon as they settle, and repeats the account
+  and activation checks every two minutes instead of on every round. (#1508)
+- Devin Desktop and Devin CLI read the same config file. Connecting both now
+  shares one Toolport entry instead of one overwriting the other's backup, and
+  disconnecting the last one restores the original file. (#1496)
+- A server that failed to connect is no longer retried in the background with
+  no end. Retries stop once nothing has asked for it for five minutes, and the
+  next call starts it at once. (#1469)
+- Toolport no longer tells clients it supports the MCP Skills extension when a
+  connected server declares it. Toolport does not relay skills yet, so those
+  calls ended in "Method not found". (#1472)
+- A connect or save no longer fails with "No such file" when another Toolport
+  process releases its lock at the same moment. (#1503)
+- A tool call that ran out of time no longer passes on a question the server
+  sent after the deadline. (#1499)
+- Toolport no longer hangs on exit when whatever reads its error output has
+  stalled. (#1497)
+- The React app shows the "Managed by your team" note in a team server's
+  actions menu, as the Linux app does. (#1466)
+
+### Thanks
+
+- VS Code Insiders support came from @Ryuto-dev (#1491) and the
+  agent-inception catalog entry from @ethanwiegert (#1473).
+
+## [2.4.5] - 2026-11-29
+
+Toolport 2.4.5 is a bug fix and security release. Shared setups no longer
+carry private details, imports and team servers stay inside what you agreed
+to, and the Linux app now matches the other desktop apps for team servers,
+keyboard shortcuts and bulk actions.
+
+### Upgrade note
+
+- Headless and Docker setups: a server that came from a team or a shared setup
+  no longer receives a secret through `TOOLPORT_SECRET_<KEY>` (or the bare key
+  name). Those values now reach only servers you defined yourself. Give a team
+  or shared server its own stored value instead. See `docs/headless.md`.
+  (#1461)
+
+### Security
+
+- Sharing or exporting a setup no longer includes the sync review snapshot
+  that personal sync keeps for each server, which held the full URL, arguments
+  and environment values. Only the fields a shared setup needs are written.
+  (#1461)
+- Importing a shared setup no longer accepts the sender's choice to pass your
+  environment to the server, or sync and team markers that could stand in for
+  your own consent. The import review now shows the folder a command runs in.
+  (#1461)
+- `toolport hook install` no longer leaves plain copies of agent settings files,
+  which can hold credentials, in `backups/hooks`. Backups now go to the same
+  encrypted store as other client backups, older plain copies are removed, and
+  removing all data cleans up what is left. (#1461)
+- Environment secret overrides reach only servers you defined, not a team or
+  shared server that declares the same key name. (#1461)
+- One downstream server can no longer stall resource reads with a crafted
+  resource template, and the most specific template now owns a resource
+  instead of whichever server listed a broad one first. (#1461)
+- A client limited to some servers no longer shares a resource subscription
+  with a different server, and a scoped client only matches templates of
+  servers it may use. (#1461)
+- The HTTP endpoint returns an error for a request body it could not read,
+  instead of running the tool with no arguments, and starting an HTTP session
+  no longer clears another conversation's approvals and hidden personal data.
+  (#1460)
+- Hidden personal data is now also replaced inside embedded resources, and
+  every URL in a value has its credentials redacted, not only the first. (#1460)
+
+### Fixed
+
+- A tool call no longer times out while you are still answering a server's
+  question or sampling prompt. The wait pauses for your answer, up to two
+  minutes per call. (#1461)
+- Turning skills on or off no longer overwrites a change that another app or
+  Toolport itself saved to the same client config at the same moment. (#1461)
+- Saving works again when the data folder's path contains characters that are
+  not valid UTF-8. (#1460, #1461)
+- Team servers can no longer be edited, duplicated or removed by a team member
+  in either app. Filling in your own values for a team server still works.
+  (#1462)
+- Ctrl+1 to Ctrl+5 now open the sidebar views in the order they are listed,
+  including Skills, in both apps. (#1462)
+- Linux app: Ctrl+F reaches the server search from any page, Disable all asks
+  first when more than three servers are on, and both bulk actions wait while
+  a search hides some servers. (#1462)
+- Linux app: the approval countdown shows its last second, and closing the
+  window no longer runs a pending file change. (#1460)
+- Approving a request just as its time runs out is no longer reported as
+  recorded while the call was denied, and the buttons turn off once a request
+  has expired. (#1460)
+- Personal sync no longer uploads the server list on every sync when the order
+  comes back different. `toolport-gateway --http` refuses a port number that
+  is out of range instead of using 8765. A search exclusion such as "not"
+  inside a phrase is found again. (#1460)
+
+### Thanks
+
+- CodeBuddy Code support, which shipped in 2.4.4, came from @wsj040303.
+  (#1452, #1453)
+
+## [2.4.4] - 2026-11-28
+
+Toolport 2.4.4 moves client config backups into a local encrypted vault so
+Windows Credential Manager can no longer fill up, turns Code mode on by
+default, adds CodeBuddy Code support, and hardens config writes, OAuth
+refresh, and credential import.
+
+### Added
+
+- CodeBuddy Code is a supported client. Toolport finds it, connects it through
+  `~/.codebuddy/.mcp.json` (or the older `~/.codebuddy/mcp.json` or
+  `~/.codebuddy.json` you already have, and `CODEBUDDY_CONFIG_DIR`), keeps the
+  file's comments, cleans up older candidate files after a switch, and imports
+  the servers already set up there. (#1451, #1453)
+
+### Changed
+
+- Code mode is now on by default for new installs, existing 2.0-2.4.3 desktop
+  installs (preserving explicit 1.x opt-outs and any opt-out in Settings), and
+  headless registries that omit `codeMode`. Headless and shared HTTP operators
+  who want Code mode off can set `"codeMode": false` in the registry. (#1454)
+
+### Fixed
+
+- Client config backups now live in a local XChaCha20-Poly1305 encrypted vault
+  wrapped by Windows DPAPI (0 Credential Manager slots) or a single OS keychain
+  key on Linux and macOS, while existing v1 keychain backups stay readable and
+  restorable. Windows also reclaims orphaned Toolport backup entries when the
+  store is full, stops no-op backup rewrites, and avoids blocking Connect on an
+  orphaned backup envelope. (#1450, #1455)
+- Values shorter than 4 characters (such as `PYTHONUTF8=1`) no longer scrub
+  every digit from logs and tool output, while backups still redact them
+  exactly. (#1455)
+- Importing servers no longer vaults plain switch values like
+  `NODE_TLS_REJECT_UNAUTHORIZED=0`, `TOKENIZERS_PARALLELISM=false`, or
+  `AUTH_ENABLED=true`, while keeping suffixed credentials vaulted. (#1456)
+- Windows client config writes now retry transient sharing violations safely,
+  restore displaced files on partial failure, and detach the shared daemon from
+  the starting console and job. (#1456)
+- OAuth refreshes that finish after Sign out, Sign in, or a pasted token are
+  discarded instead of overwriting the newer sign-in, numeric string
+  `expires_in` values are accepted, and OAuth HTTP responses are bounded to
+  1 MiB. (#1456)
+- Disconnect now reads oversized configs such as `~/.claude.json` up to
+  512 MiB (including rollback), `toolport up` appends rule files atomically
+  without overwriting unreadable ones, team rules reject malformed START/END
+  markers, GTK saves new servers with launch inputs in one step, and both
+  shells confirm deleting an access set with what still uses it. (#1456)
+
+## [2.4.3] - 2026-11-26
+
+Toolport 2.4.3 fixes client backups breaking gnome-keyring's unencrypted
+keyring on Linux. Update and start Toolport before you next log out or reboot.
+
+### Fixed
+
+- Since 2.3.6, on Linux, Toolport stored client config backups raw in the
+  keyring. On gnome-keyring's unencrypted keyring (the Omarchy default) this
+  breaks the keyring at the next login, and every app loses its saved logins.
+  Update and start Toolport before you next log out or reboot. (#1445)
+- Toolport now repairs its own keyring entries at startup, so the keyring loads
+  again at the next login. It never touches other apps' entries. (#1445)
+- Credentials with backslashes, line breaks or leading or trailing spaces are now
+  stored encoded, so they read back exactly. A gateway from an older version
+  that is still running reads them wrongly until it restarts, so restart your
+  MCP clients after updating. Downgrading below 2.4.3 is not supported for those
+  values. (#1445)
+- If your keyring was already rejected at login, Toolport can't recover it
+  automatically. Follow the
+  [manual recovery steps](https://github.com/btsouth/toolport/blob/main/docs/troubleshooting.md#linux-every-app-signed-out-after-a-login-and-create-a-new-keyring)
+  or [open an issue](https://github.com/btsouth/toolport/issues).
+
+## [2.4.2] - 2026-11-26
+
+Toolport 2.4.2 adds a per-server option to prefer the modern MCP handshake on
+dual-era servers, stops daemon log scrubbing and log growth from exhausting
+memory on Windows, and preserves negotiated legacy HTTP protocol versions.
+
+### Added
+
+- Per-server `preferModern` option (available in the React and native GTK
+  server editors) that probes `server/discover` before legacy `initialize` on
+  dual-era MCP servers, unlocking MCP Tasks and `_meta` relay while falling
+  back cleanly to legacy `initialize` when unsupported. (#1442)
+
+### Fixed
+
+- Streamed in-place secret redaction, bounded tail reads of `daemon.log`, live
+  log rotation, and deduplicated refresh/collision storms so runaway logs
+  cannot exhaust gateway memory or crash `conduit.exe`. (#1441)
+- Preserved the negotiated legacy MCP protocol version header on downstream
+  streamable HTTP requests and sanitized imported HTTP headers. (#1440)
+
+## [2.4.1] - 2026-11-25
+
+Toolport 2.4.1 adds a shell output command breakdown to `toolport usage` and
+`toolport report`, discovers nested Claude Code workflow subagent transcripts,
+and fixes a UTF-8 slicing crash in image sizing.
+
+### Added
+
+- `toolport usage` and `toolport report` now include a `Shell output` section
+  showing where bash residency came from by command category (`File reads &
+search`, `Git & GitHub`, `Scripts & data tools`, `Tests & verification`,
+  `Builds, lint & typecheck`, `Network & packages`, and `Other commands`),
+  with tokens added, call counts, path-free allowlisted top commands, and a
+  tailored recommendation for the largest shell contributor. (#1433)
+- `skills/toolport/SKILL.md` for installing the Toolport skill via
+  `npx skills add btsouth/toolport`, plus automatic OIDC npm publishing on
+  release tags. (#1432)
+
+### Fixed
+
+- `toolport usage` now walks deeper under Claude Code `projects/` so nested
+  workflow subagents (`subagents/workflows/<wf>/agent-*.jsonl`) are included
+  while skipping workflow `journal.jsonl` files, attributes continued output
+  from Codex `wait`/`write_stdin` and Claude `BashOutput` back to the
+  originating command, and avoids panicking on malformed non-ASCII image data.
+  (#1433)
+
+## [2.4.0] - 2026-11-24
+
+Toolport 2.4.0 adds the standalone `toolport` CLI (`@toolport/cli`), compact
+result previews with structured queries in the gateway, and Code mode discovery
+across the gateway and both desktop apps.
+
+If you are on Toolport 1.24.x, this is also your update to Toolport 2. Read the
+[upgrade guide](https://github.com/btsouth/toolport/blob/main/docs/migration.md)
+before updating.
+
+### Added
+
+- Standalone `toolport` CLI (`@toolport/cli` on npm, and directly from
+  `/usr/bin/toolport` on Linux GTK packages) with `scan`, `usage`, `fix`,
+  `init`, `up`, `export`, `import`, `hook`, and static HTML `report`. Check
+  agents for plaintext secrets, config drift, and skill issues, profile local
+  token and cache behavior offline across Claude Code, Codex, OpenCode, and
+  `audit.jsonl`, and bootstrap repos from a secret-free `toolport.toml`. (#1428)
+- Code mode discovery (`code-mode`, "Code mode · scripts" in both desktop apps)
+  exposes `toolport_run_script` alongside `toolport_search_tools` and
+  `toolport_fetch_result`, with `toolport.describe(name)` inside scripts so
+  agents can batch multi-call workflows in a single script instead of pulling
+  every intermediate payload into context. (#1428)
+- Compact result shaping and structured queries on `toolport_fetch_result`
+  (`path`, `where`, `fields`, `grep`, `sort`, `limit`, `skip`), lossless JSON
+  whitespace minification, and suppressed no-op `tools/list_changed`
+  notifications for unchanged Lazy and Code mode catalogs to keep prompt caches
+  warm. (#1428)
+- T3 Code's OpenCode, Grok and Pi instances with their own home now get a row on
+  the Clients page once the home exists, and connect like any other client. The
+  T3 Code card no longer asks you to add them by hand, Connect all includes them,
+  and Activity shows "OpenCode via T3 Code". Settings Pi saves in Toolport's
+  entry are kept when Toolport rewrites it, and Disconnect takes them out with
+  the entry, for Pi's usual config too. (#1426)
+- T3 Code's Antigravity instances get a row too, for the `mcp_config.json` in the
+  private profile T3 Code gives each one. Toolport changes nothing else there.
+  The `disabled` switch Antigravity saves in Toolport's entry is kept across
+  rewrites and removed on Disconnect, for Antigravity's usual config too. (#1412)
+
+### Changed
+
+- Client imports now match existing Toolport servers by connection rather than
+  only by name, show where imported servers land, list servers to review, and
+  keep setup import, export, and share consistent in both desktop apps. (#1383,
+  #1384, #1387)
+- The connect review list now grows with the window and scrolls only the list.
+  (#1413)
+
+### Fixed
+
+- On Linux, a T3 Code OpenCode instance, or any client run with its own
+  `XDG_CONFIG_HOME`, no longer starts Toolport with an empty server list. Rows
+  that are not a client's main config now name Toolport's data folder in their
+  entry when you connect them. Rows you connected before get it the next time
+  Toolport rewrites their entry (for example after an update moves the gateway);
+  disconnect and connect one again to add it now. A data
+  folder you set in such an entry yourself stays as you set it. (#1409)
+- Updated `url` and `cookie` dependencies for RustSec advisories. (#1427)
+
+## [2.3.8] - 2026-11-19
+
+Toolport 2.3.8 stops asking you to review tool changes when Safety is Off,
+supports WorkBuddy and WorkBuddy AI, and no longer drops Activity records while
+another Toolport process holds the log.
+
+If you are on Toolport 1.24.x, this is also your update to Toolport 2. Read the
+[upgrade guide](https://github.com/btsouth/toolport/blob/main/docs/migration.md)
+before updating.
+
+### Changed
+
+- With Safety set to Off, Activity no longer asks you to review or accept tool
+  changes that nothing blocks. They go into a folded list of tool change records,
+  and Activity says "Safety is Off. Toolport records tool changes but does not
+  block them." Tools that are still held, blocked or waiting for their new
+  definition keep their cards. Nothing is dismissed, so switching back to Ask
+  shows the same cards as before. (#1416, #1419)
+- The Connect flow, Servers and Activity now use the same wording, controls and
+  layout in the desktop app and the GTK app. (#1375, #1379, #1382, #1407)
+- Run on a server's Tools tab now waits for a server that has to start first and
+  shows "Starting" while it does. Cancel stops the call in the gateway instead of
+  only stopping the wait. (#1374)
+
+### Added
+
+- WorkBuddy and WorkBuddy AI are supported clients. Toolport finds each one,
+  connects it through its own `mcp.json` (`~/.workbuddy` or `~/.workbuddy-ai`),
+  and imports the servers already set up there. Thanks @XuChen-AI for asking for
+  it in #1414. (#1418)
+
+### Fixed
+
+- Audit, savings and gateway log records are no longer dropped when another
+  Toolport process holds the log's lock for a while, for example while it
+  rotates the log on a slow disk. (#1422)
+- On Linux, saving a value while the keyring is locked asks you to unlock it
+  once, not twice. (#1402)
+- Add server in the desktop app saves the server and all its values in one step.
+  A locked keychain asks once, and if a save fails nothing is saved and the
+  dialog stays open with what you typed. (#1403)
+- Adding a remote server with a pasted Authorization value no longer fails in
+  the desktop app, and the value is kept as the server's bearer token in both
+  apps. In GTK, pasted values offer the same choices as in the desktop app.
+  (#1373)
+- In GTK, a catalog server or a Duplicate keeps its launch inputs when a pasted
+  config fills its values and leaves the command alone. (#1404)
+- The GTK credential dialogs stay open after a save or removal and show the
+  result there, and Remove token and Remove client credentials ask first. (#1372)
+- Connect all no longer stops with "Servers changed during setup. Review again."
+  right after you unlock the keychain. (#1411)
+- When a client config cannot be read or written, the error now names the file,
+  for example `~/.cursor/mcp.json: Permission denied (os error 13)`. (#1362)
+- Remove Toolport data no longer leaves the secret cleanup's marker and lock
+  files behind. (#1399)
+- A request a server sends to your client (sampling, elicitation or roots) keeps
+  its id even when the id matches a stored secret, so the client's answer gets
+  back to the server. (#1361)
+- After changing Safety from Strict to Ask in the desktop app, a server's Tools
+  panel no longer says a destructive tool is hidden. (#1419)
+- A tool's switch is named after the tool instead of reading "Enable" while the
+  tool is on. Review cards no longer look cut off at the dialog edges. A failed
+  save or a refused paste in Add server shows above the dialog buttons instead of
+  in a toast that covered them. In GTK, a client's access label uses the room it
+  has instead of ending in "..." in a wide window. (#1417)
+- GTK no longer keeps closed Add and Edit server windows in memory. (#1377)
+
 ## [2.3.7] - 2026-11-16
 
 Toolport 2.3.7 keeps your stored secrets out of logs and messages, protects the

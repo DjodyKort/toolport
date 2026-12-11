@@ -35,6 +35,7 @@ pub(super) enum Provider {
     Kiro,
     Grok,
     Pi,
+    Antigravity,
 }
 
 impl Provider {
@@ -47,6 +48,7 @@ impl Provider {
             "kiro" => Self::Kiro,
             "grok" => Self::Grok,
             "pi" => Self::Pi,
+            "antigravity" => Self::Antigravity,
             _ => return None,
         })
     }
@@ -61,6 +63,7 @@ impl Provider {
             Self::Kiro => "kiro",
             Self::Grok => "grok",
             Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -74,6 +77,7 @@ impl Provider {
             Self::Kiro => "Kiro",
             Self::Grok => "Grok",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -106,9 +110,6 @@ pub struct T3CodeUse {
 pub enum T3CodeGap {
     /// Toolport has no client for this provider yet.
     Unsupported,
-    /// T3 Code runs this provider with a private settings folder of its own (Antigravity's
-    /// `GEMINI_HOME` under T3 Code's data folder), which Toolport does not manage.
-    PrivateHome,
     /// T3 Code's settings file could not be read, so no instance is known. The entry's
     /// display name is the file, with `~` for home.
     Unreadable,
@@ -128,15 +129,9 @@ pub enum T3CodeGap {
     /// This instance's home folder, or the config file in it, is a link or not a plain
     /// folder or file, so Toolport does not make it a row it could write to.
     LinkedHome,
-    /// This instance's home folder does not exist yet.
+    /// This instance's home folder does not exist yet. For OpenCode, the `opencode`
+    /// folder inside its `XDG_CONFIG_HOME`.
     MissingHome,
-    /// A Grok or Pi instance's home folder, existing or not yet, that no Clients row
-    /// covers. Toolport makes rows only for Claude Code and Codex homes, so this one has
-    /// to be added by hand as a client location.
-    UnlistedHome,
-    /// [`T3CodeGap::UnlistedHome`] for OpenCode, whose home is its `XDG_CONFIG_HOME`: the
-    /// location added by hand is the `opencode` folder inside it.
-    UnlistedOpenCodeHome,
 }
 
 /// A T3 Code instance Toolport cannot connect, shown on the T3 Code card.
@@ -155,7 +150,6 @@ pub struct T3CodeOther {
 /// (`PROVIDER_DISPLAY_NAMES`) and whether the driver is on before it is configured.
 fn other_driver(driver: &str) -> Option<(&'static str, T3CodeGap, bool)> {
     Some(match driver {
-        "antigravity" => ("Antigravity", T3CodeGap::PrivateHome, false),
         "fx" => ("fx", T3CodeGap::Unsupported, false),
         "muse" => ("Muse Code", T3CodeGap::Unsupported, false),
         "acpRegistry" => ("ACP Registry", T3CodeGap::Unsupported, true),
@@ -187,7 +181,11 @@ pub(super) struct Outside {
 
 /// T3 Code's data folder: `T3CODE_HOME` (with `~` expanded) or `<home>/.t3`.
 pub(super) fn data_dir() -> Option<PathBuf> {
-    let home = home()?;
+    data_dir_for(&home()?)
+}
+
+/// [`data_dir`] for a given home folder.
+fn data_dir_for(home: &Path) -> Option<PathBuf> {
     match client_path_env("T3CODE_HOME") {
         Some(raw) => {
             let raw = raw.to_string_lossy().trim().to_string();
@@ -196,7 +194,7 @@ pub(super) fn data_dir() -> Option<PathBuf> {
             }
             // T3 Code resolves a relative value against its own working directory, which
             // Toolport cannot know. No guess: such a folder is not read.
-            expand(&raw, &home).filter(|path| path.is_absolute())
+            expand(&raw, home).filter(|path| path.is_absolute())
         }
         None => Some(home.join(".t3")),
     }
@@ -1027,6 +1025,12 @@ fn instance_of(
             .map(|dir| dir.join("mcp.json")),
         // T3 Code's Cursor and Kiro use the user's own default MCP config.
         Provider::Cursor | Provider::Kiro => None,
+        // T3 Code gives each Antigravity instance a private profile named by the SHA-256
+        // of its id (`antigravityAuthSupport.ts`), and `agy acp --gemini-dir` reads its
+        // MCP servers from `config/mcp_config.json` there. That file is the only one
+        // Toolport touches: T3 Code manages the rest of the profile, such as its
+        // `settings.json` and the `config/skills` link.
+        Provider::Antigravity => antigravity_config_path(home, id),
     };
     // Checked by its text alone, before anything touches the file system: a network or
     // device path, `..`, or a folder outside the user's home is never opened, resolved or
@@ -1156,12 +1160,9 @@ fn outside_covered(outside: &[Outside]) -> Vec<usize> {
         .collect()
 }
 
-/// Instances with a home of their own that no Clients row covers, with why. For Claude
-/// Code and Codex: the folder does not exist yet, or it or its config file is a link or
-/// not a plain folder or file ([`walk_below_home`]). For the other providers (OpenCode,
-/// Grok, Pi), whose homes never become rows by themselves: a link or not plain as for
-/// Claude Code and Codex, and otherwise, existing or not, a home to add by hand. A home
-/// the page lists anyway (a client's main config, a profile, a launcher or a saved
+/// Instances with a home of their own that no Clients row covers, with why: the folder
+/// does not exist yet, or it or its config file is a link or not a plain folder or file
+/// ([`walk_below_home`]). A home the page lists anyway (a client's main config, a profile, a launcher or a saved
 /// location) is not one. Only homes that passed [`lexically_inside`] get here. A home that
 /// passed the walk is compared with the listed rows by where it resolves to; one that did
 /// not is compared by its text only, so nothing it names is followed.
@@ -1177,24 +1178,13 @@ fn home_gaps(instances: &[Instance]) -> Vec<T3CodeOther> {
         .filter_map(|instance| {
             let path = instance.config_path.as_deref()?;
             let walk = walk_below_home(path, &home);
-            let gap = if matches!(instance.provider, Provider::ClaudeCode | Provider::Codex) {
-                match walk {
-                    HomeWalk::Plain => return None,
-                    HomeWalk::Missing => T3CodeGap::MissingHome,
-                    HomeWalk::Link | HomeWalk::NotPlain => T3CodeGap::LinkedHome,
-                }
-            } else {
-                // These homes only label rows that already exist, so one with no row is
-                // listed whether its folder exists or not.
-                match walk {
-                    HomeWalk::Plain | HomeWalk::Missing
-                        if instance.provider == Provider::OpenCode =>
-                    {
-                        T3CodeGap::UnlistedOpenCodeHome
-                    }
-                    HomeWalk::Plain | HomeWalk::Missing => T3CodeGap::UnlistedHome,
-                    HomeWalk::Link | HomeWalk::NotPlain => T3CodeGap::LinkedHome,
-                }
+            let gap = match walk {
+                // OpenCode reads `opencode.jsonc` when only that exists: a link there
+                // makes no row either.
+                HomeWalk::Plain if !opencode_jsonc_is_plain(path) => T3CodeGap::LinkedHome,
+                HomeWalk::Plain => return None,
+                HomeWalk::Missing => T3CodeGap::MissingHome,
+                HomeWalk::Link | HomeWalk::NotPlain => T3CodeGap::LinkedHome,
             };
             // The same text below the resolved home, for rows listed by resolved path.
             let below: PathBuf = path.components().skip(home.components().count()).collect();
@@ -1234,6 +1224,43 @@ fn home_gaps(instances: &[Instance]) -> Vec<T3CodeOther> {
         .collect()
 }
 
+/// The `opencode.jsonc` beside an OpenCode `opencode.json`, which a location added by
+/// hand may name instead when only that file exists.
+fn jsonc_twin(config: &Path) -> Option<PathBuf> {
+    config
+        .file_name()
+        .is_some_and(|name| name == "opencode.json")
+        .then(|| config.with_extension("jsonc"))
+}
+
+/// For an OpenCode `opencode.json` path, whether the `opencode.jsonc` beside it is absent
+/// or a plain file reached without a link, since OpenCode reads that one when only it
+/// exists. Any other path passes.
+pub(super) fn opencode_jsonc_is_plain(config: &Path) -> bool {
+    let Some(twin) = jsonc_twin(config) else {
+        return true;
+    };
+    home().is_some_and(|home| {
+        walk_below_home(&twin, &home) == HomeWalk::Plain
+            || std::fs::canonicalize(&home)
+                .ok()
+                .is_some_and(|root| walk_below_home(&twin, &root) == HomeWalk::Plain)
+    })
+}
+
+/// The `mcp_config.json` in the private profile T3 Code gives the Antigravity instance
+/// `id`: `<T3 Code data>/userdata/providers/antigravity/<sha256 of id>/config/`.
+pub(super) fn antigravity_config_path(home: &Path, id: &str) -> Option<PathBuf> {
+    let path = data_dir_for(home)?
+        .join("userdata")
+        .join("providers")
+        .join("antigravity")
+        .join(crate::registry::sha256_hex(id))
+        .join("config")
+        .join("mcp_config.json");
+    Some(path)
+}
+
 fn default_config_path(provider: Provider) -> Option<PathBuf> {
     match provider {
         // With no homePath and no CLAUDE_CONFIG_DIR or CODEX_HOME in the instance
@@ -1246,6 +1273,8 @@ fn default_config_path(provider: Provider) -> Option<PathBuf> {
         Provider::Kiro => client_config_path("kiro"),
         Provider::Grok => client_config_path("grok"),
         Provider::Pi => client_config_path("pi"),
+        // Never the user's own Antigravity config: an instance always has its profile.
+        Provider::Antigravity => None,
     }
 }
 
@@ -1260,8 +1289,10 @@ pub(super) fn is_location_id(id: &str) -> bool {
     id.split_once('@')
         .and_then(|(kind, key)| Some((kind, key.strip_prefix("t3-")?)))
         .is_some_and(|(kind, hash)| {
-            matches!(kind, "claude-code" | "codex" | "opencode" | "grok" | "pi")
-                && hash.len() == 16
+            matches!(
+                kind,
+                "claude-code" | "codex" | "opencode" | "grok" | "pi" | "antigravity"
+            ) && hash.len() == 16
                 && hash
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1279,20 +1310,16 @@ pub(super) fn path_is_safe(config: &Path) -> bool {
         .is_some_and(|root| walk_below_home(config, &root) == HomeWalk::Plain)
 }
 
-/// Locations for T3 Code's Claude Code and Codex homes that are not a client's main
-/// config and that `known` does not already list. Homes whose folder does not exist yet
-/// are left out until it does; [`other_instances`] lists them, and the other homes left
-/// out, on the card.
+/// Locations for T3 Code's provider homes (Claude Code, Codex, OpenCode, Grok and Pi)
+/// that are not a client's main config and that `known` does not already list. Homes
+/// whose folder does not exist yet are left out until it does; [`other_instances`] lists
+/// them, and the other homes left out, on the card.
 pub(super) fn automatic(known: &[locations::ClientLocation]) -> Vec<locations::ClientLocation> {
     let mut rows: Vec<locations::ClientLocation> = Vec::new();
-    // Only Claude Code and Codex homes become rows; other providers' homes only label
-    // rows that already exist.
+    // Cursor and Kiro instances use the user's own config, which has its own row.
     let homes: Vec<Instance> = instances()
         .into_iter()
-        .filter(|instance| {
-            matches!(instance.provider, Provider::ClaudeCode | Provider::Codex)
-                && instance.config_path.is_some()
-        })
+        .filter(|instance| instance.config_path.is_some())
         .collect();
     if homes.is_empty() {
         return rows;
@@ -1310,12 +1337,12 @@ pub(super) fn automatic(known: &[locations::ClientLocation]) -> Vec<locations::C
         if main
             .as_ref()
             .is_some_and(|main| locations::same_path(main, &config_path))
-            || known
-                .iter()
-                .chain(&saved)
-                .chain(rows.iter())
-                .any(|row| row_has_path(row, &config_path))
+            || known.iter().chain(&saved).chain(rows.iter()).any(|row| {
+                row_has_path(row, &config_path)
+                    || jsonc_twin(&config_path).is_some_and(|twin| row_has_path(row, &twin))
+            })
             || !path_is_safe(&config_path)
+            || !opencode_jsonc_is_plain(&config_path)
         {
             continue;
         }
@@ -1489,6 +1516,12 @@ pub(super) fn annotate_with(clients: &mut [DetectedClient], instances: &[Instanc
     }
 }
 
+#[cfg(test)]
+#[path = "t3code_antigravity_tests.rs"]
+mod antigravity_tests;
+#[cfg(test)]
+#[path = "t3code_homes_tests.rs"]
+mod homes_tests;
 #[cfg(test)]
 #[path = "t3code_tests.rs"]
 mod tests;

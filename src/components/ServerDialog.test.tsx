@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { ProbeResult, Registry, ServerEntry } from "@/lib/types";
 
 const api = vi.hoisted(() => ({
-  addServer: vi.fn(),
+  addServerWithRows: vi.fn(),
   addSnippetServers: vi.fn(),
   setServerEnabled: vi.fn(),
   parseServerSnippet: vi.fn(),
@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
 const toast = vi.hoisted(() => ({
   success: vi.fn(),
   warning: vi.fn(),
+  error: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => api);
@@ -51,6 +52,10 @@ const failure: ProbeResult = {
   authRequired: false,
 };
 
+function rowsResult(registry: Registry, declaredWithoutValue: string[] = []) {
+  return { registry, declaredWithoutValue };
+}
+
 function savedRegistry(id: string): Registry {
   return {
     version: 1,
@@ -80,10 +85,701 @@ async function fillServer(user: ReturnType<typeof userEvent.setup>, command: str
   await user.type(screen.getByLabelText("Command"), command);
 }
 
+// A refused paste or failed save: one danger callout in the footer, over no
+// button, and no toast.
+async function expectFooterError(text: string) {
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(text));
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toBe(text);
+  expect(alert.closest('[data-slot="dialog-footer"]')).not.toBeNull();
+  expect(alert).toHaveClass("toolport-alert", "border-destructive");
+  expect(toastError).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+}
+
 describe("ServerDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.setServerEnabled.mockResolvedValue(savedRegistry("demo"));
+  });
+
+  it("blocks saving and testing a local credential after switching to a remote server", async () => {
+    const user = userEvent.setup();
+    render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={savedRegistry("demo").servers[0]}
+        onSaved={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "http (remote)" }));
+    await user.type(screen.getByLabelText("URL"), "https://example.com/mcp");
+    expect(screen.getByText(/Toolport would send KEY_A/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    const keyName = screen.getByDisplayValue("KEY_A");
+    await user.type(keyName, "_RENAMED");
+    expect(screen.getByText(/Toolport would send KEY_A_RENAMED/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    await user.clear(keyName);
+    await user.type(keyName, "KEY_A");
+    for (const key of ["KEY_A", "KEY_B", "KEY_C"]) {
+      expect(screen.getByText(new RegExp(`Toolport would send ${key}`))).toBeVisible();
+      await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
+    }
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+  });
+
+  it("sends an edited remote bearer with the edit and keeps it typed when the save fails", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "sse",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [
+        { key: "Authorization", value: null, secret: true },
+        { key: "LEGACY_TOKEN", value: null, secret: true },
+      ],
+    };
+    api.updateServer.mockRejectedValueOnce("Keychain unavailable");
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const token = screen.getAllByPlaceholderText("•••• (saved)")[0];
+    await user.type(token, "Bearer synthetic-new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await expectFooterError("Couldn't save demo: Keychain unavailable");
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [
+          { key: "Authorization", value: "Bearer synthetic-new", secret: true },
+          { key: "LEGACY_TOKEN", value: null, secret: true },
+        ],
+      }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(token).toHaveValue("Bearer synthetic-new");
+  });
+
+  it("labels a saved bearer and saves its removal without the row", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [{ key: "__http_auth__", value: null, secret: true }],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    const name = screen.getByPlaceholderText("ENV_NAME");
+    expect(name).toHaveValue("Bearer token");
+    expect(name).toHaveAttribute("readonly");
+    expect(name).not.toHaveClass("font-mono");
+    expect(screen.queryByDisplayValue("__http_auth__")).toBeNull();
+    expect(screen.getByLabelText("Keep Bearer token in keychain")).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Remove variable" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.updateServer).toHaveBeenCalledTimes(1);
+    expect(api.updateServer.mock.calls[0][0].env).toEqual([]);
+    expect(api.updateServer.mock.calls[0][1].storedRows).toEqual([]);
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("leaves a typed bearer slot name editable", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Bearer token" }));
+    const name = screen.getByPlaceholderText("ENV_NAME");
+    await user.clear(name);
+    await user.type(name, "__http_auth__");
+    expect(name).toHaveValue("__http_auth__");
+    expect(name).not.toHaveAttribute("readonly");
+  });
+
+  it("adds a new bearer to a remote edit without calling setSecret after saving", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    await user.click(screen.getByRole("button", { name: "Bearer token" }));
+    await user.type(screen.getByPlaceholderText("value"), "Bearer synthetic-new");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", value: "Bearer synthetic-new", secret: true }],
+      }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("accepts the declared names of header credentials when duplicating a remote server", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      headerKeys: [{ key: "X-Custom" }, { key: "X-Api-Key", env: "HEADER_TOKEN" }],
+      env: [
+        { key: "X-Custom", secret: true, value: null },
+        { key: "HEADER_TOKEN", secret: true, value: null },
+        { key: "UNDECLARED_TOKEN", secret: true, value: null },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.addServerWithRows.mockResolvedValueOnce(rowsResult(registry));
+    render(<ServerDialog autoOpen initial={initial} onSaved={onSaved} />);
+    const add = screen.getByRole("button", { name: "Add" });
+    expect(add).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Toolport would send UNDECLARED_TOKEN/,
+    );
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[2]);
+    const values = screen.getAllByPlaceholderText("•••• (saved)");
+    const keys = screen.getAllByPlaceholderText("ENV_NAME");
+    expect(keys[0]).toBeEnabled();
+    expect(keys[0]).not.toHaveAttribute("readonly");
+    expect(keys[0]).not.toHaveAttribute("title");
+    await user.type(values[0], "synthetic-header");
+    await user.type(values[1], "synthetic-alias");
+    expect(screen.getByRole("button", { name: "Add" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.addServerWithRows).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headerKeys: initial.headerKeys,
+        env: [
+          { key: "X-Custom", secret: true, value: "synthetic-header" },
+          { key: "HEADER_TOKEN", secret: true, value: "synthetic-alias" },
+        ],
+      }),
+    );
+  });
+
+  it("keeps legacy remote rows while refusing a plain row made into a bearer candidate", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [
+        { key: "LEGACY", value: null, secret: true },
+        {
+          key: "REFERENCE",
+          value: null,
+          secret: true,
+          source: { ref: "op://Private/Service/token" },
+        },
+        { key: "REGION", value: "eu", secret: false },
+      ],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    const keys = screen.getAllByPlaceholderText("ENV_NAME");
+    expect(keys[0]).not.toHaveAttribute("readonly");
+    await user.clear(keys[0]);
+    await user.type(keys[0], "RENAMED_LEGACY");
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Toolport would send RENAMED_LEGACY/,
+    );
+    await user.clear(keys[0]);
+    await user.type(keys[0], "LEGACY");
+    expect(save).toBeEnabled();
+    const region = screen.getByRole("checkbox", { name: "Keep REGION in keychain" });
+    await user.click(region);
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Toolport would send REGION/);
+    await user.click(region);
+    expect(save).toBeEnabled();
+  });
+
+  it("masks a plain Authorization row only when the transport is remote", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "Authorization", value: "synthetic", secret: false }],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const value = screen.getByPlaceholderText("value");
+    expect(value).toHaveAttribute("type", "text");
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "http (remote)" }));
+    expect(value).toHaveAttribute("type", "password");
+    expect(value).toHaveValue("synthetic");
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "stdio (local command)" }));
+    expect(value).toHaveAttribute("type", "text");
+  });
+
+  it("submits typed and retained credentials together in a local edit", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [
+        { key: "TYPED", value: null, secret: true },
+        { key: "EMPTY", value: null, secret: true },
+        { key: "REGION", value: "eu", secret: false },
+        {
+          key: "REFERENCE",
+          value: null,
+          secret: true,
+          source: { ref: "op://Private/Service/token" },
+        },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    await user.type(screen.getAllByPlaceholderText("•••• (saved)")[0], "synthetic");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onSaved).toHaveBeenCalledWith(registry);
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ ...initial.env[0], value: "synthetic" }, ...initial.env.slice(1)],
+      }),
+      expect.objectContaining({
+        storedRows: [
+          ["TYPED", "TYPED"],
+          ["EMPTY", "EMPTY"],
+          ["REFERENCE", "REFERENCE"],
+        ],
+      }),
+    );
+  });
+
+  it("defaults a named pasted bearer to the keychain even when marked plain", async () => {
+    const user = userEvent.setup();
+    api.parseServerSnippet.mockResolvedValueOnce([
+      {
+        name: "remote",
+        transport: "http",
+        command: null,
+        args: [],
+        url: "https://example.com/mcp",
+        bearerEnv: "NAMED_BEARER",
+        env: [{ key: "NAMED_BEARER", value: "synthetic", secret: false }],
+      },
+      {
+        name: "local",
+        transport: "stdio",
+        command: "npx",
+        args: [],
+        url: null,
+        env: [{ key: "REGION", value: "eu", secret: false }],
+      },
+    ]);
+    render(<ServerDialog autoOpen onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    await user.type(screen.getByPlaceholderText(/Paste a config snippet/i), "pasted");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    expect(
+      await screen.findByRole("checkbox", { name: /Keep NAMED_BEARER in keychain/ }),
+    ).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: /Keep REGION in keychain/ }),
+    ).not.toBeChecked();
+  });
+
+  it("saves a stdio Authorization secret under its original name", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [{ key: "Authorization", secret: true, value: null }],
+    };
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    await user.type(
+      screen.getByPlaceholderText("•••• (saved)"),
+      "synthetic-local-secret",
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", secret: true, value: "synthetic-local-secret" }],
+      }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
+    );
+  });
+
+  it("blocks an empty credential name and a blank plain replacement", async () => {
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "TOKEN", secret: true, value: null }],
+    };
+    const user = userEvent.setup();
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const key = screen.getByDisplayValue("TOKEN");
+    await user.clear(key);
+    expect(screen.getByText("Give this variable a name, or remove it.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.type(key, "RENAMED");
+    await user.click(screen.getByRole("checkbox", { name: "Keep RENAMED in keychain" }));
+    expect(screen.getByText("Enter a value, or leave it in the keychain.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+  });
+
+  it("submits row identities and the credential generation from when the editor opened", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [
+        { key: "TOKEN", secret: true, value: null },
+        { key: "REMOVE", secret: true, value: null },
+      ],
+    };
+    api.updateServer.mockResolvedValueOnce(registry);
+    const onSaved = vi.fn();
+    const { rerender } = render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={initial}
+        secretsGeneration={1}
+        onSaved={onSaved}
+      />,
+    );
+    const key = screen.getByDisplayValue("TOKEN");
+    await user.clear(key);
+    await user.type(key, "RENAMED");
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[1]);
+    rerender(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={initial}
+        secretsGeneration={2}
+        onSaved={onSaved}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onSaved).toHaveBeenCalledWith(registry);
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({ env: [{ key: "RENAMED", value: null, secret: true }] }),
+      { secretsGeneration: 1, storedRows: [["TOKEN", "RENAMED"]] },
+    );
+  });
+
+  it("takes a fresh credential snapshot on each opening", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const onSaved = vi.fn();
+    const props = {
+      editId: "demo",
+      initial: registry.servers[0],
+      secretsGeneration: 1,
+      onSaved,
+      trigger: <button>Edit fixture server</button>,
+    };
+    const { rerender } = render(<ServerDialog {...props} />);
+    await user.click(screen.getByRole("button", { name: "Edit fixture server" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const next = { ...props.initial, name: "Synced name" };
+    rerender(<ServerDialog {...props} initial={next} secretsGeneration={2} />);
+    await user.click(screen.getByRole("button", { name: "Edit fixture server" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("Synced name");
+    api.updateServer.mockResolvedValueOnce(registry);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "Synced name" }),
+      expect.objectContaining({ secretsGeneration: 2 }),
+    );
+  });
+
+  it("probes renamed and recreated credentials using their original identities", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial = registry.servers[0];
+    api.testServer.mockResolvedValue(success);
+    render(
+      <ServerDialog
+        editId="demo"
+        initial={initial}
+        secretsGeneration={14}
+        onSaved={vi.fn()}
+        trigger={<button>Edit fixture</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Edit fixture" }));
+    const test = screen.getByRole("button", { name: "Test connection" });
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "demo" }),
+    );
+
+    const key = screen.getByDisplayValue("KEY_B");
+    await user.clear(key);
+    await user.type(key, "MOVED");
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        env: [initial.env[0], { ...initial.env[1], key: "MOVED" }, initial.env[2]],
+      }),
+      {
+        secretsGeneration: 14,
+        storedRows: [
+          ["KEY_A", "KEY_A"],
+          ["KEY_B", "MOVED"],
+          ["KEY_C", "KEY_C"],
+        ],
+      },
+    );
+
+    await user.clear(key);
+    await user.type(key, "KEY_B");
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getAllByPlaceholderText("ENV_NAME")[2], "KEY_A");
+    expect(screen.getAllByPlaceholderText("•••• (saved)")).toHaveLength(2);
+    expect(screen.getByPlaceholderText("value")).toHaveValue("");
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: [initial.env[1], initial.env[2], initial.env[0]] }),
+      {
+        secretsGeneration: 14,
+        storedRows: [
+          ["KEY_B", "KEY_B"],
+          ["KEY_C", "KEY_C"],
+        ],
+      },
+    );
+  });
+
+  it("preserves individual row metadata and submits reference and sync choices on reopening", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial = {
+      ...registry.servers[0],
+      env: [
+        {
+          key: "TOKEN",
+          secret: true,
+          value: "synthetic-inline",
+          description: "Credential metadata",
+          portable: true,
+        },
+        {
+          key: "REF",
+          secret: false,
+          value: null,
+          source: { ref: "op://Private/Service/old" },
+          portable: true,
+        },
+        {
+          key: "REGION",
+          secret: false,
+          value: "east",
+          portable: true,
+          description: "Region metadata",
+        },
+        { key: "NODE_OPTIONS", secret: false, value: "--trace-warnings", portable: true },
+        { key: "LABEL", secret: false, value: "demo" },
+        {
+          key: "SWITCHED",
+          secret: true,
+          value: null,
+          source: { ref: "op://Private/Service/replaced" },
+        },
+      ],
+    };
+    api.updateServer.mockReset().mockResolvedValueOnce(registry);
+    render(
+      <ServerDialog
+        editId="demo"
+        initial={initial}
+        secretsGeneration={23}
+        onSaved={vi.fn()}
+        trigger={<button>Edit fixture</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Edit fixture" }));
+    const token = screen.getByDisplayValue("TOKEN");
+    await user.clear(token);
+    await user.type(token, "RENAMED");
+    expect(screen.getByPlaceholderText("•••• (saved)")).toHaveValue("");
+    await user.selectOptions(screen.getByLabelText("Key source for SWITCHED"), "paste");
+    await user.type(
+      screen.getAllByPlaceholderText("•••• (saved)")[1],
+      "synthetic-replacement",
+    );
+    const ref = screen.getByLabelText("Secret reference");
+    await user.clear(ref);
+    await user.type(ref, "op://Private/Service/new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenCalledTimes(1);
+    const [entry, snapshot] = api.updateServer.mock.calls[0];
+    expect(entry.env).toStrictEqual([
+      {
+        key: "RENAMED",
+        secret: true,
+        value: null,
+        description: "Credential metadata",
+      },
+      {
+        key: "REF",
+        secret: true,
+        value: null,
+        source: { ref: "op://Private/Service/new" },
+      },
+      initial.env[2],
+      {
+        key: "NODE_OPTIONS",
+        secret: false,
+        value: "--trace-warnings",
+        portable: false,
+      },
+      initial.env[4],
+      { key: "SWITCHED", secret: true, value: "synthetic-replacement" },
+    ]);
+    expect(snapshot).toEqual({
+      secretsGeneration: 23,
+      storedRows: [
+        ["TOKEN", "RENAMED"],
+        ["REF", "REF"],
+        ["SWITCHED", "SWITCHED"],
+      ],
+    });
+  });
+
+  it("uses the saved placeholder only for credential rows seeded by Duplicate", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "TOKEN", secret: true, value: null }],
+    };
+    render(
+      <ServerDialog
+        initial={initial}
+        onSaved={vi.fn()}
+        trigger={<button>Duplicate demo</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Duplicate demo" }));
+    expect(screen.getByPlaceholderText("•••• (saved)")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getAllByPlaceholderText("ENV_NAME")[1], "NEW_TOKEN");
+    expect(screen.getAllByPlaceholderText("•••• (saved)")).toHaveLength(1);
+    expect(screen.getByPlaceholderText("value")).toHaveValue("");
+    await user.click(screen.getByRole("checkbox", { name: "Keep TOKEN in keychain" }));
+    expect(screen.queryByPlaceholderText("•••• (saved)")).not.toBeInTheDocument();
+    expect(screen.getAllByPlaceholderText("value")).toHaveLength(2);
+  });
+
+  it("retries approval using the committed definition and credential generation", async () => {
+    const user = userEvent.setup();
+    const before = savedRegistry("demo");
+    const committed = {
+      ...before,
+      secretsGeneration: 8,
+      servers: [
+        {
+          ...before.servers[0],
+          env: [{ key: "MOVED", value: null, secret: true }],
+        },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.updateServer
+      .mockReset()
+      .mockRejectedValueOnce({
+        registry: committed,
+        approvalError: "Approve the reference.",
+      })
+      .mockResolvedValueOnce(committed);
+    render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={before.servers[0]}
+        secretsGeneration={7}
+        onSaved={onSaved}
+      />,
+    );
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.click(save);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Approve the reference.");
+    expect(onSaved).toHaveBeenCalledWith(committed);
+    expect(screen.getAllByPlaceholderText("ENV_NAME")).toHaveLength(1);
+    expect(screen.getByDisplayValue("MOVED")).toBeVisible();
+    await user.click(save);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: committed.servers[0].env }),
+      {
+        secretsGeneration: 8,
+        storedRows: [["MOVED", "MOVED"]],
+        retryReferenceApproval: true,
+      },
+    );
+  });
+
+  it("blocks a credential rename onto a launch input", async () => {
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      args: ["--token", "<launch-input>"],
+      launch: {
+        inputs: [
+          { key: "ARG_TOKEN", label: "Launch token", secret: true, required: true },
+        ],
+        bindings: [{ index: 1, parts: [{ kind: "input", key: "ARG_TOKEN" }] }],
+      },
+    };
+    const user = userEvent.setup();
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const name = screen.getByDisplayValue("KEY_A");
+    await user.clear(name);
+    await user.type(name, "ARG_TOKEN");
+    expect(
+      screen.getByText(
+        "This name is already used by a secret argument. Choose another name.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
   });
 
   it("waits for each field to blur before showing its validation error", async () => {
@@ -102,7 +798,7 @@ describe("ServerDialog", () => {
     expect(screen.getByText(/Enter the command to run/)).toBeInTheDocument();
   });
 
-  it("vaults composed launch inputs and clears bindings when arguments change", async () => {
+  it("saves composed launch inputs with the server and clears bindings when arguments change", async () => {
     const initial: ServerEntry = {
       id: "",
       name: "Twilio",
@@ -133,27 +829,27 @@ describe("ServerDialog", () => {
       },
     };
     const added = savedRegistry("twilio");
-    api.addServer.mockResolvedValue(added);
-    api.setLaunchSecret.mockResolvedValue(added);
+    api.addServerWithRows.mockResolvedValue(rowsResult(added));
     const user = userEvent.setup();
     render(<ServerDialog autoOpen initial={initial} onSaved={vi.fn()} />);
     await user.type(screen.getByLabelText("Account SID *"), "AC123");
     await user.type(screen.getByLabelText("API Key SID *"), "SK123");
     await user.type(screen.getByLabelText("API Secret *"), "private-value");
     await user.click(screen.getByRole("button", { name: "Add" }));
-    await waitFor(() => expect(api.setLaunchSecret).toHaveBeenCalledTimes(2));
-    expect(api.addServer).toHaveBeenCalledWith(
+    // One call carries the secret inputs too; nothing is stored separately.
+    await waitFor(() => expect(api.addServerWithRows).toHaveBeenCalledTimes(1));
+    expect(api.addServerWithRows).toHaveBeenCalledWith(
       expect.objectContaining({
         launch: expect.objectContaining({
           inputs: [
             expect.objectContaining({ value: "AC123" }),
-            expect.objectContaining({ value: null }),
-            expect.objectContaining({ value: null }),
+            expect.objectContaining({ value: "SK123" }),
+            expect.objectContaining({ value: "private-value" }),
           ],
         }),
       }),
     );
-    expect(api.setLaunchSecret).toHaveBeenCalledWith("twilio", "SECRET", "private-value");
+    expect(api.setLaunchSecret).not.toHaveBeenCalled();
 
     render(<ServerDialog autoOpen initial={initial} onSaved={vi.fn()} />);
     await user.type(screen.getAllByLabelText("Arguments")[0], " extra");
@@ -188,6 +884,7 @@ describe("ServerDialog", () => {
     await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({ launch: null, source: "manual" }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -246,6 +943,7 @@ describe("ServerDialog", () => {
         transport: "http",
         requestTimeoutMs: null,
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -280,7 +978,29 @@ describe("ServerDialog", () => {
         inheritEnv: true,
         futureField: "kept",
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
+  });
+
+  it("shows a failed edit in the footer, not over it", async () => {
+    const initial = {
+      id: "local",
+      name: "Local",
+      transport: "stdio",
+      command: "local-server",
+      args: [],
+      env: [],
+      url: null,
+      source: "manual",
+    } as ServerEntry;
+    api.updateServer.mockRejectedValueOnce("disk full");
+    const user = userEvent.setup();
+
+    render(<ServerDialog autoOpen editId="local" initial={initial} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await expectFooterError("Couldn't save Local: disk full");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
   });
 
   it("turns the shell environment off for a server", async () => {
@@ -299,12 +1019,15 @@ describe("ServerDialog", () => {
     const user = userEvent.setup();
 
     render(<ServerDialog autoOpen editId="local" initial={initial} onSaved={vi.fn()} />);
-    await user.click(screen.getByRole("switch", { name: "Use my shell environment" }));
+    const inherit = screen.getByRole("switch", { name: "Use my shell environment" });
+    await user.click(inherit);
+    expect(inherit).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({ inheritEnv: false }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -335,7 +1058,50 @@ describe("ServerDialog", () => {
         hidePrompts: true,
         disabledTools: ["delete_everything"],
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
+  });
+
+  it("saves the prefer modern MCP choice and starts from the saved one", async () => {
+    const initial: ServerEntry = {
+      id: "dual",
+      name: "Dual",
+      transport: "http",
+      command: null,
+      args: [],
+      env: [],
+      url: "https://mcp.example.com/mcp",
+      source: "manual",
+    };
+    api.updateServer.mockResolvedValue(savedRegistry("dual"));
+    const user = userEvent.setup();
+
+    const { unmount } = render(
+      <ServerDialog autoOpen editId="dual" initial={initial} onSaved={vi.fn()} />,
+    );
+    const modern = screen.getByRole("switch", { name: "Prefer modern MCP (2026-07-28)" });
+    expect(modern).not.toBeChecked();
+    await user.click(modern);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "dual", preferModern: true }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
+    );
+    unmount();
+
+    render(
+      <ServerDialog
+        autoOpen
+        editId="dual"
+        initial={{ ...initial, preferModern: true }}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole("switch", { name: "Prefer modern MCP (2026-07-28)" }),
+    ).toBeChecked();
   });
 
   it("saves the startup timeout in milliseconds", async () => {
@@ -368,7 +1134,154 @@ describe("ServerDialog", () => {
         id: "remote",
         initializeTimeoutMs: 300_500,
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
+  });
+
+  it("says in a toast when a save fails after its dialog closed", async () => {
+    const initial = {
+      id: "local",
+      name: "Local",
+      transport: "stdio",
+      command: "local-server",
+      args: [],
+      env: [],
+      url: null,
+      source: "manual",
+    } as ServerEntry;
+    const user = userEvent.setup();
+    // Each way the editor is opened: Ctrl+N and Edit unmount it on close
+    // (onClose); the header button keeps it mounted and closed.
+    const cases = [
+      {
+        name: "Ctrl+N",
+        pending: api.addServerWithRows,
+        message: "Couldn't save demo: disk full",
+        open: async () => {
+          const onClose = vi.fn();
+          const view = render(
+            <ServerDialog autoOpen onClose={onClose} onSaved={vi.fn()} />,
+          );
+          await fillServer(user, "npx");
+          await user.click(screen.getByRole("button", { name: "Add" }));
+          return () => {
+            expect(onClose).toHaveBeenCalledTimes(1);
+            view.unmount();
+          };
+        },
+      },
+      {
+        name: "Edit",
+        pending: api.updateServer,
+        message: "Couldn't save Local: disk full",
+        open: async () => {
+          const onClose = vi.fn();
+          const view = render(
+            <ServerDialog
+              autoOpen
+              editId="local"
+              initial={initial}
+              onClose={onClose}
+              onSaved={vi.fn()}
+            />,
+          );
+          await user.click(screen.getByRole("button", { name: "Save" }));
+          return () => {
+            expect(onClose).toHaveBeenCalledTimes(1);
+            view.unmount();
+          };
+        },
+      },
+      {
+        name: "header",
+        pending: api.addServerWithRows,
+        message: "Couldn't save demo: disk full",
+        open: async () => {
+          render(
+            <ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />,
+          );
+          await user.click(screen.getByRole("button", { name: "Add server" }));
+          await fillServer(user, "npx");
+          await user.click(screen.getByRole("button", { name: "Add" }));
+          return () => {};
+        },
+      },
+    ];
+    for (const { name, pending, message, open } of cases) {
+      vi.mocked(toastError).mockClear();
+      const save = deferred<never>();
+      pending.mockReturnValueOnce(save.promise);
+      const closed = await open();
+      await user.keyboard("{Escape}");
+      // The parent unmounts an onClose editor, as App does.
+      closed();
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await act(async () => save.reject("disk full"));
+      expect(toastError, name).toHaveBeenCalledWith(message);
+      expect(screen.queryByRole("alert"), name).not.toBeInTheDocument();
+    }
+  });
+
+  it("keeps a save or paste from before a close out of the reopened dialog", async () => {
+    const user = userEvent.setup();
+    render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
+    const reopen = async () => {
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await user.click(screen.getByRole("button", { name: "Add server" }));
+    };
+
+    // A save: the dialog it was sent from is gone, so a toast says it failed.
+    const save = deferred<never>();
+    api.addServerWithRows.mockReturnValueOnce(save.promise);
+    await user.click(screen.getByRole("button", { name: "Add server" }));
+    await fillServer(user, "npx");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await reopen();
+    await act(async () => save.reject("disk full"));
+    expect(toastError).toHaveBeenCalledWith("Couldn't save demo: disk full");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // A paste: its result is for a form that no longer exists, so it is dropped
+    // and the new dialog's paste box is not left parsing.
+    vi.mocked(toastError).mockClear();
+    const parse = deferred<never>();
+    api.parseServerSnippet.mockReturnValueOnce(parse.promise);
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    await user.type(screen.getByPlaceholderText(/claude mcp add \.\.\. \//), "bad");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    expect(screen.getByRole("button", { name: "Parsing…" })).toBeDisabled();
+    await reopen();
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    await user.type(screen.getByPlaceholderText(/claude mcp add \.\.\. \//), "next");
+    expect(screen.getByRole("button", { name: "Parse & fill" })).toBeEnabled();
+    await act(async () => parse.reject("Write each -e value as KEY=value."));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Parse & fill" })).toBeEnabled();
+  });
+
+  it("names the submitted server when a save fails after a rename", async () => {
+    const initial = {
+      id: "local",
+      name: "Local",
+      transport: "stdio",
+      command: "local-server",
+      args: [],
+      env: [],
+      url: null,
+      source: "manual",
+    } as ServerEntry;
+    const save = deferred<never>();
+    api.updateServer.mockReturnValueOnce(save.promise);
+    const user = userEvent.setup();
+    render(<ServerDialog autoOpen editId="local" initial={initial} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.type(screen.getByLabelText("Name"), " renamed");
+    await act(async () => save.reject("disk full"));
+    // The failure is still said, as GTK does, and names what was sent.
+    await expectFooterError("Couldn't save Local: disk full");
+    expect(screen.getByLabelText("Name")).toHaveValue("Local renamed");
   });
 
   it("closes on Cancel when it owns its open state (header add flow)", async () => {
@@ -396,22 +1309,13 @@ describe("ServerDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("reports partial secret failure and retries by updating the added server", async () => {
+  it("saves a new server in one call and keeps the dialog open with its values when that fails", async () => {
     const added = savedRegistry("demo");
-    const afterFirstSecret = savedRegistry("demo");
-    const updated = savedRegistry("demo");
-    const afterRetryA = savedRegistry("demo");
-    const afterRetryB = savedRegistry("demo");
-    const afterRetryC = savedRegistry("demo");
-    api.addServer.mockResolvedValueOnce(added);
-    api.updateServer.mockResolvedValueOnce(updated);
-    api.setSecret
-      .mockResolvedValueOnce(afterFirstSecret)
-      .mockRejectedValueOnce(new Error("keychain locked"))
-      .mockRejectedValueOnce(new Error("keychain locked"))
-      .mockResolvedValueOnce(afterRetryA)
-      .mockResolvedValueOnce(afterRetryB)
-      .mockResolvedValueOnce(afterRetryC);
+    api.addServerWithRows
+      .mockRejectedValueOnce(
+        "Keychain unavailable. Unlock it and retry importing. Client config unchanged.",
+      )
+      .mockResolvedValueOnce(rowsResult(added));
     const onSaved = vi.fn();
     const user = userEvent.setup();
 
@@ -431,32 +1335,97 @@ describe("ServerDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "Add" }));
 
-    await waitFor(() => expect(api.setSecret).toHaveBeenCalledTimes(3));
-    expect(api.setSecret).toHaveBeenNthCalledWith(1, "demo", "KEY_A", "secret-0");
-    expect(api.setSecret).toHaveBeenNthCalledWith(2, "demo", "KEY_B", "secret-1");
-    expect(api.setSecret).toHaveBeenNthCalledWith(3, "demo", "KEY_C", "secret-2");
-    expect(onSaved).toHaveBeenLastCalledWith(afterFirstSecret);
-    expect(toast.warning).toHaveBeenCalledWith(
-      "Added demo, but couldn't save: KEY_B, KEY_C",
+    // The error sits in the footer above the buttons, which stay usable; no toast
+    // covers them.
+    await expectFooterError(
+      "Couldn't save demo: Keychain unavailable. Unlock it and retry importing. Client config unchanged.",
     );
-    expect(screen.getByText("Edit server")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(api.addServerWithRows).toHaveBeenCalledTimes(1);
+    const sent = api.addServerWithRows.mock.calls[0][0] as ServerEntry;
+    expect(sent.env).toEqual([
+      { key: "KEY_A", value: "secret-0", secret: true },
+      { key: "KEY_B", value: "secret-1", secret: true },
+      { key: "KEY_C", value: "secret-2", secret: true },
+    ]);
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    // Still adding, with everything typed.
+    expect(screen.getByText("Add MCP server")).toBeInTheDocument();
+    expect(
+      screen.getAllByPlaceholderText("value").map((i) => (i as HTMLInputElement).value),
+    ).toEqual(["secret-0", "secret-1", "secret-2"]);
 
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    // An edit makes the error stale, as in GTK.
+    await user.type(valueInputs[2], "x");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.type(valueInputs[2], "{Backspace}");
 
-    await waitFor(() => expect(api.setSecret).toHaveBeenCalledTimes(6));
-    expect(api.addServer).toHaveBeenCalledTimes(1);
-    expect(api.updateServer).toHaveBeenCalledTimes(1);
-    expect(api.updateServer).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "demo", name: "demo" }),
+    await user.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() => expect(api.addServerWithRows).toHaveBeenCalledTimes(2));
+    expect(api.addServerWithRows.mock.calls[1][0]).toEqual(sent);
+    expect(onSaved).toHaveBeenLastCalledWith(added);
+    expect(toast.success).toHaveBeenCalledWith("Added demo");
+    expect(screen.queryByText("Add MCP server")).not.toBeInTheDocument();
+  });
+
+  it("clears a failed save when the variable's key source or keychain choice changes", async () => {
+    const user = userEvent.setup();
+    render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Add server" }));
+    await fillServer(user, "npx");
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByPlaceholderText("ENV_NAME"), "KEY_A");
+    await user.type(screen.getByPlaceholderText("value"), "secret");
+    const failed = "Couldn't save demo: Keychain unavailable.";
+    const fail = async () => {
+      api.addServerWithRows.mockRejectedValueOnce("Keychain unavailable.");
+      await user.click(screen.getByRole("button", { name: "Add" }));
+      await expectFooterError(failed);
+    };
+
+    await fail();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Key source for KEY_A" }),
+      "reference",
     );
-    expect(onSaved).toHaveBeenLastCalledWith(afterRetryC);
-    expect(toast.success).toHaveBeenCalledWith("Saved demo");
-    expect(screen.queryByText("Edit server")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await fail();
+    await user.type(screen.getByRole("textbox", { name: "Secret reference" }), "x");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await fail();
+    await user.click(screen.getByRole("checkbox", { name: "Keep KEY_A in keychain" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.type(screen.getByPlaceholderText("value"), "plain");
+    await fail();
+    await user.click(screen.getByRole("checkbox", { name: "Same on every machine" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("names the keys a new server was saved without", async () => {
+    api.addServerWithRows.mockResolvedValueOnce(
+      rowsResult(savedRegistry("demo"), ["KEY_B"]),
+    );
+    const user = userEvent.setup();
+    render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Add server" }));
+    await fillServer(user, "npx");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Added demo. Add a value for KEY_B in Credentials",
+      ),
+    );
   });
 
   it("leaves a new plain value's sync choice to the default unless changed", async () => {
-    api.addServer.mockResolvedValueOnce(savedRegistry("demo"));
+    api.addServerWithRows.mockResolvedValueOnce(rowsResult(savedRegistry("demo")));
     const user = userEvent.setup();
     render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: "Add server" }));
@@ -485,8 +1454,8 @@ describe("ServerDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "Add" }));
 
-    await waitFor(() => expect(api.addServer).toHaveBeenCalledTimes(1));
-    const env = api.addServer.mock.calls[0][0].env;
+    await waitFor(() => expect(api.addServerWithRows).toHaveBeenCalledTimes(1));
+    const env = api.addServerWithRows.mock.calls[0][0].env;
     expect(env).toEqual([
       { key: "REGION", value: "west", secret: false },
       { key: "NOTES_DIR", value: "/home/me/notes", secret: false, portable: true },
@@ -619,7 +1588,7 @@ describe("ServerDialog", () => {
     api.parseServerSnippet.mockResolvedValueOnce([
       { name: "demo", transport: "stdio", command: "node", args, url: null, env: [] },
     ]);
-    api.addServer.mockResolvedValueOnce(savedRegistry("demo"));
+    api.addServerWithRows.mockResolvedValueOnce(rowsResult(savedRegistry("demo")));
     const user = userEvent.setup();
     render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: "Add server" }));
@@ -631,8 +1600,8 @@ describe("ServerDialog", () => {
     );
     await user.click(screen.getByRole("button", { name: "Add" }));
 
-    await waitFor(() => expect(api.addServer).toHaveBeenCalledTimes(1));
-    expect(api.addServer.mock.calls[0][0].args).toEqual(args);
+    await waitFor(() => expect(api.addServerWithRows).toHaveBeenCalledTimes(1));
+    expect(api.addServerWithRows.mock.calls[0][0].args).toEqual(args);
   });
 
   it("refuses two variables with one name, as GTK does", async () => {
@@ -707,7 +1676,35 @@ describe("ServerDialog", () => {
     await user.type(screen.getByPlaceholderText(/claude mcp add \.\.\. \//), "bad");
     await user.click(screen.getByRole("button", { name: "Parse & fill" }));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(message));
+    await expectFooterError(message);
+    expect(screen.getByRole("button", { name: "Add" })).toBeVisible();
+  });
+
+  it("clears a refused paste when the snippet changes", async () => {
+    const message = "Write each -e value as KEY=value.";
+    api.parseServerSnippet.mockRejectedValueOnce(message);
+    const user = userEvent.setup();
+    render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Add server" }));
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    const snippet = screen.getByPlaceholderText(/claude mcp add \.\.\. \//);
+    await user.type(snippet, "bad");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    await expectFooterError(message);
+
+    await user.type(snippet, "x");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("says in the footer when a paste holds no servers", async () => {
+    api.parseServerSnippet.mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    render(<ServerDialog trigger={<button>Add server</button>} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Add server" }));
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    await user.type(screen.getByPlaceholderText(/claude mcp add \.\.\. \//), "none");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    await expectFooterError("No servers found in the pasted config.");
   });
 
   it("leaves the form as it was when a paste is refused", async () => {
@@ -743,14 +1740,16 @@ describe("ServerDialog", () => {
       await user.click(screen.getByRole("button", { name: "Parse & fill" }));
     };
     await paste("refused header");
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(header));
+    await expectFooterError(header);
     expect(screen.queryByText("Give the server a name.")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Name")).toHaveValue("");
 
     await paste("good");
     await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("first"));
+    // A good paste clears the earlier refusal.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await paste("refused variable");
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(variable));
+    await expectFooterError(variable);
     // The earlier paste's fields stay, as they were before the refused one.
     expect(screen.getByLabelText("Name")).toHaveValue("first");
     expect(screen.getByLabelText("Command")).toHaveValue("npx");
@@ -770,8 +1769,7 @@ describe("ServerDialog", () => {
         );
       await user.type(screen.getByPlaceholderText(/claude mcp add \.\.\. \//), "x");
       await user.click(screen.getByRole("button", { name: "Parse & fill" }));
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith(header));
-      vi.mocked(toastError).mockClear();
+      await expectFooterError(header);
     };
     // Arguments shows the empty command's error once visited.
     await user.click(screen.getByLabelText("Arguments"));
@@ -804,7 +1802,7 @@ describe("ServerDialog", () => {
     await user.click(screen.getByPlaceholderText(/claude mcp add \.\.\. \//));
     expect(screen.getByText("Give the server a name.")).toBeVisible();
     await act(async () => refusal.reject("refused"));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("refused"));
+    await expectFooterError("refused");
     expect(screen.queryByText("Give the server a name.")).not.toBeInTheDocument();
   });
 
@@ -844,13 +1842,13 @@ describe("ServerDialog", () => {
 
 it("marks a new server local-only in its first saved definition", async () => {
   const user = userEvent.setup();
-  api.addServer.mockResolvedValue(savedRegistry("demo"));
+  api.addServerWithRows.mockResolvedValue(rowsResult(savedRegistry("demo")));
   render(<ServerDialog autoOpen onSaved={vi.fn()} />);
   await fillServer(user, "echo");
   await user.click(screen.getByRole("checkbox", { name: "This machine only" }));
   await user.click(screen.getByRole("button", { name: "Add" }));
   await waitFor(() =>
-    expect(api.addServer).toHaveBeenCalledWith(
+    expect(api.addServerWithRows).toHaveBeenCalledWith(
       expect.objectContaining({ syncLocalOnly: true }),
     ),
   );

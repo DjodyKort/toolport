@@ -26,7 +26,9 @@ pub(super) enum ProbeReason {
     Unlocked,
 }
 
-/// Enabled servers by health state, for the page's one-line summary.
+/// Enabled servers by health state. The page's summary reads each result
+/// (see `server_posture_copy`); the tests use this count to check the cache.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Tally {
     pub(super) ready: usize,
@@ -90,6 +92,11 @@ impl HealthCache {
         self.results.get(server_id).map(|cached| &cached.result)
     }
 
+    /// A probe of this server is running.
+    pub(super) fn checking(&self, server_id: &str) -> bool {
+        self.in_flight.contains_key(server_id)
+    }
+
     /// Some row shows "Keyring locked".
     pub(super) fn has_locked(&self) -> bool {
         self.results
@@ -103,6 +110,12 @@ impl HealthCache {
         let start = self.has_locked() && !self.polling_keyring;
         self.polling_keyring |= start;
         start
+    }
+
+    /// The poll paused off screen counts as running until the page shows
+    /// again; this lets the next `start_keyring_poll` start it.
+    pub(super) fn end_keyring_poll(&mut self) {
+        self.polling_keyring = false;
     }
 
     /// The poll goes on while a row shows the keyring locked.
@@ -231,6 +244,7 @@ impl HealthCache {
     }
 
     /// Ready, needs sign-in, failing and still checking, over enabled servers.
+    #[cfg(test)]
     pub(super) fn tally<'a>(&self, enabled: impl IntoIterator<Item = &'a str>) -> Tally {
         let mut tally = Tally::default();
         for id in enabled {

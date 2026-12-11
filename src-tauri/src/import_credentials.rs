@@ -13,6 +13,41 @@ pub(crate) fn is_vault_failure(error: &str) -> bool {
     error.contains(VAULT_FAILURE)
 }
 
+/// A remote connection consumes headers and bearer credentials, not a process environment.
+pub(crate) fn remote_row_allowed(
+    key: &str,
+    reference: bool,
+    headers: Option<&serde_json::Value>,
+    bearer_env: Option<&str>,
+) -> bool {
+    key == secrets::HTTP_AUTH_KEY
+        || (key == secrets::IMPORTED_URL_KEY && !reference)
+        || key.eq_ignore_ascii_case("authorization")
+        || bearer_env == Some(key)
+        || header_row(headers, key)
+}
+
+pub(crate) fn header_row(headers: Option<&serde_json::Value>, key: &str) -> bool {
+    headers
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|headers| {
+            headers
+                .iter()
+                .any(|header| header["key"] == key || header["env"] == key)
+        })
+}
+
+pub(crate) fn bearer_env(definition: &serde_json::Value) -> Option<&str> {
+    ["bearerTokenEnvVar", "bearer_token_env_var"]
+        .iter()
+        .find_map(|field| {
+            definition
+                .get(field)?
+                .as_str()
+                .filter(|key| !key.is_empty())
+        })
+}
+
 pub(crate) fn provided(value: &str) -> bool {
     let value = value.trim();
     static PLACEHOLDER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -75,7 +110,7 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
         return false;
     }
     let words = key.split(|c: char| !c.is_ascii_alphanumeric());
-    if words.clone().any(|word| word == "PAT")
+    let by_name = words.clone().any(|word| word == "PAT")
         || words
             .filter(|word| !matches!(*word, "KEYBOARD" | "MONKEY" | "COMPASS"))
             .any(|word| {
@@ -83,16 +118,44 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
                     .iter()
                     .filter(|needle| **needle != "PAT")
                     .any(|needle| word.contains(needle))
-            })
-    {
-        return true;
-    }
+            });
     let Some(value) = value else {
-        return false;
+        return by_name;
     };
+    if by_name {
+        // An empty or placeholder value is a credential still to be filled in.
+        if !provided(value) {
+            return true;
+        }
+        // A switch or flag (`AUTH_ENABLED=true`, `NODE_TLS_REJECT_UNAUTHORIZED=0`)
+        // is a setting: vaulting it would redact every `true` or `0` in output.
+        if switch_value(value) {
+            return false;
+        }
+        // `API_KEY`, `DB_PASSWORD`, `DB_PASSWORD_PROD`, `SMTP_PASSWORD_2`: the
+        // name alone is enough unless the trailing word is a known non-secret
+        // setting qualifier (`TOKEN_TYPE`, `AUTH_METHOD`, `KEY_FILE`, `GIT_AUTHOR_NAME`).
+        if secret_word_is_last(&key) || !has_setting_suffix(&key) {
+            return true;
+        }
+        // Known setting qualifiers still vault values that look like credentials.
+        let trimmed = value.trim();
+        if crate::secret_refs::credential_shaped(trimmed)
+            && crate::secret_refs::looks_random(trimmed)
+            || ["Bearer ", "Basic ", "Token "].iter().any(|scheme| {
+                trimmed.len() > scheme.len()
+                    && trimmed
+                        .get(..scheme.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            })
+        {
+            return true;
+        }
+    }
+    let trimmed = value.trim();
     if ["sk-", "ghp_", "github_pat_", "xox", "AKIA", "-----BEGIN"]
         .iter()
-        .any(|prefix| value.starts_with(prefix))
+        .any(|prefix| trimmed.starts_with(prefix))
     {
         return true;
     }
@@ -122,31 +185,116 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
     entropy >= 4.0
 }
 
+/// A trailing word that turns a credential-named env var into a non-secret setting
+/// (`TOKEN_TYPE`, `AUTH_METHOD`, `KEY_FILE`, `GIT_AUTHOR_NAME`), as opposed to an
+/// environment or slot suffix (`DB_PASSWORD_PROD`, `API_KEY_DEV`, `SMTP_PASSWORD_2`).
+fn has_setting_suffix(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "TYPE",
+        "METHOD",
+        "MODE",
+        "TTL",
+        "TIMEOUT",
+        "EXPIRY",
+        "FILE",
+        "PATH",
+        "DIR",
+        "URL",
+        "URI",
+        "HOST",
+        "PORT",
+        "ID",
+        "NAME",
+        "ENABLED",
+        "DISABLED",
+        "REQUIRED",
+        "PARALLELISM",
+        "FORMAT",
+        "SCOPE",
+        "SCOPES",
+        "ISSUER",
+        "AUDIENCE",
+        "PROVIDER",
+        "SCHEME",
+        "ALGORITHM",
+    ];
+    let Some(last) = key
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|word| !word.is_empty())
+    else {
+        return false;
+    };
+    SUFFIXES.contains(&last)
+}
+
+/// A switch, flag or tiny count, never a credential on its own.
+fn switch_value(value: &str) -> bool {
+    const SWITCHES: [&str; 15] = [
+        "0", "1", "-1", "true", "false", "yes", "no", "on", "off", "y", "n", "enabled", "disabled",
+        "null", "none",
+    ];
+    let value = value.trim();
+    SWITCHES.iter().any(|word| value.eq_ignore_ascii_case(word))
+}
+
 /// Vault changes are prepared before registry/config locks and undone on every error.
 #[derive(Default)]
 pub(crate) struct VaultWrites {
-    receipts: Vec<(String, String, Option<String>, String)>,
+    receipts: Vec<VaultReceipt>,
 }
+struct VaultReceipt {
+    id: String,
+    key: String,
+    previous: Option<String>,
+    written: Option<String>,
+}
+
 impl VaultWrites {
-    fn write(&mut self, id: &str, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn write(&mut self, id: &str, key: &str, value: &str) -> Result<(), String> {
         let previous = secrets::get_vault_secret_result(id, key).map_err(|_| VAULT_FAILURE)?;
-        self.receipts
-            .push((id.into(), key.into(), previous, value.into()));
+        self.receipts.push(VaultReceipt {
+            id: id.into(),
+            key: key.into(),
+            previous,
+            written: Some(value.into()),
+        });
         secrets::set_secret(id, key, value).map_err(|_| VAULT_FAILURE.to_string())?;
         crate::clients::backup_storage::register(id, key, value);
+        Ok(())
+    }
+    /// Clear a slot the edited registry still declares under a new row
+    /// identity. The old value must not become that row's credential.
+    pub(crate) fn clear(&mut self, id: &str, key: &str) -> Result<(), String> {
+        let previous = secrets::get_vault_secret_result(id, key).map_err(|_| VAULT_FAILURE)?;
+        if previous.is_some() {
+            self.receipts.push(VaultReceipt {
+                id: id.into(),
+                key: key.into(),
+                previous,
+                written: None,
+            });
+            secrets::delete_secret(id, key).map_err(|_| VAULT_FAILURE.to_string())?;
+        }
         Ok(())
     }
     pub(crate) fn keep(&mut self) {
         self.receipts.clear();
     }
     pub(crate) fn keep_servers(&mut self, retained: &std::collections::BTreeSet<String>) {
-        self.receipts.retain(|(id, _, _, _)| !retained.contains(id));
+        self.receipts
+            .retain(|receipt| !retained.contains(&receipt.id));
     }
     fn rollback(&mut self) -> Result<(), String> {
         let mut failed = false;
-        for (id, key, previous, written) in self.receipts.drain(..).rev() {
+        for VaultReceipt {
+            id,
+            key,
+            previous,
+            written,
+        } in self.receipts.drain(..).rev()
+        {
             match secrets::get_vault_secret_result(&id, &key) {
-                Ok(current) if current.as_deref() == Some(&written) => {
+                Ok(current) if current == written => {
                     let result = match previous {
                         Some(value) => secrets::set_secret(&id, &key, &value),
                         None => secrets::delete_secret(&id, &key),
@@ -184,7 +332,51 @@ pub(crate) fn transaction<T>(
     }
 }
 
+/// True for `agent-inception.com` and its subdomains, which hand out secret
+/// world links as `/mcp/<code>` capability URLs.
+pub(crate) fn is_agent_inception_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("agent-inception.com")
+        || host
+            .len()
+            .checked_sub("agent-inception.com".len() + 1)
+            .is_some_and(|idx| {
+                host.as_bytes()[idx] == b'.'
+                    && host[idx + 1..].eq_ignore_ascii_case("agent-inception.com")
+            })
+}
+
+/// Non-empty secret path segments on hosted capability URLs (such as `<code>`
+/// in `https://agent-inception.com/mcp/<code>`). Only `http`/`https` URLs match;
+/// `url::Url` normalizes dot segments before `path_segments()` is read.
+pub(crate) fn capability_url_path_segments(url: &url::Url) -> Vec<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    if !is_agent_inception_host(host) {
+        return Vec::new();
+    }
+    let mut segments = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty());
+    if !segments
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("mcp"))
+    {
+        return Vec::new();
+    }
+    segments.map(str::to_string).collect()
+}
+
 pub(crate) fn secret_url_path(url: &url::Url) -> bool {
+    if !capability_url_path_segments(url).is_empty() {
+        return true;
+    }
     let mut after_secret_name = false;
     url.path_segments().into_iter().flatten().any(|segment| {
         let decoded = url::form_urlencoded::parse(format!("v={segment}").as_bytes())
@@ -257,6 +449,7 @@ pub(crate) fn serialize_command<S: Serializer>(
 pub(crate) struct Import {
     pub entry: ServerEntry,
     values: Vec<(String, Option<String>)>,
+    pub(crate) skipped_env: Vec<String>,
 }
 
 impl Import {
@@ -269,6 +462,14 @@ impl Import {
                 .map(|input| input.required)
                 .unwrap_or_else(|| launch.required_env.iter().any(|env| env == key))
         })
+    }
+
+    /// The value this import stores under `key`, if it has one.
+    pub(crate) fn value(&self, key: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.as_deref())
     }
 
     pub(crate) fn review_credentials(&self) -> Vec<(String, bool, bool, bool)> {
@@ -320,8 +521,21 @@ impl Import {
             if !provided(value) {
                 return Err("Enter a credential value before retrying.".into());
             }
-            if let Some((_, saved)) = self.values.iter_mut().find(|(name, _)| name == key) {
-                *saved = Some(value.clone());
+            let target = if crate::registry_controller::is_remote_entry(&self.entry)
+                && key.eq_ignore_ascii_case("authorization")
+                && !header_row(self.entry.unknown_fields.get("headerKeys"), key)
+            {
+                secrets::HTTP_AUTH_KEY
+            } else {
+                key
+            };
+            if let Some((_, saved)) = self.values.iter_mut().find(|(name, _)| name == target) {
+                let value = if target == secrets::HTTP_AUTH_KEY {
+                    crate::registry_controller::validated_bearer(value)?
+                } else {
+                    value
+                };
+                *saved = Some(value.to_string());
             } else if let Some(env) = self
                 .entry
                 .env
@@ -355,7 +569,7 @@ impl Import {
         {
             return Err("The command contains a credential. Move it to an environment setting and review again. Client config unchanged.".into());
         }
-        let mut bearer_env = std::collections::BTreeSet::new();
+        let bearer_env = definition.and_then(bearer_env);
         if let Some(definition) = definition {
             for field in ["env", "environment", "envs", "headers", "http_headers"] {
                 if let Some(settings) = definition.get(field).and_then(|v| v.as_object()) {
@@ -374,17 +588,17 @@ impl Import {
                     }
                 }
             }
-            for field in ["bearerTokenEnvVar", "bearer_token_env_var"] {
-                if let Some(key) = definition.get(field).and_then(|v| v.as_str()) {
-                    bearer_env.insert(key.to_string());
-                    if !entry.env.iter().any(|e| e.key == key) {
-                        entry.env.push(registry::EnvVar {
-                            key: key.into(),
-                            value: None,
-                            secret: true,
-                            unknown_fields: Default::default(),
-                        });
-                    }
+            if let Some(key) = bearer_env {
+                if key.contains(['=', '\0']) {
+                    return Err("An imported credential has an invalid name. Fix its native config and review again.".into());
+                }
+                if !entry.env.iter().any(|e| e.key == key) {
+                    entry.env.push(registry::EnvVar {
+                        key: key.into(),
+                        value: None,
+                        secret: true,
+                        unknown_fields: Default::default(),
+                    });
                 }
             }
             if definition
@@ -393,6 +607,26 @@ impl Import {
                 .is_some_and(|v| !v.is_empty())
             {
                 return Err("This server uses HTTP headers from environment variables. Keep its native entry until those headers are supported.".into());
+            }
+        }
+        let mut skipped_env = Vec::new();
+        let remote = crate::registry_controller::is_remote_entry(&entry);
+        if remote {
+            let headers = entry.unknown_fields.get("headerKeys");
+            entry.env.retain(|env| {
+                let keep = remote_row_allowed(
+                    &env.key,
+                    env.unknown_fields.contains_key("source"),
+                    headers,
+                    bearer_env,
+                );
+                if !keep && !skipped_env.contains(&env.key) {
+                    skipped_env.push(env.key.clone());
+                }
+                keep
+            });
+            if let Some(launch) = &mut entry.launch {
+                launch.required_env.retain(|key| !skipped_env.contains(key));
             }
         }
         let mut values = Vec::new();
@@ -428,7 +662,8 @@ impl Import {
                 });
             if secret
                 || env.key.eq_ignore_ascii_case("authorization")
-                || bearer_env.contains(&env.key)
+                || bearer_env == Some(env.key.as_str())
+                || (remote && env.key == secrets::HTTP_AUTH_KEY)
             {
                 values.push((env.key.clone(), value));
             } else {
@@ -438,7 +673,7 @@ impl Import {
                 plain.push(env);
             }
         }
-        if entry.transport != "stdio" {
+        if remote {
             // Arbitrary header schemes have no equivalent in Toolport's bearer
             // transport. Refuse the cutover instead of silently dropping them.
             if let Some(definition) = definition {
@@ -454,15 +689,27 @@ impl Import {
                 }
             }
             for (key, value) in &mut values {
-                if key.eq_ignore_ascii_case("authorization") {
+                if key.eq_ignore_ascii_case("authorization")
+                    && !header_row(entry.unknown_fields.get("headerKeys"), key)
+                {
                     if let Some(raw) = value {
-                        let Some((scheme, token)) = raw.split_once(' ') else {
-                            return Err("This server needs a bearer token. Review its native authentication settings. Client config unchanged.".into());
+                        let words = raw.split_whitespace().count();
+                        *raw = match crate::registry_controller::bearer_token(raw) {
+                            Ok(token) if words == 2 => token.to_string(),
+                            Ok(_) | Err(crate::registry_controller::AuthValueError::NoToken) => {
+                                return Err("This server needs a bearer token. Review its native authentication settings. Client config unchanged.".into());
+                            }
+                            Err(crate::registry_controller::AuthValueError::OtherScheme) => {
+                                return Err("This server uses unsupported HTTP authentication. Keep its native entry.".into());
+                            }
                         };
-                        if !scheme.eq_ignore_ascii_case("bearer") {
-                            return Err("This server uses unsupported HTTP authentication. Keep its native entry.".into());
+                    }
+                    if let Some(launch) = &mut entry.launch {
+                        for required in &mut launch.required_env {
+                            if required == key {
+                                *required = secrets::HTTP_AUTH_KEY.into();
+                            }
                         }
-                        *raw = token.to_string();
                     }
                     *key = secrets::HTTP_AUTH_KEY.into();
                 }
@@ -544,7 +791,11 @@ impl Import {
         if had_launch || !launch.inputs.is_empty() || !launch.required_env.is_empty() {
             entry.launch = Some(launch);
         }
-        Ok(Self { entry, values })
+        Ok(Self {
+            entry,
+            values,
+            skipped_env,
+        })
     }
 
     pub(crate) fn updates(&self, existing: &ServerEntry) -> Vec<String> {
@@ -591,6 +842,9 @@ impl Import {
         if existing.command != self.entry.command || existing.transport != self.entry.transport {
             return Ok(false);
         }
+        // A read that failed (a locked keyring) is reported as such, not as the
+        // missing value `resolve_args_with` would name.
+        let read_failed = std::cell::Cell::new(false);
         let args = |server: &ServerEntry, imported: bool| {
             crate::launch_inputs::resolve_args_with(server, |id, key| {
                 if imported {
@@ -598,17 +852,33 @@ impl Import {
                         return Ok(value.clone());
                     }
                 }
-                secrets::get_vault_secret_result(id, key)
+                secrets::get_vault_secret_result(id, key).inspect_err(|_| read_failed.set(true))
             })
             .map(|args| args.args)
+            .map_err(|error| {
+                if read_failed.get() {
+                    VAULT_FAILURE.to_string()
+                } else {
+                    error
+                }
+            })
         };
         if args(existing, false)? != args(&self.entry, true)? {
             return Ok(false);
         }
         let existing_url = if has_imported_url(existing) {
-            secrets::get_vault_secret_result(&existing.id, secrets::IMPORTED_URL_KEY)
+            // The registry holds only the redacted display URL; comparing that would
+            // claim (or deny) identity on a URL that is not the real endpoint.
+            let url = secrets::get_vault_secret_result(&existing.id, secrets::IMPORTED_URL_KEY)
                 .map_err(|_| VAULT_FAILURE)?
-                .or(existing.url.clone())
+                .filter(|url| url::Url::parse(url).is_ok())
+                .ok_or_else(|| {
+                    format!(
+                        "The saved address of {} is missing from the keychain. Enter its URL again under Servers.",
+                        existing.name
+                    )
+                })?;
+            Some(url)
         } else {
             existing.url.clone()
         };
@@ -768,6 +1038,20 @@ mod tests {
     }
 
     #[test]
+    fn imported_bearer_variable_rejects_invalid_names() {
+        for name in ["TOKEN=OTHER", "TOKEN\0OTHER"] {
+            let result = Import::prepare(entry(true), Some(&json!({"bearerTokenEnvVar":name})));
+            let Err(error) = result else {
+                panic!("an invalid bearer variable name was accepted");
+            };
+            assert_eq!(
+                error,
+                "An imported credential has an invalid name. Fix its native config and review again."
+            );
+        }
+    }
+
+    #[test]
     fn nanobot_imports_only_the_active_transports_credentials() {
         let root =
             std::env::temp_dir().join(format!("toolport-nanobot-import-{}", std::process::id()));
@@ -808,6 +1092,7 @@ mod tests {
                 error: None,
                 claude_profile: None,
                 t3_code: Vec::new(),
+                shared: None,
             };
             let definition = crate::clients::import_definition(&client, "native")
                 .unwrap()
@@ -892,6 +1177,51 @@ mod tests {
     }
 
     #[test]
+    fn switch_and_flag_values_are_not_vaulted_by_name() {
+        for (key, value) in [
+            ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("TOKENIZERS_PARALLELISM", "2"),
+            ("AUTH_ENABLED", "true"),
+            ("AUTH_REQUIRED", "yes"),
+            ("API_KEY", "off"),
+            ("AUTH_METHOD", "oauth"),
+            ("TOKEN_TYPE", "bearer"),
+            ("KEY_FILE", "/home/me/key.pem"),
+            ("TOKEN_TTL", "3600"),
+            ("API_KEY_ID", "key-slot-1"),
+            // Multi-byte UTF-8 under a non-secret qualifier must never panic on prefix slicing.
+            ("GIT_AUTHOR_NAME", "山田太郎"),
+        ] {
+            assert!(!secret_env(key, Some(value)), "{key}={value} was vaulted");
+        }
+        for (key, value) in [
+            ("API_KEY", "small"),
+            ("AUTH_TOKEN", "abc"),
+            ("PASSWORD", "hunter2"),
+            ("DB_PASSWORD_PROD", "hunter2pass"),
+            ("API_KEY_DEV", "mysecret"),
+            ("API_KEY_1", "small"),
+            ("SMTP_PASSWORD_2", "correcthorsebatterystaple"),
+            ("GITHUB_TOKEN", "ghp_0123456789abcdefghij"),
+            ("AUTH_FILE", " ghp_0123456789abcdefghij "),
+            ("AUTH_HEADER", "Bearer opaque"),
+            ("TOKEN_VALUE", "a1b2c3d4e5f6g7h8i9j0"),
+            ("AUTH_URL", "https://user:pw@host/x"),
+            ("OPENAI", "sk-proj-0123456789"),
+            ("API_KEY", ""),
+            ("API_KEY", "${API_KEY}"),
+            // A credential still to be filled in, even under a qualifying name.
+            ("AUTH_HEADER", ""),
+            ("TOKEN_VALUE", "${TOKEN_VALUE}"),
+        ] {
+            assert!(secret_env(key, Some(value)), "{key}={value} was left plain");
+        }
+        // Name-only checks still flag the name.
+        assert!(secret_env("AUTH_ENABLED", None));
+    }
+
+    #[test]
     fn reviewed_bearer_env_names_always_remain_secret() {
         for key in ["LINEAR_APIKEY", "MCP_CRED"] {
             let mut raw = entry(true);
@@ -967,6 +1297,59 @@ mod tests {
         assert!(!serde_json::to_string(&import.entry)
             .unwrap()
             .contains("sk-private-path"));
+    }
+
+    #[test]
+    fn agent_inception_capability_urls_are_vaulted_even_with_low_entropy() {
+        for secret_url in [
+            "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb",
+            "http://agent-inception.com/mcp/world-code-1234",
+            "https://agent-inception.com/./mcp/aaaaaaaaaaaaaaaabbbb",
+            "https://WWW.AGENT-INCEPTION.COM./MCP/abc",
+        ] {
+            assert!(
+                secret_url_path(&url::Url::parse(secret_url).unwrap()),
+                "expected capability URL to be treated as secret: {secret_url}"
+            );
+        }
+        for public_or_other in [
+            "https://agent-inception.com/mcp",
+            "https://agent-inception.com/mcp/",
+            "http://localhost:5173/mcp",
+            "file:///mcp/world-code-1234",
+            "file://agent-inception.com/mcp/abc",
+            "https://agent-inception.com.evil.dev/mcp/world-code-1234",
+            "https://evilagent-inception.com/mcp/world-code-1234",
+        ] {
+            assert!(
+                !secret_url_path(&url::Url::parse(public_or_other).unwrap()),
+                "expected URL not to trigger capability path vaulting: {public_or_other}"
+            );
+        }
+
+        let mut raw = entry(true);
+        raw.env.clear();
+        raw.url = Some("https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb".into());
+        let import = Import::prepare(raw, None).unwrap();
+        assert_eq!(
+            import.entry.url.as_deref(),
+            Some("https://agent-inception.com/")
+        );
+        assert_eq!(
+            import
+                .entry
+                .unknown_fields
+                .get("importedUrlKey")
+                .and_then(|v| v.as_str()),
+            Some(secrets::IMPORTED_URL_KEY)
+        );
+        assert!(import.values.iter().any(|(key, value)| {
+            key == secrets::IMPORTED_URL_KEY
+                && value.as_deref() == Some("https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb")
+        }));
+        assert!(!serde_json::to_string(&import.entry)
+            .unwrap()
+            .contains("aaaaaaaaaaaaaaaabbbb"));
     }
 
     #[test]

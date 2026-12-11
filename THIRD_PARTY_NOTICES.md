@@ -6,7 +6,7 @@ owners. Their use does not imply endorsement.
 
 ## Lobe Icons
 
-Selected client and server icons are adapted from
+Selected client and server icons, including the CodeBuddy Code mark, are adapted from
 [`@lobehub/icons-static-svg`](https://github.com/lobehub/lobe-icons), licensed
 under the MIT License.
 
@@ -94,10 +94,15 @@ to identify the corresponding server and remain the property of their owners.
 The agent-qa mark is taken from [vostride’s official brand asset](https://vostride.com/brand/vostride-colored-logo.svg).
 It is used only to identify the corresponding server and remains the property of vostride.
 
+The agent-inception mark in `src/assets/server-logos/agent-inception.svg` and
+`src-tauri/icons/server-logos/agent-inception.png` is taken from
+[ethanwiegert/agent-inception](https://github.com/ethanwiegert/agent-inception/blob/main/web/favicon.svg)
+(MIT License, Copyright (c) 2026 Ethan Wiegert).
+
 ## Client vendor marks
 
-The Crush, Jan, Witsy and ZCode client icons are taken from each project's own
-website or repository. They are used only to identify the corresponding client
+The Crush, Jan, Witsy, WorkBuddy (also used for WorkBuddy AI) and ZCode client icons are taken from each
+project's own website or repository. They are used only to identify the corresponding client
 and remain the property of their owners.
 
 ## RevenueCat

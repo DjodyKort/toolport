@@ -4,7 +4,12 @@ import { Check, Loader2 } from "lucide-react";
 import { keyringLockedAfter, migrateClient, previewClientSetup } from "@/lib/api";
 import type { ClientSetupReview, MigrateResult, Registry } from "@/lib/types";
 import { GatewaySettingsNotice } from "./GatewaySettingsNotice";
-import { disclosureSummary, ImportReviewDialog } from "./ImportReviewDialog";
+import {
+  connectDialogTitle,
+  DisclosureSummary,
+  ImportReviewDialog,
+  pathText,
+} from "./ImportReviewDialog";
 import {
   Dialog,
   DialogContent,
@@ -12,6 +17,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import { fmtTs } from "@/lib/utils";
 import { Button } from "./ui/button";
 
 export function ConnectReviewDialog({
@@ -53,7 +59,7 @@ export function ConnectReviewDialog({
    * quiet. */
   onKeyringLocked?: () => void;
 }) {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   // The dialog renders without a Radix trigger and swaps between its loading,
   // review and result views, so Radix cannot return focus on its own. Remember
   // the control that opened it and return there once the whole flow closes.
@@ -108,7 +114,12 @@ export function ConnectReviewDialog({
   useEffect(() => {
     let active = true;
     const quiet = quietFirst.current && attempt === 0;
-    (quiet ? previewClientSetup(clientId, true) : previewClientSetup(clientId))
+    (profile !== undefined
+      ? previewClientSetup(clientId, quiet, profile)
+      : quiet
+        ? previewClientSetup(clientId, true)
+        : previewClientSetup(clientId)
+    )
       .then((r) => {
         if (!active) return;
         // In a batch, a review that asked to unlock and was dismissed was the run's one
@@ -129,7 +140,7 @@ export function ConnectReviewDialog({
     };
     // `noteFailure` only reads props that stay the same for this step.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientId, attempt]);
+  }, [clientId, profile, attempt]);
   async function connect(
     selected: string[],
     secretChoices?: Record<string, Record<string, boolean>>,
@@ -168,6 +179,7 @@ export function ConnectReviewDialog({
         }}
       >
         <DialogContent
+          className="sm:max-w-lg"
           onOpenAutoFocus={(event) => {
             if (!primary.current) return;
             event.preventDefault();
@@ -176,7 +188,7 @@ export function ConnectReviewDialog({
           onCloseAutoFocus={restoreFocus}
         >
           <DialogHeader>
-            <DialogTitle>
+            <DialogTitle className={connectDialogTitle}>
               {result
                 ? t("{value0} connected", { value0: clientName })
                 : t("Connect {value0}", { value0: clientName })}
@@ -187,46 +199,54 @@ export function ConnectReviewDialog({
             <div className="flex flex-col gap-3 text-sm">
               <Check className="mx-auto size-10 text-success" />
               <p>{t("Restart {client} to load Toolport.", { client: clientName })}</p>
-              <ul className="divide-y rounded-lg border">
-                {result.servers.map((row) => {
-                  return (
-                    <li
-                      key={row.name}
-                      className="flex items-center justify-between gap-3 p-3"
-                    >
-                      <div>
-                        <p className="font-medium">{row.name}</p>
-                        <p className="text-meta text-muted-foreground">
-                          {translate("{count} tools", { count: row.toolCount })} ·{" "}
-                          {row.credentialState === "stored"
-                            ? translate("Stored in keychain")
-                            : row.credentialState === "missing"
-                              ? translate("Needs input")
-                              : translate("No credentials needed")}
-                        </p>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+              {result.servers.length > 0 && (
+                <ul className="divide-y rounded-lg border">
+                  {result.servers.map((row) => {
+                    return (
+                      <li
+                        key={row.name}
+                        className="flex items-center justify-between gap-3 p-3"
+                      >
+                        <div>
+                          <p className="font-medium">{row.name}</p>
+                          <p className="text-meta text-muted-foreground">
+                            {translate("{count} tools", { count: row.toolCount })} ·{" "}
+                            {row.credentialState === "stored"
+                              ? translate("Stored in keychain")
+                              : row.credentialState === "missing"
+                                ? translate("Needs input")
+                                : translate("No credentials needed")}
+                          </p>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
               {result.outcome.warnings?.map((warning) => (
                 <p key={warning} className="text-meta text-muted-foreground">
                   {warning}
                 </p>
               ))}
               <details>
-                <summary className={disclosureSummary}>
-                  {t("What your agent sees")}
-                </summary>
-                <ul className="mt-2 font-mono text-meta">
-                  {result.tools.map((t) => (
-                    <li key={t.name}>{t.name}</li>
-                  ))}
-                </ul>
+                <DisclosureSummary>{t("What your agent sees")}</DisclosureSummary>
+                {/* Said when nothing moved, rather than opening on nothing; GTK says
+                    the same. */}
+                {result.tools.length === 0 ? (
+                  <p className="mt-2 text-meta text-muted-foreground">
+                    {t("No servers moved, so your agent has no new tools.")}
+                  </p>
+                ) : (
+                  <ul className="mt-2 font-mono text-meta">
+                    {result.tools.map((t) => (
+                      <li key={t.name}>{t.name}</li>
+                    ))}
+                  </ul>
+                )}
               </details>
               <details>
-                <summary className={disclosureSummary}>{t("Details")}</summary>
-                <p className="mt-2 break-all">
+                <DisclosureSummary>{t("Details")}</DisclosureSummary>
+                <p className={`mt-2 break-all ${pathText}`}>
                   {t("Config: {path}", { path: result.outcome.path })}
                 </p>
                 {result.outcome.backup && (
@@ -234,13 +254,11 @@ export function ConnectReviewDialog({
                     <p>
                       {result.backupDate
                         ? t("Backup saved {value0}", {
-                            value0: new Date(result.backupDate * 1000).toLocaleString(
-                              locale,
-                            ),
+                            value0: fmtTs(result.backupDate * 1000, "dateTime"),
                           })
                         : t("Backup saved")}
                     </p>
-                    <p className="break-all">
+                    <p className={`break-all ${pathText}`}>
                       {t("Backup: {path}", { path: result.outcome.backup })}
                     </p>
                   </>
@@ -306,7 +324,10 @@ export function ConnectReviewDialog({
         value1: review.backupDir,
       })}
       notice={
-        <GatewaySettingsNotice clientName={clientName} lines={review.gatewaySettings} />
+        <>
+          {review.sharedNotice && <p>{review.sharedNotice}</p>}
+          <GatewaySettingsNotice clientName={clientName} lines={review.gatewaySettings} />
+        </>
       }
       title={t("Review and connect {value0}", { value0: clientName })}
       step={step}

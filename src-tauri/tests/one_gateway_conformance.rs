@@ -637,6 +637,7 @@ fn mock_server_entry(id: &str, transcript: &Path, cwd: Option<&str>) -> ServerEn
         source: Some("manual".to_string()),
         disabled_tools: vec![],
         hide_prompts: false,
+        prefer_modern: false,
         cwd: cwd.map(str::to_string),
         client_credentials: None,
         request_timeout_ms: None,
@@ -2929,7 +2930,7 @@ fn preview_approval_requires_gateway_review(
         assert!(records[name]["pending_pin"]["fp"]
             .as_str()
             .unwrap()
-            .starts_with("v3:"));
+            .starts_with("v4:"));
         records[name].as_object_mut().unwrap().remove("definition");
         std::fs::write(store, records.to_string()).unwrap();
     }

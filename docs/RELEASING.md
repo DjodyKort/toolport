@@ -44,7 +44,9 @@ Releases are built by CI on a version tag (`.github/workflows/release.yml`).
 
 CI builds installers for **Windows** (NSIS), **macOS** (dmg), and **Linux**
 (GTK deb + rpm, plus the Tauri AppImage), each with the gateway bundled, plus
-`toolport-agent-plugin.zip`,
+`toolport-agent-plugin.zip` and the standalone headless gateway
+(`toolport-gateway-linux-x86_64.tar.gz` and its `.sha256`, built by
+`gateway-binary.yml` like the Docker image), 16 assets in all with `latest.json`,
 and attaches them to a **draft** release titled `Toolport vX.Y.Z` whose body is the
 changelog section. Review the draft, then click **Publish**.
 
@@ -53,6 +55,12 @@ stable tag pushes its GHCR image, the `list on MCP registry` job in `docker-publ
 checks the image's `io.modelcontextprotocol.server.name` label and publishes `server.json`
 over GitHub OIDC. Nothing waits on it; to retry, dispatch `docker-publish.yml` with
 `registry_tag=vX.Y.Z`.
+
+The **standalone npm CLI** (`@toolport/cli` plus its five platform packages) builds and
+publishes automatically on every `v*` tag push via `.github/workflows/npm-cli.yml` using
+npm OIDC Trusted Publishing with provenance (prerelease tags publish under the `next`
+dist-tag). To dry-run or re-stage manually, dispatch `npm-cli.yml` with
+`publish_mode=artifact-only` or `npm-stage`.
 
 ## 2.0 staged rollout
 
@@ -175,7 +183,7 @@ GitHub's Apple Silicon runners:
 
 ```bash
 gh workflow run macos-acceptance.yml --repo btsouth/toolport            # latest release
-gh workflow run macos-acceptance.yml --repo btsouth/toolport -f tag=v2.3.6
+gh workflow run macos-acceptance.yml --repo btsouth/toolport -f tag=vX.Y.Z  # a published release
 ```
 
 It installs the dmg the way a user does (browser quarantine, Finder drag,
@@ -189,7 +197,7 @@ runs the Intel dmg on an Intel runner, installs the Homebrew cask, uninstalls
 per [uninstall.md](uninstall.md) and lists every leftover. Every check is
 pass, fail or untested with a reason. The Homebrew and in-app update legs only
 run for the latest release, since that is all the tap and the updater offer.
-The five jobs run in parallel in about ten minutes. Screenshots, logs and leftover lists are in the
+The five jobs run in parallel and take 10 to 25 minutes. Screenshots, logs and leftover lists are in the
 run's artifacts; the job summary lists every check and what the runner could
 not test. `-f build_ref=true` builds the current ref unsigned instead (about 20
 minutes; keychain checks are skipped because they need the signed entitlements).

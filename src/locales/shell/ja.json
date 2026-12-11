@@ -286,5 +286,11 @@
   "Context": "コンテキスト",
   "Tasks": "タスク",
   "Toolport+": "Toolport+",
-  "Self-management, installation checks and every toolportctl command.": "セルフマネジメント、インストールの確認、すべての toolportctl コマンド。"
+  "Self-management, installation checks and every toolportctl command.": "セルフマネジメント、インストールの確認、すべての toolportctl コマンド。",
+  "Check servers again": "サーバーを再度確認します",
+  "Connect a local command or a remote endpoint once; every client gets it.": "ローカル コマンドまたはリモート エンドポイントを一度接続すれば、すべてのクライアントで使えます。",
+  "Per-server breakdown": "サーバー別の内訳",
+  "Delete {value1}?": "{value1} を削除しますか？",
+  "No client or project folder uses it. This can't be undone.": "このアクセスセットを使っているクライアントやプロジェクトフォルダーはありません。この操作は元に戻せません。",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "{value1} が使用しています。別のアクセスセットを選ぶまで、これらにはサーバーが表示されません。この操作は元に戻せません。"
 }

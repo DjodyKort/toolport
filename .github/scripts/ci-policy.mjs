@@ -21,6 +21,9 @@ const SKIP_RUST_PREFIXES = [
   "packaging/",
   ".vscode/",
   ".github/ISSUE_TEMPLATE/",
+  // Parity scenarios and known differences: read only by the on-demand parity
+  // report (npm run parity), never by a CI test.
+  "parity/",
 ];
 
 // Files under those prefixes that the Rust crate reads anyway: the shell
@@ -77,6 +80,7 @@ export function needsLinuxPackages(event, files) {
           "scripts/test-nsis-hooks.sh",
           "scripts/install-nfpm.sh",
           "scripts/ci-apt-install.sh",
+          ".github/actions/apt-install/action.yml",
           "scripts/toolport-preview-rollback.sh",
           "src/test/linux-packaging.test.ts",
         ].includes(file),
@@ -102,6 +106,8 @@ export function needsInstallers(event, files) {
           "package.json",
           "package-lock.json",
           "scripts/ci-apt-install.sh",
+          ".github/actions/apt-install/action.yml",
+          ".github/actions/win-defender-exclude/action.yml",
           "scripts/macos-build-dmg.sh",
           "scripts/macos-package-ci.sh",
           "scripts/test-homebrew-cask-lifecycle.sh",
@@ -147,6 +153,7 @@ export function requireResults(needs) {
   for (const job of [
     "changes",
     "frontend",
+    "frontend-smoke",
     "installer-script-bash",
     "pinned-install-urls",
   ]) {

@@ -429,6 +429,26 @@
       }
     },
     {
+      "id": "vscode-insiders",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://code.visualstudio.com/docs/agent-customization/mcp-servers",
+      "observedSessionKind": null,
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": { "status": "unverified" },
+        "sampling": { "status": "unverified" },
+        "elicitation": { "status": "unverified" },
+        "resources": { "status": "unverified" },
+        "prompts": { "status": "unverified" }
+      }
+    },
+    {
       "id": "amp",
       "evidence": "documentation only",
       "initialize": null,
@@ -2270,6 +2290,194 @@
           "status": "unverified"
         }
       }
+    },
+    {
+      "id": "workbuddy",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://www.workbuddy.ai/docs/zh/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Connector",
+      "observedSessionKind": null,
+      "clientVersion": null,
+      "recordedAt": null,
+      "uncaptured": {
+        "recordedAt": "2026-11-18",
+        "clientVersion": null,
+        "reason": "WorkBuddy is a signed-in desktop app with no headless CLI, so no unattended capture was recorded."
+      },
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": {
+          "status": "unverified"
+        },
+        "sampling": {
+          "status": "unverified"
+        },
+        "elicitation": {
+          "status": "unverified"
+        },
+        "resources": {
+          "status": "unverified"
+        },
+        "prompts": {
+          "status": "unverified"
+        }
+      }
+    },
+    {
+      "id": "workbuddy-ai",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://www.workbuddy.ai/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Connector",
+      "observedSessionKind": null,
+      "clientVersion": null,
+      "recordedAt": null,
+      "uncaptured": {
+        "recordedAt": "2026-11-18",
+        "clientVersion": null,
+        "reason": "WorkBuddy AI is a signed-in desktop app with no headless CLI, so no unattended capture was recorded."
+      },
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": {
+          "status": "unverified"
+        },
+        "sampling": {
+          "status": "unverified"
+        },
+        "elicitation": {
+          "status": "unverified"
+        },
+        "resources": {
+          "status": "unverified"
+        },
+        "prompts": {
+          "status": "unverified"
+        }
+      }
+    },
+    {
+      "id": "codebuddy-code",
+      "evidence": "captured health command",
+      "initialize": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "toolport",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "initialMethods": ["initialize", "notifications/initialized", "tools/list"],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://www.codebuddy.cn/docs/cli/mcp",
+      "observedSessionKind": "codebuddy mcp list health command",
+      "clientVersion": "2.187.0",
+      "recordedAt": "2026-11-28",
+      "captures": [
+        {
+          "recordedAt": "2026-11-28",
+          "clientVersion": "2.187.0",
+          "kind": "codebuddy mcp list health command",
+          "discovery": "full",
+          "handshake": "initialize",
+          "protocolVersion": "2025-11-25",
+          "clientInfo": {
+            "name": "toolport",
+            "version": "1.0.0"
+          },
+          "capabilities": {},
+          "methods": ["initialize", "notifications/initialized", "tools/list"],
+          "serverRequests": []
+        }
+      ],
+      "handshake": "initialize",
+      "evidenceLevel": "live capture",
+      "features": {
+        "roots": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "sampling": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "elicitation": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "resources": {
+          "status": "not observed"
+        },
+        "prompts": {
+          "status": "not observed"
+        }
+      }
+    },
+    {
+      "id": "aiderdesk",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/magiksoft/aider-desk",
+      "observedSessionKind": null,
+      "clientVersion": null,
+      "recordedAt": null,
+      "uncaptured": {
+        "recordedAt": "2026-11-29",
+        "clientVersion": null,
+        "reason": "No headless CLI command available for automated capture; desktop app configuration documented at https://github.com/magiksoft/aider-desk."
+      },
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": {
+          "status": "unverified"
+        },
+        "sampling": {
+          "status": "unverified"
+        },
+        "elicitation": {
+          "status": "unverified"
+        },
+        "resources": {
+          "status": "unverified"
+        },
+        "prompts": {
+          "status": "unverified"
+        }
+      }
+    },
+    {
+      "id": "cortex-code",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file",
+      "observedSessionKind": null
     },
     {
       "id": "tabnine",

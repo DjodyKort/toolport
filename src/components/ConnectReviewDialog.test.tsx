@@ -107,6 +107,90 @@ it("shows downstream tool counts and only Done on success", async () => {
     screen.queryByRole("button", { name: "Open Credentials" }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Done" })).toBeVisible();
+  // Enter closes it, as in GTK: Done has focus, not the first disclosure.
+  await waitFor(() => expect(screen.getByRole("button", { name: "Done" })).toHaveFocus());
+});
+
+it("puts Done in the right-aligned footer and dates the backup without seconds", async () => {
+  const backupDate = new Date(2026, 10, 16, 1, 4, 37);
+  api.migrateClient.mockResolvedValue({
+    registry: { servers: [] },
+    outcome: { path: "/fixture/config", backup: "/fixture/backups/config.bak" },
+    backupDate: Math.floor(backupDate.getTime() / 1000),
+    tools: [],
+    servers: [],
+  });
+  render(
+    <ConnectReviewDialog
+      clientId="fixture"
+      clientName="Fixture"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  await screen.findByRole("button", { name: /one/ });
+  await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+  const done = await screen.findByRole("button", { name: "Done" });
+  const footer = done.closest('[data-slot="dialog-footer"]');
+  expect(footer).not.toBeNull();
+  expect(footer).toHaveClass("justify-end");
+  expect(done).not.toHaveClass("w-full");
+  expect(done).toHaveAttribute("data-variant", "default");
+  const expected = backupDate.toLocaleString("en", {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  expect(screen.getByText(`Backup saved ${expected}`)).toBeInTheDocument();
+});
+
+it("puts Retry in the footer after a failed check", async () => {
+  api.previewClientSetup.mockRejectedValueOnce(new Error("config unreadable"));
+  render(
+    <ConnectReviewDialog
+      clientId="fixture"
+      clientName="Fixture"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("config unreadable");
+  const retry = screen.getByRole("button", { name: "Retry" });
+  expect(retry.closest('[data-slot="dialog-footer"]')).not.toBeNull();
+  await userEvent.click(retry);
+  expect(await screen.findByRole("button", { name: /one/ })).toBeVisible();
+});
+
+it("says what the agent sees when nothing moved, as GTK does", async () => {
+  api.migrateClient.mockResolvedValue({
+    registry: { servers: [] },
+    outcome: { path: "/fixture/config", backup: null, warnings: [] },
+    tools: [],
+    servers: [],
+  });
+  render(
+    <ConnectReviewDialog
+      clientId="fixture"
+      clientName="Fixture"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  expect(
+    await screen.findByText("Selected entries move into Toolport after verification."),
+  ).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+  expect(await screen.findByText("Restart Fixture to load Toolport.")).toBeVisible();
+  // No empty server list is drawn.
+  expect(screen.queryByRole("list")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("What your agent sees"));
+  expect(
+    screen.getByText("No servers moved, so your agent has no new tools."),
+  ).toBeVisible();
+  await userEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("Config: /fixture/config")).toBeVisible();
 });
 
 it("shows the Codex settings Toolport will add before connecting", async () => {
@@ -396,4 +480,78 @@ it("leaves a single Connect asking as before when its review asked", async () =>
     [],
     "reviewed",
   );
+});
+
+it("sizes both connect dialogs 512px with 17/600 titles, chevron folds and mono paths", async () => {
+  api.migrateClient.mockResolvedValue({
+    registry: { servers: [] },
+    outcome: { path: "/fixture/config", backup: "/fixture/backups/config.bak" },
+    backupDate: 1_700_000_000,
+    tools: [],
+    servers: [],
+  });
+  render(
+    <ConnectReviewDialog
+      clientId="fixture"
+      clientName="Fixture"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  await screen.findByRole("button", { name: /one/ });
+  expect(screen.getByRole("dialog")).toHaveClass("sm:max-w-lg");
+  expect(screen.getByRole("heading", { name: "Review and connect Fixture" })).toHaveClass(
+    "text-[17px]",
+    "font-semibold",
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+  const title = await screen.findByRole("heading", { name: "Fixture connected" });
+  expect(title).toHaveClass("text-[17px]", "font-semibold");
+  expect(screen.getByRole("dialog")).toHaveClass("sm:max-w-lg");
+  for (const name of ["What your agent sees", "Details"]) {
+    const summary = screen.getByText(name).closest("summary")!;
+    expect(summary.querySelector('[data-slot="disclosure-chevron"]')).not.toBeNull();
+  }
+  expect(screen.getByText("Config: /fixture/config")).toHaveClass(
+    "font-mono",
+    "text-[13px]",
+  );
+  expect(screen.getByText("Backup: /fixture/backups/config.bak")).toHaveClass(
+    "font-mono",
+    "text-[13px]",
+  );
+  expect(screen.getByText(/^Backup saved /)).not.toHaveClass("font-mono");
+});
+
+it("shows the shared-entry notice only when the review includes one", async () => {
+  const sharedText =
+    "Uses the Toolport entry Devin Desktop added. Both apps use the same access settings.";
+  api.previewClientSetup.mockResolvedValueOnce({
+    configPath: "/fixture/config",
+    backupDir: "/fixture/backups",
+    revision: "reviewed",
+    items: [],
+    sharedNotice: sharedText,
+  });
+  const { unmount } = render(
+    <ConnectReviewDialog
+      clientId="devin-cli"
+      clientName="Devin CLI"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  expect(await screen.findByText(sharedText)).toBeInTheDocument();
+  unmount();
+
+  render(
+    <ConnectReviewDialog
+      clientId="devin-cli"
+      clientName="Devin CLI"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  await screen.findByRole("button", { name: /one/ });
+  expect(screen.queryByText(sharedText)).not.toBeInTheDocument();
 });

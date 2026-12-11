@@ -887,6 +887,8 @@ const DATA_FILES: &[&str] = &[
     "rate_limit_counters.json",
     "downstream_backoff.json",
     "team-sync-status.json",
+    "update-check.json",
+    "star-asked",
     "http-bridge-update-resume.json",
     "gtk-security-dismissed.json",
     "gtk-window-state.json",
@@ -899,6 +901,9 @@ const DATA_FILES: &[&str] = &[
     "agent-activity-removed",
     "agent-guard-removed",
     "legacy-topology-retired.notice",
+    // Startup secret scrub of old logs (secret_redact).
+    "secret-scrub-v1.json",
+    "secret-scrub-pending",
 ];
 
 fn hex_name(value: &str, length: usize) -> bool {
@@ -914,18 +919,23 @@ fn decimal(value: &str) -> bool {
 // registry::atomic_write and lock_at generate siblings of a known file, never
 // siblings of a directory. Apply the same rule at every selected depth.
 fn generated_file_name(name: &str, owned: impl Fn(&str) -> bool) -> bool {
-    if owned(name) {
+    let temp_of_owned = |name: &str| {
+        name.strip_suffix(".conduit-tmp").is_some_and(|base| {
+            base.rsplit_once('.').is_some_and(|(base, seq)| {
+                decimal(seq)
+                    && base.rsplit_once('.').is_some_and(|(base, pid)| {
+                        decimal(pid) && pid.parse::<u32>().is_ok() && owned(base)
+                    })
+            })
+        })
+    };
+    if owned(name) || temp_of_owned(name) {
         return true;
     }
-    if let Some(base) = name.strip_suffix(".conduit-tmp") {
-        return base.rsplit_once('.').is_some_and(|(base, seq)| {
-            decimal(seq)
-                && base.rsplit_once('.').is_some_and(|(base, pid)| {
-                    decimal(pid) && pid.parse::<u32>().is_ok() && owned(base)
-                })
-        });
-    }
-    name.strip_suffix(".lock").is_some_and(owned)
+    // A lock beside an owned file, or beside a temp copy of one (a scrub of a
+    // write in flight locked `<file>.<pid>.<seq>.conduit-tmp`).
+    name.strip_suffix(".lock")
+        .is_some_and(|base| owned(base) || temp_of_owned(base))
 }
 
 fn owned_data_name(name: &str, legacy: &std::collections::HashSet<String>) -> bool {
@@ -942,7 +952,12 @@ fn owned_data_name(name: &str, legacy: &std::collections::HashSet<String>) -> bo
             })
         || matches!(
             name,
-            "secret-service.lock" | "task-handle-key.lock" | "client-config-mutation.lock"
+            "secret-service.lock"
+                | "task-handle-key.lock"
+                | "backup-vault.lock"
+                | "backup-vault-key.lock"
+                | "client-config-mutation.lock"
+                | "secret-scrub.lock"
         )
         || name
             .strip_prefix("daemon-")
@@ -954,7 +969,21 @@ fn owned_data_name(name: &str, legacy: &std::collections::HashSet<String>) -> bo
             .is_some_and(|id| !id.is_empty() && crate::router::sanitize_segment(id) == id)
 }
 
+/// The local backup vault's root key file (Windows) and its copy, including
+/// copies set aside after the key was lost.
+fn backup_vault_key_file(name: &str) -> bool {
+    let key = crate::clients::backup_local::KEY_FILE;
+    let base = name
+        .rsplit_once(".lost-")
+        .filter(|(_, stamp)| decimal(stamp))
+        .map_or(name, |(base, _)| base);
+    base == key || base.strip_suffix(".bak") == Some(key)
+}
+
 fn owned_data_file(name: &str) -> bool {
+    if backup_vault_key_file(name) {
+        return true;
+    }
     if name.strip_suffix(".bak").is_some_and(|base| {
         base == "tool-pins.json"
             || base
@@ -1096,6 +1125,31 @@ fn backup_file(client: &crate::clients::PurgeBackupClient, name: &str) -> bool {
         })
 }
 
+/// A settings copy `toolport hook` wrote before it used the sealed backup
+/// store: `<agent folder>-<milliseconds>-<settings file>`.
+pub(crate) fn plain_hook_backup(name: &str) -> bool {
+    ["settings.json", "hooks.json", "config.toml"]
+        .iter()
+        .any(|file| {
+            name.strip_suffix(file)
+                .and_then(|rest| rest.strip_suffix('-'))
+                .and_then(|rest| rest.rsplit_once('-'))
+                .is_some_and(|(_, stamp)| decimal(stamp))
+        })
+}
+
+/// A file in one gateway's `result-spill/<pid>` folder: its lock, the staged
+/// name the lock is created under, or a sealed result.
+fn spill_file(name: &str) -> bool {
+    name == "owner.lock"
+        || name.strip_prefix("owner.lock.").is_some_and(decimal)
+        || generated_file_name(name, |name| {
+            name.strip_prefix('r')
+                .and_then(|rest| rest.strip_suffix(".sealed"))
+                .is_some_and(decimal)
+        })
+}
+
 fn export_file(name: &str) -> bool {
     [
         ("rules-", ".md"),
@@ -1195,6 +1249,8 @@ fn owned_data_entry_with_backups(
                     | "daemon-runs"
                     | "oauth-locks"
                     | "search-vectors"
+                    | "backup-vault"
+                    | "result-spill"
             ) =>
         {
             return Some(DataEntry::Directory)
@@ -1202,6 +1258,13 @@ fn owned_data_entry_with_backups(
         [name] => owned_data_name(name, legacy),
         ["bin", name] => bin_file(name),
         ["broker", name] => matches!(*name, "owner.lock" | "approval.sock"),
+        // Plain settings copies from `toolport hook` before it used the sealed store.
+        ["backups", "hooks"] => return Some(DataEntry::Directory),
+        ["backups", "hooks", name] => plain_hook_backup(name),
+        // One folder per gateway process. A gateway that crashed leaves its
+        // sealed results behind until the next one starts.
+        ["result-spill", pid] if decimal(pid) => return Some(DataEntry::Directory),
+        ["result-spill", pid, name] => decimal(pid) && spill_file(name),
         ["backups", client] if backup_client(client).is_some() => {
             return Some(DataEntry::Directory)
         }
@@ -1211,6 +1274,9 @@ fn owned_data_entry_with_backups(
         ["exports", name] => generated_file_name(name, export_file),
         ["children" | "daemon-runs", name] => generated_file_name(name, pid_json),
         ["oauth-locks", name] => oauth_file(name),
+        ["backup-vault", name] => {
+            generated_file_name(name, crate::clients::backup_local::record_file_name)
+        }
         ["search-vectors", name] => vector_file(name),
         // Current log writers use the data root. A generic logs/ folder is not owned.
         _ => false,
@@ -2000,6 +2066,48 @@ mod tests {
         );
         drop(env);
     }
+    /// macOS acceptance after "Remove Toolport data": the secret scrub's marker
+    /// and lock, and a lock the scrub took on a tool cache write in flight, were
+    /// left in the data folder as entries Toolport did not create.
+    #[test]
+    fn purge_removes_the_secret_scrub_files_and_locks_on_temp_writes() {
+        let env = crate::registry::DataDirTestEnv::new("purge_scrub_leftovers");
+        let dir = env.dir.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = format!("tool-cache-v2-{}.json", "c".repeat(64));
+        let created = [
+            "secret-scrub-v1.json".to_string(),
+            "secret-scrub.lock".to_string(),
+            "secret-scrub-pending".to_string(),
+            format!("{cache}.7842.4.conduit-tmp.lock"),
+            format!("{cache}.7842.4.conduit-tmp"),
+            "registry.json.123.1.conduit-tmp.lock".to_string(),
+        ];
+        for name in &created {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "user bytes").unwrap();
+        let mut report = Report::default();
+        remove_data_contents(&dir, &[], &mut report);
+        assert!(report.leftovers.is_empty(), "{:?}", report.leftovers);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+        // Only a lock on a temp copy of an owned file, not any doubled suffix.
+        let legacy = Default::default();
+        for name in [
+            "secret-scrub.json",
+            "registry.json.lock.lock",
+            "notes.txt.123.1.conduit-tmp.lock",
+            "registry.json.notes.conduit-tmp.lock",
+        ] {
+            assert!(!owned_data_name(name, &legacy), "{name}");
+        }
+        drop(env);
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn purge_autostart_requires_toolports_marker() {
@@ -2805,6 +2913,75 @@ mod tests {
             "exports/rules-notes.md",
             "oauth-locks/notes.lock",
             "children/notes.json",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn purge_owns_plain_hook_backups_and_spilled_results() {
+        for path in [
+            "backups/hooks",
+            "backups/hooks/claude-1764300000000-settings.json",
+            "backups/hooks/claude-work-1764300000000-settings.json",
+            "backups/hooks/codex-1764300000000-hooks.json",
+            "backups/hooks/codex-1764300000000-config.toml",
+            "backups/hooks/-1764300000000-settings.json",
+            "backups/claude-code/1764300000000-settings.json",
+            "backups/codex/1764300000000-hooks.json",
+            "backups/codex/1764300000000-config.toml",
+            "result-spill",
+            "result-spill/4242",
+            "result-spill/4242/owner.lock",
+            "result-spill/4242/owner.lock.4242",
+            "result-spill/4242/r17.sealed",
+            "result-spill/4242/r17.sealed.4242.3.conduit-tmp",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_some(), "{path}");
+        }
+        for path in [
+            "backups/hooks/notes.txt",
+            "backups/hooks/settings.json",
+            "backups/hooks/claude-settings.json",
+            "backups/hooks/claude-notes-settings.json",
+            "backups/hooks/claude-1764300000000-settings.json.bak",
+            "backups/hooks/claude-1764300000000-other.json",
+            "backups/hooks/nested/claude-1764300000000-settings.json",
+            "backups/codex/1764300000000-notes.json",
+            "result-spill/notes",
+            "result-spill/notes/r1.sealed",
+            "result-spill/4242/notes.txt",
+            "result-spill/4242/r.sealed",
+            "result-spill/4242/rx.sealed",
+            "result-spill/4242/r17.sealed.bak",
+            "result-spill/4242/owner.lock.notes",
+            "result-spill/4242/nested/r1.sealed",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn purge_owns_the_local_backup_vault_and_nothing_beside_it() {
+        let record = format!("backup-vault/{}.rec", "a".repeat(64));
+        for path in [
+            "backup-vault".to_string(),
+            record.clone(),
+            format!("{record}.123.1.conduit-tmp"),
+            "backup-vault.lock".into(),
+            "backup-vault-key.lock".into(),
+            "backup-vault-key.dpapi".into(),
+            "backup-vault-key.dpapi.bak".into(),
+            "backup-vault-key.dpapi.lost-1764300000000".into(),
+            "backup-vault-key.dpapi.bak.lost-1764300000000".into(),
+        ] {
+            assert!(owned_data_entry(Path::new(&path)).is_some(), "{path}");
+        }
+        for path in [
+            "backup-vault/notes.txt",
+            "backup-vault/aaaa.rec",
+            "backup-vault-key.dpapi.lost-notes",
+            "backup-vault-key.txt",
         ] {
             assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
         }

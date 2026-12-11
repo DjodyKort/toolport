@@ -289,131 +289,189 @@ fn alias_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Bound URI/template matching so a hostile client URI cannot blow the stack
-/// or dominate the request thread with pathological backtracking.
+/// Bound URI/template matching so neither a hostile client URI nor a hostile
+/// downstream template can dominate the request thread.
 const MAX_URI_MATCH_LEN: usize = 8_192;
 const MAX_TEMPLATE_MATCH_LEN: usize = 1_024;
+/// More variables than a real template uses. A template past this never matches.
+const MAX_TEMPLATE_VARIABLES: usize = 16;
+/// Matching work, in URI bytes examined, that one ownership lookup may spend
+/// across every template it tries. One template at the length and variable caps
+/// above always fits; a server that lists thousands of costly templates does not.
+const TEMPLATE_MATCH_BUDGET: usize = 16_000_000;
+
+/// One piece of a parsed URI template.
+#[derive(Debug, PartialEq, Eq)]
+enum TemplatePart<'a> {
+    Literal(&'a str),
+    /// Level-1 `{var}`: one or more characters of a single path segment.
+    Segment,
+    /// `{+var}` / `{#var}` (Level 2): one or more characters, slashes included.
+    Rest,
+}
+
+/// How tightly a template pins the URIs it matches. Ordered so the greater
+/// value is the more specific template: longest literal prefix, then most
+/// literal text, then fewest slash-crossing variables, then fewest variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TemplateSpecificity {
+    prefix: usize,
+    literal: usize,
+    rest: std::cmp::Reverse<usize>,
+    variables: std::cmp::Reverse<usize>,
+}
+
+/// The lookup ran out of [`TEMPLATE_MATCH_BUDGET`].
+#[derive(Debug, PartialEq, Eq)]
+struct TemplateBudgetSpent;
+
+/// Split an RFC 6570 template into literals and variables. `None` for a
+/// template that is too long, has an unclosed `{`, or has too many variables.
+fn parse_uri_template(template: &str) -> Option<Vec<TemplatePart<'_>>> {
+    if template.len() > MAX_TEMPLATE_MATCH_LEN {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut variables = 0;
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let (literal, after_open) = rest.split_at(open);
+        if !literal.is_empty() {
+            parts.push(TemplatePart::Literal(literal));
+        }
+        let close = after_open.find('}')?;
+        variables += 1;
+        if variables > MAX_TEMPLATE_VARIABLES {
+            return None;
+        }
+        let expression = &after_open[1..close];
+        parts.push(
+            if expression.starts_with('+') || expression.starts_with('#') {
+                TemplatePart::Rest
+            } else {
+                TemplatePart::Segment
+            },
+        );
+        rest = &after_open[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push(TemplatePart::Literal(rest));
+    }
+    Some(parts)
+}
+
+fn template_specificity(parts: &[TemplatePart<'_>]) -> TemplateSpecificity {
+    let prefix = match parts.first() {
+        Some(TemplatePart::Literal(literal)) => literal.len(),
+        _ => 0,
+    };
+    let mut literal = 0;
+    let mut rest = 0;
+    let mut variables = 0;
+    for part in parts {
+        match part {
+            TemplatePart::Literal(text) => literal += text.len(),
+            TemplatePart::Rest => {
+                rest += 1;
+                variables += 1;
+            }
+            TemplatePart::Segment => variables += 1,
+        }
+    }
+    TemplateSpecificity {
+        prefix,
+        literal,
+        rest: std::cmp::Reverse(rest),
+        variables: std::cmp::Reverse(variables),
+    }
+}
+
+fn spend(budget: &mut usize, cost: usize) -> Result<(), TemplateBudgetSpent> {
+    *budget = budget.checked_sub(cost).ok_or(TemplateBudgetSpent)?;
+    Ok(())
+}
+
+/// Whether the whole of `uri` is an expansion of `parts`.
+///
+/// Tracks the set of URI offsets each part can end at, one pass over the URI
+/// per part, so the work is the part count times the URI length whatever the
+/// template looks like. The recursive matcher this replaces retried every split
+/// of the URI between adjacent variables, which grew exponentially with the
+/// variable count (seven `{+x}` in a row took 13 million calls on a 37-byte URI).
+fn template_parts_match(
+    parts: &[TemplatePart<'_>],
+    uri: &str,
+    budget: &mut usize,
+) -> Result<bool, TemplateBudgetSpent> {
+    let bytes = uri.as_bytes();
+    // Offsets are always char boundaries: a literal is whole chars matched at
+    // one, and a variable ends only where a char ends.
+    let mut ends = vec![false; bytes.len() + 1];
+    ends[0] = true;
+    let mut next = vec![false; bytes.len() + 1];
+    for part in parts {
+        spend(budget, bytes.len() + 1)?;
+        next.fill(false);
+        let mut any = false;
+        match part {
+            TemplatePart::Literal(literal) => {
+                let literal = literal.as_bytes();
+                for start in 0..=bytes.len() {
+                    if !ends[start] || bytes.get(start) != literal.first() {
+                        continue;
+                    }
+                    spend(budget, literal.len())?;
+                    if bytes[start..].starts_with(literal) {
+                        next[start + literal.len()] = true;
+                        any = true;
+                    }
+                }
+            }
+            TemplatePart::Segment | TemplatePart::Rest => {
+                let crosses_slashes = *part == TemplatePart::Rest;
+                let mut open = false;
+                for (start, ch) in uri.char_indices() {
+                    if ch == '/' && !crosses_slashes {
+                        open = false;
+                        continue;
+                    }
+                    open |= ends[start];
+                    if open {
+                        next[start + ch.len_utf8()] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return Ok(false);
+        }
+        std::mem::swap(&mut ends, &mut next);
+    }
+    Ok(ends[bytes.len()])
+}
+
+/// The specificity of `template` when `uri` is one of its expansions.
+fn match_uri_template(
+    uri: &str,
+    template: &str,
+    budget: &mut usize,
+) -> Result<Option<TemplateSpecificity>, TemplateBudgetSpent> {
+    if uri.len() > MAX_URI_MATCH_LEN {
+        return Ok(None);
+    }
+    let Some(parts) = parse_uri_template(template) else {
+        return Ok(None);
+    };
+    Ok(template_parts_match(&parts, uri, budget)?.then(|| template_specificity(&parts)))
+}
 
 /// True when `uri` is an expansion of an RFC 6570 Level-1 URI template
 /// (`{var}` placeholders). Used to route `resources/read` for expanded
 /// template URIs that were never listed as concrete resources.
 pub fn uri_matches_template(uri: &str, template: &str) -> bool {
-    if uri.len() > MAX_URI_MATCH_LEN || template.len() > MAX_TEMPLATE_MATCH_LEN {
-        return false;
-    }
-    if !template.contains('{') {
-        return uri == template;
-    }
-    let mut pattern = String::from("^");
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        let (literal, after_open) = rest.split_at(open);
-        for ch in literal.chars() {
-            if ".+*?^$()[]{}|\\".contains(ch) {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        let Some(close) = after_open.find('}') else {
-            return false;
-        };
-        // Level-1 `{var}`: one path segment. `{+var}` / `{#var}` (Level 2) match
-        // the remainder, including slashes.
-        let expr = &after_open[1..close];
-        if expr.starts_with('+') || expr.starts_with('#') {
-            pattern.push_str(".+");
-        } else {
-            pattern.push_str("[^/]+");
-        }
-        rest = &after_open[close + 1..];
-    }
-    for ch in rest.chars() {
-        if ".+*?^$()[]{}|\\".contains(ch) {
-            pattern.push('\\');
-        }
-        pattern.push(ch);
-    }
-    pattern.push('$');
-    regex_is_match(&pattern, uri)
-}
-
-/// Tiny anchored match helper so the router does not take a full regex crate
-/// dependency for Level-1 template matching. Only the character classes we emit
-/// above are recognized: literals, `[^/]+`, and `.+`.
-fn regex_is_match(pattern: &str, text: &str) -> bool {
-    // pattern is ^...$ from uri_matches_template.
-    let inner = pattern
-        .strip_prefix('^')
-        .and_then(|p| p.strip_suffix('$'))
-        .unwrap_or(pattern);
-    match_simple_pattern(inner, text)
-}
-
-/// Byte offsets just past each char of `s`, longest prefix first — the lengths a greedy
-/// variable segment should try, in greedy order.
-///
-/// Backtracking used to count raw bytes (`(1..=end).rev()`), which slices mid-codepoint
-/// and panics on any multi-byte URI: matching `file://café` against `file://{name}é`
-/// took the router down. Only whole chars are valid stopping points.
-fn char_end_offsets(s: &str) -> impl Iterator<Item = usize> + '_ {
-    s.char_indices().map(|(i, c)| i + c.len_utf8()).rev()
-}
-
-fn match_simple_pattern(mut pattern: &str, mut text: &str) -> bool {
-    // Iterative literal consumption keeps recursion depth proportional to the
-    // number of placeholders, not the URI length. Variable branches still
-    // backtrack, but inputs are length-capped in uri_matches_template.
-    loop {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        if let Some(rest) = pattern.strip_prefix("[^/]+") {
-            // Match one or more non-slash chars (greedy, then backtrack).
-            if text.is_empty() || text.starts_with('/') {
-                return false;
-            }
-            let end = text.find('/').unwrap_or(text.len());
-            for take in char_end_offsets(&text[..end]) {
-                if match_simple_pattern(rest, &text[take..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if let Some(rest) = pattern.strip_prefix(".+") {
-            if text.is_empty() {
-                return false;
-            }
-            for take in char_end_offsets(text) {
-                if match_simple_pattern(rest, &text[take..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        // Consume a run of literal characters without recursing.
-        let (pat_ch, pat_rest) = if let Some(rest) = pattern.strip_prefix('\\') {
-            let mut chars = rest.chars();
-            match chars.next() {
-                Some(c) => (c, chars.as_str()),
-                None => return false,
-            }
-        } else {
-            let mut chars = pattern.chars();
-            match chars.next() {
-                Some(c) => (c, chars.as_str()),
-                None => return text.is_empty(),
-            }
-        };
-        let mut text_chars = text.chars();
-        match text_chars.next() {
-            Some(c) if c == pat_ch => {
-                pattern = pat_rest;
-                text = text_chars.as_str();
-            }
-            _ => return false,
-        }
-    }
+    let mut budget = TEMPLATE_MATCH_BUDGET;
+    matches!(match_uri_template(uri, template, &mut budget), Ok(Some(_)))
 }
 
 /// Normalize client input schemas when reading a legacy catalog snapshot.
@@ -706,6 +764,102 @@ pub enum DispatchTarget<'a> {
     Server(&'a str),
 }
 
+/// Collisions this process has already reported, by a digest of the refused
+/// claim `(kind, uri, owner, refused)`, so the set's memory does not grow with
+/// the length of URIs and names. The aggregation is rebuilt on every catalog
+/// refresh and re-detects every collision each time; reporting each one again
+/// wrote 27 million lines (99.7 % of a 4.93 GB `daemon.log`) in one day for
+/// three servers sharing a catalog (issue #1437). Each distinct collision is
+/// reported once per process, and the set is bounded. Two claims that share a
+/// digest would only lose a log line.
+static REPORTED_COLLISIONS: Mutex<ReportedCollisions> = Mutex::new(ReportedCollisions {
+    seen: None,
+    overflowed: false,
+});
+
+struct ReportedCollisions {
+    seen: Option<HashSet<u64>>,
+    /// The notice that further collisions go unreported was written.
+    overflowed: bool,
+}
+
+/// Most distinct collisions remembered (and reported); past it one notice
+/// says further ones go unreported.
+const MAX_REPORTED_COLLISIONS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Collision lines this thread reported, for tests.
+    static COLLISION_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Report that `refused` claimed `uri` (a `kind` route) already owned by
+/// `owner`, unless this process already reported that collision.
+fn report_collision(kind: &'static str, uri: &str, owner: &str, refused: &str) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (kind, uri, owner, refused).hash(&mut hasher);
+    let key = hasher.finish();
+    let mut reported = REPORTED_COLLISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reported.overflowed {
+        return;
+    }
+    let seen = reported.seen.get_or_insert_with(HashSet::new);
+    if seen.contains(&key) {
+        return;
+    }
+    let line = if seen.len() < MAX_REPORTED_COLLISIONS {
+        seen.insert(key);
+        format!(
+            "toolport: {kind} collision on '{uri}': keeping owner '{owner}', refusing claim from '{refused}' (reported once)"
+        )
+    } else {
+        reported.overflowed = true;
+        format!(
+            "toolport: more than {MAX_REPORTED_COLLISIONS} resource URI or template collisions; further ones are not reported"
+        )
+    };
+    drop(reported);
+    eprintln!("{line}");
+    #[cfg(test)]
+    COLLISION_LINES.with(|lines| lines.borrow_mut().push(line));
+}
+
+/// Report, once, that two servers' templates match the same URIs equally well,
+/// so reads of those URIs go to the first server.
+fn report_ambiguous_template(template: &str, owner: &str, rival_template: &str, rival: &str) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (
+        "ambiguous resource template",
+        template,
+        owner,
+        rival_template,
+        rival,
+    )
+        .hash(&mut hasher);
+    let key = hasher.finish();
+    let mut reported = REPORTED_COLLISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reported.overflowed {
+        return;
+    }
+    let seen = reported.seen.get_or_insert_with(HashSet::new);
+    if seen.len() >= MAX_REPORTED_COLLISIONS || !seen.insert(key) {
+        return;
+    }
+    drop(reported);
+    let line = format!(
+        "toolport: resource templates '{template}' from '{owner}' and '{rival_template}' from '{rival}' match the same URIs equally well; reads that both match go to '{owner}' (reported once)"
+    );
+    eprintln!("{line}");
+    #[cfg(test)]
+    COLLISION_LINES.with(|lines| lines.borrow_mut().push(line));
+}
+
 /// One connected downstream server behind its own lock. Calls on a transport
 /// that multiplexes requests (stdio) take the lock only to fetch a
 /// [`crate::downstream::CallHandle`], so one slow call never blocks other calls to
@@ -863,6 +1017,10 @@ struct Supervisor {
     last_error: String,
     next_attempt: Instant,
     last_use: Instant,
+    /// The last time a call, search or list asked for this server, connected
+    /// or not. Background recovery stops once nothing has asked for it for
+    /// the idle timeout.
+    last_demand: Instant,
     last_attempt: Instant,
     subscription_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ready: Option<DownstreamServer>,
@@ -887,12 +1045,57 @@ impl ServerSlot {
             last_error: String::new(),
             next_attempt: Instant::now(),
             last_use: Instant::now(),
+            last_demand: Instant::now(),
             last_attempt: Instant::now(),
             subscription_use: None,
             ready: None,
             publishing: false,
         }));
         slot
+    }
+
+    /// Whether the catalog refresh passes re-query this server: one with no
+    /// supervisor, or one whose supervisor is `Ready`.
+    fn takes_refresh(&self) -> bool {
+        self.supervisor.as_ref().is_none_or(|s| {
+            s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state
+                == SupervisorState::Ready
+        })
+    }
+
+    /// Which of this server's own lists still hold a registered secret value,
+    /// as `change` bits. Only servers the refresh passes re-query count: a
+    /// server that is not `Ready` cannot be cleaned by a refresh, and its next
+    /// connection fetches and screens its lists again. Raw names are checked,
+    /// not exposed ones, because the router rewrites hyphens in exposed names.
+    fn unscreened_kinds(&self) -> u8 {
+        if !self.takes_refresh() {
+            return 0;
+        }
+        let server = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unscreened = |mut item: Value| crate::secret_redact::redact_definition(&mut item);
+        let mut kinds = 0;
+        if server.tools.materialize_all().into_iter().any(unscreened) {
+            kinds |= crate::downstream::change::TOOLS;
+        }
+        if server
+            .resources
+            .iter()
+            .chain(&server.resource_templates)
+            .cloned()
+            .any(unscreened)
+        {
+            kinds |= crate::downstream::change::RESOURCES;
+        }
+        if server.prompts.iter().cloned().any(unscreened) {
+            kinds |= crate::downstream::change::PROMPTS;
+        }
+        kinds
     }
 
     fn retire(&self) {
@@ -913,20 +1116,29 @@ impl ServerSlot {
     }
 
     fn status(&self) -> Option<PendingStatus> {
+        self.status_and_state().map(|(status, _)| status)
+    }
+
+    /// The status and the state it describes, read under one lock so a
+    /// caller that filters on the state never pairs it with an older status.
+    fn status_and_state(&self) -> Option<(PendingStatus, SupervisorState)> {
         let state = self
             .supervisor
             .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(PendingStatus {
+        let status = PendingStatus {
             id: self.id.clone(),
             needs_auth: state.state == SupervisorState::NeedsAuth,
             auth_target: state.auth_target,
             connecting: state.state == SupervisorState::Starting,
             failures: state.failures,
             last_error: state.last_error.clone(),
-            retry_in: Some(state.next_attempt.saturating_duration_since(Instant::now())),
-        })
+            // A stopped server has no retry scheduled.
+            retry_in: (state.state != SupervisorState::Stopped)
+                .then(|| state.next_attempt.saturating_duration_since(Instant::now())),
+        };
+        Some((status, state.state))
     }
 
     fn start(self: &Arc<Self>, demand: bool) -> bool {
@@ -944,6 +1156,9 @@ impl ServerSlot {
             let mut state = supervisor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if demand {
+                state.last_demand = now;
+            }
             if state.publishing
                 || !(demand && state.state == SupervisorState::Stopped
                     || (state.state == SupervisorState::Backoff
@@ -1193,6 +1408,31 @@ impl ServerSlot {
                         state.failures = 0;
                     }
                 }
+            } else if state.state == SupervisorState::Backoff
+                && now.saturating_duration_since(state.last_demand.max(state.last_use))
+                    >= server_idle_timeout()
+                && self.handle_calls.load(Ordering::Acquire) == 0
+                && !state.subscription_use.as_ref().is_some_and(|used| used())
+                // A server with no catalog yet keeps retrying: connecting is
+                // the only way its tools ever reach the clients already open.
+                && (state.ever_ready
+                    || self
+                        .inner
+                        .try_lock()
+                        .is_ok_and(|server| !server.tools.is_empty()))
+            {
+                // Nobody asked for this server for as long as a working one
+                // stays warm, so stop dialing it. The next demand starts it at
+                // once, the same as after an idle stop (#1468).
+                crate::gatewaylog::append(&format!(
+                    "supervisor_transition server={} reason=idle_timeout prior=Backoff next=Stopped failures={}",
+                    sanitize_segment(&self.id),
+                    state.failures
+                ));
+                // The failure count stays: nothing succeeded, so a demand that
+                // fails again waits out the long schedule instead of starting
+                // the short one over.
+                state.state = SupervisorState::Stopped;
             }
         }
         self.start(false);
@@ -1302,6 +1542,11 @@ fn locked_server(server: &mut dyn ServerDispatch) -> Result<&mut DownstreamServe
 pub struct SharedServerSlot(Arc<ServerSlot>);
 
 impl SharedServerSlot {
+    /// See [`Router::unscreened_kinds`].
+    pub fn unscreened_kinds(&self) -> u8 {
+        self.0.unscreened_kinds()
+    }
+
     pub fn maintain(&self) {
         self.0.maintain(Instant::now());
     }
@@ -1362,9 +1607,20 @@ struct Breaker {
     open_until: Option<Instant>,
     /// When the last counted failure was recorded.
     last_failure: Option<Instant>,
+    /// Optional per-breaker cooldown override used by test fixtures.
+    #[cfg(feature = "test-support")]
+    cooldown_override: Option<Duration>,
 }
 
 impl Breaker {
+    fn cooldown(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(cooldown) = self.cooldown_override {
+            return cooldown;
+        }
+        BREAKER_COOLDOWN
+    }
+
     /// Remaining open time if the circuit is tripped at `now`. A circuit whose
     /// cooldown has elapsed transitions to half-open here (clears `open_until` and
     /// returns `None`) so the next call probes the server.
@@ -1391,7 +1647,7 @@ impl Breaker {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_failure = Some(now);
         if self.consecutive_failures >= BREAKER_FAILURE_THRESHOLD {
-            self.open_until = Some(now + BREAKER_COOLDOWN);
+            self.open_until = Some(now + self.cooldown());
         }
     }
 
@@ -1644,10 +1900,15 @@ impl PendingStatus {
             "connecting".to_string()
         } else if self.connecting {
             format!("connecting (last error: {error})")
-        } else {
-            let secs = self.retry_in.map_or(0, |d| d.as_secs() + 1);
+        } else if let Some(retry_in) = self.retry_in {
             format!(
-                "retrying in {secs}s after {} failed attempt(s) (last error: {error})",
+                "retrying in {}s after {} failed attempt(s) (last error: {error})",
+                retry_in.as_secs() + 1,
+                self.failures
+            )
+        } else {
+            format!(
+                "stopped after {} failed attempt(s), the next call to it tries again (last error: {error})",
                 self.failures
             )
         }
@@ -2564,9 +2825,7 @@ impl Router {
                 if let Some(uri) = tools.app_uri(idx) {
                     match self.resource_routes.get(uri) {
                         Some(owner) if owner != server_id => {
-                            eprintln!(
-                                "toolport: MCP App resource URI collision on '{uri}': keeping owner '{owner}', refusing claim from '{server_id}'"
-                            );
+                            report_collision("MCP App resource URI", uri, owner, server_id);
                         }
                         Some(_) => {}
                         None => {
@@ -2586,9 +2845,7 @@ impl Router {
             if let Some(uri) = resource.get("uri").and_then(|u| u.as_str()) {
                 match self.resource_routes.get(uri) {
                     Some(owner) if owner != server_id => {
-                        eprintln!(
-                            "toolport: resource URI collision on '{uri}': keeping owner '{owner}', refusing claim from '{server_id}'"
-                        );
+                        report_collision("resource URI", uri, owner, server_id);
                     }
                     Some(_) => {
                         // The route may already have come from this server's MCP
@@ -2617,9 +2874,7 @@ impl Router {
             if let Some(uri_template) = template.get("uriTemplate").and_then(|u| u.as_str()) {
                 match self.template_routes.get(uri_template) {
                     Some(owner) if owner != server_id => {
-                        eprintln!(
-                            "toolport: resource template collision on '{uri_template}': keeping owner '{owner}', refusing claim from '{server_id}'"
-                        );
+                        report_collision("resource template", uri_template, owner, server_id);
                     }
                     Some(_) => {}
                     None => {
@@ -2690,6 +2945,18 @@ impl Router {
         }
         self.servers.push(slot);
         self.by_id.insert(id, idx);
+    }
+
+    /// Override a server's circuit-breaker cooldown for integration tests so
+    /// half-open probe transitions can be exercised without sleeping 20 seconds.
+    #[cfg(feature = "test-support")]
+    pub fn set_breaker_cooldown(&self, server_id: &str, cooldown: Duration) {
+        if let Ok(slot) = self.slot_for(server_id) {
+            slot.breaker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cooldown_override = Some(cooldown);
+        }
     }
 
     pub fn add_supervised(
@@ -2944,21 +3211,19 @@ impl Router {
             })
     }
 
-    /// Every server still waiting to connect, with its retry state.
+    /// Every server that is not connected and has not simply gone idle, with
+    /// its retry state.
     pub fn pending_statuses(&self) -> Vec<PendingStatus> {
         let now = Instant::now();
         self.pending
             .iter()
             .map(|p| p.status(now))
             .chain(self.servers.iter().filter_map(|slot| {
-                let status = slot.status()?;
-                let state = slot
-                    .supervisor
-                    .as_ref()?
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state;
-                (state != SupervisorState::Ready && state != SupervisorState::Stopped)
+                let (status, state) = slot.status_and_state()?;
+                // An idle server is not pending. One that stopped retrying
+                // after failures still is: it must not look healthy.
+                (state != SupervisorState::Ready
+                    && (state != SupervisorState::Stopped || status.failures > 0))
                     .then_some(status)
             }))
             .collect()
@@ -3467,9 +3732,19 @@ impl Router {
     /// Positive downstream TTLs schedule a refresh at their expiry. Zero/missing
     /// hints do not create a one-second polling loop; notifications still invalidate
     /// them immediately through the existing dirty-bit path.
+    ///
+    /// Only servers the `refresh_stale_*` passes refresh count (`ServerSlot::takes_refresh`):
+    /// a server whose supervisor is not `Ready` keeps the hints of its last
+    /// connection, which never reset because nothing refreshes them, so
+    /// counting it made every watch tick refresh and rebuild the whole
+    /// catalog (issue #1437, tens of thousands of rebuilds a day). Once it is
+    /// `Ready` again an expired hint is refreshed as before.
     pub fn expired_cache_kinds(&self) -> u8 {
         let mut kinds = 0;
         for slot in &self.servers {
+            if !slot.takes_refresh() {
+                continue;
+            }
             let server = slot
                 .inner
                 .lock()
@@ -3496,6 +3771,15 @@ impl Router {
         kinds
     }
 
+    /// The lists (as `change` bits) a forced refresh could clean of a secret
+    /// value registered after they were screened: the raw lists of servers the
+    /// refresh passes re-query.
+    pub fn unscreened_kinds(&self) -> u8 {
+        self.servers
+            .iter()
+            .fold(0, |kinds, slot| kinds | slot.unscreened_kinds())
+    }
+
     /// Re-query every live server's tool list (a downstream announced a
     /// `tools/list_changed`) and rebuild the exposed aggregation in place. Unlike
     /// a full rebuild this keeps the existing connections, so a runtime or
@@ -3504,12 +3788,7 @@ impl Router {
     pub fn refresh_tools(&mut self) {
         // `&mut self` is exclusive, so locking each slot here can't contend.
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             if slot
@@ -3526,12 +3805,7 @@ impl Router {
 
     pub fn refresh_stale_tools(&mut self) {
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             if slot
@@ -3553,12 +3827,7 @@ impl Router {
     /// Mirrors [`refresh_tools`].
     pub fn refresh_resources(&mut self) {
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             slot.inner
@@ -3571,12 +3840,7 @@ impl Router {
 
     pub fn refresh_stale_resources(&mut self) {
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             slot.inner
@@ -3592,12 +3856,7 @@ impl Router {
     /// Mirrors [`refresh_tools`].
     pub fn refresh_prompts(&mut self) {
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             slot.inner
@@ -3610,12 +3869,7 @@ impl Router {
 
     pub fn refresh_stale_prompts(&mut self) {
         for slot in &self.servers {
-            if slot.supervisor.as_ref().is_some_and(|s| {
-                s.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state
-                    != SupervisorState::Ready
-            }) {
+            if !slot.takes_refresh() {
                 continue;
             }
             slot.inner
@@ -4721,11 +4975,22 @@ impl Router {
     /// Falls back to template ownership when `uri` is an expansion of a known
     /// resource template and was never listed as a concrete resource.
     pub fn resource_server(&self, uri: &str) -> Option<&str> {
-        if let Some(owner) = self.resource_routes.get(uri) {
+        self.resource_server_for(uri, &|_| true)
+    }
+
+    /// [`Self::resource_server`] for a caller that may reach only the servers
+    /// `permit` admits. A concrete resource or template owned by any other
+    /// server is not considered at all, so a server the caller cannot see can
+    /// neither claim the URI nor cost the caller any matching work.
+    pub fn resource_server_for(&self, uri: &str, permit: &dyn Fn(&str) -> bool) -> Option<&str> {
+        if let Some(owner) = self.resource_routes.get(uri).filter(|owner| permit(owner)) {
             return Some(owner.as_str());
         }
-        self.template_owner_for_uri(uri)
-            .or_else(|| crate::seam::linked_owner(&self.server_order, uri))
+        // A resource link answers only for a server this caller may reach, like a template.
+        self.template_owner_for_uri(uri, permit).or_else(|| {
+            crate::seam::linked_owner(&self.server_order, uri)
+                .filter(|owner| self.policy.allows_server(owner) && permit(owner))
+        })
     }
 
     /// The server that owns resource template `uri_template`, if any.
@@ -4748,17 +5013,53 @@ impl Router {
             .map(|(_, name)| name.as_str())
     }
 
-    /// First-writer template whose `uriTemplate` expands to `uri`, if any.
-    fn template_owner_for_uri(&self, uri: &str) -> Option<&str> {
+    /// The server whose template most specifically expands to `uri`, if any.
+    ///
+    /// Servers this router's policy turns off, and servers `permit` refuses, are
+    /// skipped before any matching. Among the rest the most specific template
+    /// wins, so a catch-all such as `{+x}` cannot take a URI that another
+    /// server's narrower template names. When two servers match equally well,
+    /// the first in server order keeps the URI and the tie is reported.
+    fn template_owner_for_uri(&self, uri: &str, permit: &dyn Fn(&str) -> bool) -> Option<&str> {
+        let mut budget = TEMPLATE_MATCH_BUDGET;
+        let mut best: Option<(TemplateSpecificity, &str, &str)> = None;
+        let mut rival: Option<(&str, &str)> = None;
         for template in &self.resource_templates {
             let Some(uri_template) = template.get("uriTemplate").and_then(|u| u.as_str()) else {
                 continue;
             };
-            if uri_matches_template(uri, uri_template) {
-                return self.template_routes.get(uri_template).map(String::as_str);
+            let Some(owner) = self.template_routes.get(uri_template).map(String::as_str) else {
+                continue;
+            };
+            if !self.policy.allows_server(owner) || !permit(owner) {
+                continue;
+            }
+            let specificity = match match_uri_template(uri, uri_template, &mut budget) {
+                Ok(Some(specificity)) => specificity,
+                Ok(None) => continue,
+                // Unknown ownership is refused, never guessed.
+                Err(TemplateBudgetSpent) => return None,
+            };
+            match best {
+                Some((leading, _, _)) if specificity < leading => {}
+                Some((leading, leader, _)) if specificity == leading => {
+                    if owner != leader {
+                        rival = Some((uri_template, owner));
+                    }
+                }
+                _ => {
+                    best = Some((specificity, owner, uri_template));
+                    rival = None;
+                }
             }
         }
-        None
+        let (_, owner, uri_template) = best?;
+        if let Some((rival_template, rival_owner)) = rival {
+            // No rule can pick between them, so the first server keeps the
+            // read, as it did before specificity counted.
+            report_ambiguous_template(uri_template, owner, rival_template, rival_owner);
+        }
+        Some(owner)
     }
 
     /// Resolve which server owns a `completion/complete` reference, and the
@@ -4839,7 +5140,21 @@ impl Router {
             .resource_server(uri)
             .ok_or_else(|| format!("no server owns resource '{uri}'"))?
             .to_string();
-        let slot = self.authorized_slot(&server_id)?;
+        self.read_resource_on_server(&server_id, uri, cancel, meta, mrtr)
+    }
+
+    /// Read `uri` from `server_id`, the owner the caller already resolved with
+    /// [`Self::resource_server_for`]. Resolving again here could pick a server
+    /// outside the caller's scope.
+    pub fn read_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+        cancel: Option<CancelContext>,
+        meta: Option<&Value>,
+        mrtr: Option<&MrtrRequest>,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
             cancel.as_ref(),
@@ -4858,7 +5173,17 @@ impl Router {
             .resource_server(uri)
             .ok_or_else(|| format!("no server owns resource '{uri}'"))?
             .to_string();
-        let slot = self.authorized_slot(&server_id)?;
+        self.subscribe_resource_on_server(&server_id, uri)
+    }
+
+    /// Subscribe to `uri` on `server_id`, the owner the caller already resolved
+    /// with [`Self::resource_server_for`].
+    pub fn subscribe_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
             None,
@@ -6457,44 +6782,11 @@ mod tests {
             std::env::temp_dir().join(format!("toolport-p09-router-{}", std::process::id())),
         );
         std::fs::create_dir_all(&dir.0).unwrap();
-        let script = dir.0.join("oversized.py");
         let calls = dir.0.join("calls");
-        std::fs::write(
-            &script,
-            r#"import json, os, sys
-for line in sys.stdin:
-    request = json.loads(line)
-    if 'id' not in request:
-        continue
-    method = request['method']
-    if method == 'initialize':
-        result = {'protocolVersion':'2025-06-18','capabilities':{}}
-    elif method == 'tools/list':
-        result = {'tools':[{'name':'echo'}]}
-    elif method == 'tools/call':
-        with open(sys.argv[1], 'a') as calls:
-            calls.write('dispatch\n')
-        for _ in range(2049):
-            os.write(1, b'x' * 8192)
-        os.write(1, b'\n')
-        result = {'ok':True}
-    else:
-        result = {}
-    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
-"#,
-        )
-        .unwrap();
-        let transport = crate::downstream::StdioTransport::spawn(
-            "/usr/bin/python3",
-            &[
-                script.to_string_lossy().into_owned(),
-                calls.to_string_lossy().into_owned(),
-            ],
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let transport = crate::downstream::p09_child::spawn(
+            crate::downstream::p09_child::Mode::RouterDispatch,
+            Some(&calls),
+        );
         struct ObservedReset {
             inner: crate::downstream::StdioTransport,
             seen: std::sync::mpsc::Sender<()>,
@@ -6622,34 +6914,6 @@ for line in sys.stdin:
         let _data = crate::registry::DataDirTestEnv::new(
             "f3-p09-always-oversized-server-trips-breaker-until-cooldown",
         );
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = Scratch(
-            std::env::temp_dir().join(format!("toolport-p09-breaker-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let script = dir.0.join("oversized.py");
-        std::fs::write(
-            &script,
-            r#"import json, os, sys
-for line in sys.stdin:
-    request = json.loads(line)
-    if 'id' not in request: continue
-    method = request['method']
-    if method == 'initialize': result = {'protocolVersion':'2025-06-18','capabilities':{}}
-    elif method == 'tools/list': result = {'tools':[{'name':'echo'}]}
-    elif method == 'tools/call':
-        for _ in range(2049): os.write(1, b'x' * 8192)
-        continue
-    else: result = {}
-    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
-"#,
-        )
-        .unwrap();
         let spawns = Arc::new(AtomicUsize::new(0));
         let counted = spawns.clone();
         let fail_reconnect = Arc::new(AtomicBool::new(false));
@@ -6659,14 +6923,10 @@ for line in sys.stdin:
                 return None;
             }
             counted.fetch_add(1, Ordering::SeqCst);
-            let transport = crate::downstream::StdioTransport::spawn(
-                "/usr/bin/python3",
-                &[script.to_string_lossy().into_owned()],
-                &[],
+            let transport = crate::downstream::p09_child::spawn(
+                crate::downstream::p09_child::Mode::RouterAlwaysOversized,
                 None,
-                false,
-            )
-            .unwrap();
+            );
             Some(DownstreamServer::connect("s".into(), Box::new(transport)).unwrap())
         };
         let mut router = Router::new();
@@ -9427,6 +9687,120 @@ for line in sys.stdin:
         assert_eq!(expanded["contents"][0]["text"], "alpha-body");
     }
 
+    /// Issue #1437: every catalog refresh rebuilds the aggregation, and each
+    /// rebuild re-reported every resource and template collision, 27 million
+    /// lines in a day. Each distinct collision is now reported once, however
+    /// often the catalog is rebuilt; a new one is still reported.
+    #[test]
+    fn a_collision_is_reported_once_across_rebuilds() {
+        struct SharedCatalog;
+        impl Transport for SharedCatalog {
+            fn request(&mut self, method: &str, _params: Value) -> Result<Value, TransportError> {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "resources": {} }
+                    })),
+                    "tools/list" => Ok(json!({ "tools": [] })),
+                    "resources/list" => Ok(json!({
+                        "resources": [{ "uri": "issue1437://project/readme", "name": "readme" }]
+                    })),
+                    "resources/templates/list" => Ok(json!({
+                        "resourceTemplates": [{
+                            "uriTemplate": "issue1437://project/{id}",
+                            "name": "item"
+                        }]
+                    })),
+                    other => Err(TransportError::Fatal(format!("unexpected method {other}"))),
+                }
+            }
+            fn notify(&mut self, _method: &str, _params: Value) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+        fn shared(id: &str) -> DownstreamServer {
+            let mut ds =
+                DownstreamServer::connect(id.to_string(), Box::new(SharedCatalog)).unwrap();
+            ds.load_resources_prompts();
+            ds
+        }
+        let lines = || {
+            COLLISION_LINES.with(|lines| {
+                lines
+                    .borrow()
+                    .iter()
+                    .filter(|l| l.contains("issue1437://"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut router = Router::new();
+        router.add(shared("gitlab-a"));
+        router.add(shared("gitlab-b"));
+        router.add(shared("gitlab-c"));
+        // Two refused claims, each on the URI and on the template.
+        assert_eq!(lines().len(), 4, "{:#?}", lines());
+        for _ in 0..50 {
+            router.refresh_resources();
+            router.refresh_stale_resources();
+            let _ = router.reindexed();
+        }
+        assert_eq!(lines().len(), 4, "{:#?}", lines());
+        assert_eq!(
+            router.resource_server("issue1437://project/readme"),
+            Some("gitlab-a")
+        );
+        router.add(shared("gitlab-d"));
+        let after = lines();
+        assert_eq!(after.len(), 6, "{after:#?}");
+        assert!(
+            after[4..].iter().all(|l| l.contains("'gitlab-d'")),
+            "{after:#?}"
+        );
+    }
+
+    /// Issue #1437: a server whose supervisor is not `Ready` kept the expired
+    /// cache hints of its last connection. `refresh_stale_*` skips it, so
+    /// nothing reset them and every watch tick reported an expired cache,
+    /// refreshing and rebuilding the whole catalog each second.
+    #[test]
+    fn a_server_that_is_not_ready_never_reports_an_expired_cache() {
+        let mut router = supervised_fixture(flaky_connect("s", 0, Arc::new(AtomicU64::new(0))));
+        *router.servers[0]
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hinted_server("s", 5, "public");
+        std::thread::sleep(Duration::from_millis(15));
+        let set = |router: &Router, state: SupervisorState| {
+            router.servers[0]
+                .supervisor
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state = state;
+        };
+        for state in [
+            SupervisorState::Stopped,
+            SupervisorState::Starting,
+            SupervisorState::Degraded,
+            SupervisorState::Backoff,
+            SupervisorState::NeedsAuth,
+            SupervisorState::Stopping,
+        ] {
+            set(&router, state);
+            assert_eq!(router.expired_cache_kinds(), 0, "{state:?}");
+            router.refresh_stale_tools();
+            assert_eq!(router.expired_cache_kinds(), 0, "{state:?} stays quiet");
+        }
+        // Once it is Ready its expired hint is refreshed as before.
+        set(&router, SupervisorState::Ready);
+        assert_ne!(
+            router.expired_cache_kinds() & crate::downstream::change::TOOLS,
+            0
+        );
+    }
+
     #[test]
     fn completion_forwards_prompt_and_resource_template_refs() {
         let mut router = Router::new();
@@ -9452,6 +9826,295 @@ for line in sys.stdin:
         assert_eq!(
             resource["completion"]["values"][0],
             "postgres:resource:postgres://item/{id}:4"
+        );
+    }
+
+    /// A server with `id` whose resource templates are exactly `templates`.
+    fn template_server(id: &str, templates: &[&str]) -> DownstreamServer {
+        let mut server = mock_server(id);
+        server.resource_templates = templates
+            .iter()
+            .map(|template| json!({ "uriTemplate": template, "name": template }))
+            .collect();
+        server
+    }
+
+    /// The work one template match spends, and its answer.
+    fn template_match_cost(uri: &str, template: &str) -> (bool, usize) {
+        let mut budget = TEMPLATE_MATCH_BUDGET;
+        let matched = match_uri_template(uri, template, &mut budget)
+            .unwrap()
+            .is_some();
+        (matched, TEMPLATE_MATCH_BUDGET - budget)
+    }
+
+    /// Seven adjacent `{+x}` before a literal that never matches took 13 million
+    /// recursive calls on this 37-byte URI. The work is now one pass per part.
+    #[test]
+    fn adjacent_template_variables_match_in_linear_work() {
+        let uri = "file:///home/user/project/src/main.rs";
+        let template = "{+a}{+b}{+c}{+d}{+e}{+f}{+g}!";
+        let (matched, cost) = template_match_cost(uri, template);
+        assert!(!matched);
+        assert!(cost <= 8 * (uri.len() + 1), "spent {cost}");
+
+        // The same shape still matches what it should.
+        assert!(uri_matches_template(
+            "abcdefg",
+            "{+a}{+b}{+c}{+d}{+e}{+f}{+g}"
+        ));
+        assert!(!uri_matches_template(
+            "abcdef",
+            "{+a}{+b}{+c}{+d}{+e}{+f}{+g}"
+        ));
+        assert!(uri_matches_template("abcdefg!", template));
+
+        // A literal that cannot start where the URI does ends the match after
+        // one pass, whatever follows it.
+        let (matched, cost) = template_match_cost(uri, "zzz{+a}{+b}{+c}");
+        assert!(!matched);
+        assert_eq!(cost, uri.len() + 1);
+        // Comparing a literal at each place it could start is charged too.
+        let run = "a".repeat(100);
+        let (matched, cost) = template_match_cost(&run, "{+x}aaaaaaaaaa!");
+        assert!(!matched);
+        assert_eq!(cost, 2 * (run.len() + 1) + 99 * 11);
+
+        // At both caps: the longest URI against the most variables allowed.
+        let long_uri = format!("file:///{}", "a/".repeat(4_000));
+        assert!(long_uri.len() <= MAX_URI_MATCH_LEN);
+        let most = format!("{}!", "{+v}".repeat(MAX_TEMPLATE_VARIABLES));
+        let (matched, cost) = template_match_cost(&long_uri, &most);
+        assert!(!matched);
+        assert!(
+            cost <= (MAX_TEMPLATE_VARIABLES + 1) * (long_uri.len() + 1),
+            "spent {cost}"
+        );
+    }
+
+    #[test]
+    fn templates_past_the_variable_or_length_cap_never_match() {
+        let over = "{+v}".repeat(MAX_TEMPLATE_VARIABLES + 1);
+        let (matched, cost) = template_match_cost(&"a".repeat(64), &over);
+        assert!(!matched);
+        assert_eq!(cost, 0, "a refused template costs no matching work");
+        assert!(uri_matches_template(
+            &"a".repeat(64),
+            &"{+v}".repeat(MAX_TEMPLATE_VARIABLES)
+        ));
+        // About 250 variables fit under the template length cap.
+        assert!(!uri_matches_template(
+            "file:///home/user/project/src/main.rs",
+            &format!("{}!", "{+a}".repeat(250))
+        ));
+        let long_literal = format!("x://{}{{id}}", "a".repeat(MAX_TEMPLATE_MATCH_LEN));
+        assert!(!uri_matches_template(
+            &format!("x://{}1", "a".repeat(MAX_TEMPLATE_MATCH_LEN)),
+            &long_literal
+        ));
+        assert!(!uri_matches_template(
+            &"a".repeat(MAX_URI_MATCH_LEN + 1),
+            "{+all}"
+        ));
+        assert!(!uri_matches_template("x://1", "x://{id"));
+
+        // Exactly at each cap still matches.
+        let filler = "a".repeat(MAX_TEMPLATE_MATCH_LEN - "x://{id}".len());
+        let at_cap = format!("x://{filler}{{id}}");
+        assert_eq!(at_cap.len(), MAX_TEMPLATE_MATCH_LEN);
+        assert!(uri_matches_template(&format!("x://{filler}1"), &at_cap));
+        assert!(uri_matches_template(
+            &"a".repeat(MAX_URI_MATCH_LEN),
+            "{+all}"
+        ));
+    }
+
+    #[test]
+    fn template_matching_keeps_segment_and_multibyte_rules() {
+        // One variable is one or more characters; `{var}` stops at a slash.
+        assert!(!uri_matches_template("x://item/", "x://item/{id}"));
+        assert!(!uri_matches_template("x://a/b", "x://{id}"));
+        assert!(uri_matches_template("x://a/b", "x://{+id}"));
+        assert!(uri_matches_template("x://a/b", "x://{a}/{b}"));
+        assert!(!uri_matches_template("x://a/", "x://{a}/{b}"));
+        assert!(uri_matches_template("x://ab", "x://{a}{b}"));
+        assert!(!uri_matches_template("x://a", "x://{a}{b}"));
+        assert!(uri_matches_template("x://a/b.md", "x://{+path}.md"));
+        assert!(!uri_matches_template("x://.md", "x://{+path}.md"));
+        assert!(uri_matches_template("x://a.md.md", "x://{name}.md"));
+        assert!(uri_matches_template("file://café", "file://{name}é"));
+        assert!(uri_matches_template("file://日本/語", "file://{a}/{b}"));
+        assert!(!uri_matches_template("file://日本", "file://{a}本本"));
+        assert!(uri_matches_template("plain://same", "plain://same"));
+        assert!(!uri_matches_template("plain://same2", "plain://same"));
+    }
+
+    /// A catch-all template listed first used to take every read, including
+    /// URIs a later server's narrower template names.
+    #[test]
+    fn the_most_specific_template_owns_a_uri_whatever_the_server_order() {
+        for wide_first in [true, false] {
+            let wide = || template_server("wide", &["{+anything}", "file:///{+path}"]);
+            let narrow = || template_server("narrow", &["file:///repo/{name}"]);
+            let mut router = Router::new();
+            if wide_first {
+                router.add(wide());
+                router.add(narrow());
+            } else {
+                router.add(narrow());
+                router.add(wide());
+            }
+            assert_eq!(
+                router.resource_server("file:///repo/notes.md"),
+                Some("narrow"),
+                "wide_first={wide_first}"
+            );
+            let read = router.read_resource("file:///repo/notes.md").unwrap();
+            assert_eq!(read["contents"][0]["text"], "narrow-body");
+            // Outside the narrow template the wider ones still serve.
+            assert_eq!(
+                router.resource_server("file:///repo/sub/notes.md"),
+                Some("wide")
+            );
+            assert_eq!(router.resource_server("other://thing"), Some("wide"));
+        }
+    }
+
+    /// A tie between two servers keeps the read on the first server, as
+    /// before specificity counted; a narrower template elsewhere still wins.
+    #[test]
+    fn equally_specific_templates_keep_the_first_server() {
+        let mut router = Router::new();
+        router.add(template_server(
+            "first",
+            &["file:///repo/{name}", "notes://{id}"],
+        ));
+        router.add(template_server(
+            "second",
+            &["file:///repo/{path}", "notes://7/{x}"],
+        ));
+        assert_eq!(
+            router.resource_server("file:///repo/notes.md"),
+            Some("first")
+        );
+        let read = router.read_resource("file:///repo/notes.md").unwrap();
+        assert_eq!(read["contents"][0]["text"], "first-body");
+        assert_eq!(router.resource_server("notes://7"), Some("first"));
+        assert_eq!(router.resource_server("notes://7/a"), Some("second"));
+        // Scoped to the second server, it serves the tie itself.
+        assert_eq!(
+            router.resource_server_for("file:///repo/notes.md", &|server| server == "second"),
+            Some("second")
+        );
+        // One server matching twice is not a collision.
+        let mut alone = Router::new();
+        alone.add(template_server("only", &["a://{x}/b", "a://{y}/b"]));
+        assert_eq!(alone.resource_server("a://1/b"), Some("only"));
+    }
+
+    /// A tie is reported once for each pair of templates, however often a read
+    /// runs into it.
+    #[test]
+    fn an_ambiguous_template_pair_is_reported_once() {
+        let lines = || {
+            COLLISION_LINES.with(|lines| {
+                lines
+                    .borrow()
+                    .iter()
+                    .filter(|line| line.contains("tie1503://"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut router = Router::new();
+        router.add(template_server(
+            "first",
+            &["tie1503://a/{x}", "tie1503://b/{x}"],
+        ));
+        router.add(template_server(
+            "second",
+            &["tie1503://a/{y}", "tie1503://b/{y}"],
+        ));
+        assert!(lines().is_empty(), "{:#?}", lines());
+        for _ in 0..5 {
+            assert_eq!(router.resource_server("tie1503://a/1"), Some("first"));
+        }
+        assert_eq!(lines().len(), 1, "{:#?}", lines());
+        assert!(
+            lines()[0].contains("'tie1503://a/{x}' from 'first'")
+                && lines()[0].contains("'tie1503://a/{y}' from 'second'"),
+            "{:#?}",
+            lines()
+        );
+        // Another pair is its own report.
+        assert_eq!(router.resource_server("tie1503://b/1"), Some("first"));
+        assert_eq!(lines().len(), 2, "{:#?}", lines());
+    }
+
+    /// A server the caller cannot reach is skipped before any matching: it can
+    /// neither claim the URI nor spend the caller's matching budget.
+    #[test]
+    fn templates_of_servers_the_caller_cannot_reach_are_never_matched() {
+        let uri = format!("file:///{}", "a/".repeat(4_000));
+        // Enough costly templates to spend the whole lookup budget.
+        let costly: Vec<String> = (0..200)
+            .map(|n| format!("{}!{n}", "{+v}".repeat(MAX_TEMPLATE_VARIABLES)))
+            .collect();
+        let mut hostile_templates: Vec<&str> = costly.iter().map(String::as_str).collect();
+        hostile_templates.push("file:///{+exact}a/");
+        let hostile = || template_server("hostile", &hostile_templates);
+        let honest = || template_server("honest", &["file:///{+path}"]);
+
+        // Reachable, the hostile server exhausts the budget and the read is
+        // refused instead of pinning the thread.
+        let mut open = Router::new();
+        open.add(hostile());
+        open.add(honest());
+        assert_eq!(open.resource_server(&uri), None);
+
+        // Outside the caller's scope it is not matched at all.
+        let only_honest = |server: &str| server == "honest";
+        assert_eq!(open.resource_server_for(&uri, &only_honest), Some("honest"));
+        assert_eq!(
+            open.resource_server_for("file:///x/a/", &only_honest),
+            Some("honest"),
+            "the hostile server's narrower template must not win"
+        );
+        let read = open
+            .read_resource_on_server("honest", "file:///x/a/", None, None, None)
+            .unwrap();
+        assert_eq!(read["contents"][0]["text"], "honest-body");
+
+        // Turned off by this router's policy, the same.
+        let mut scoped = Router::with_policy(ToolPolicy {
+            servers: Some(HashSet::from(["honest".to_string()])),
+            ..Default::default()
+        });
+        scoped.add(hostile());
+        scoped.add(honest());
+        assert_eq!(scoped.resource_server(&uri), Some("honest"));
+        assert_eq!(scoped.resource_server("file:///x/a/"), Some("honest"));
+    }
+
+    /// A concrete resource listed by a server outside the caller's scope does
+    /// not hide a template the caller's own server offers for the same URI.
+    #[test]
+    fn a_concrete_resource_out_of_scope_does_not_block_an_in_scope_template() {
+        let mut other = mock_server("other");
+        other
+            .resources
+            .push(json!({ "uri": "docs://guide", "name": "guide" }));
+        let mut router = Router::new();
+        router.add(other);
+        router.add(template_server("mine", &["docs://{page}"]));
+        assert_eq!(router.resource_server("docs://guide"), Some("other"));
+        assert_eq!(
+            router.resource_server_for("docs://guide", &|server| server == "mine"),
+            Some("mine")
+        );
+        assert_eq!(
+            router.resource_server_for("docs://guide", &|server| server == "nobody"),
+            None
         );
     }
 
@@ -10708,6 +11371,117 @@ for line in sys.stdin:
             slot.supervisor.as_ref().unwrap().lock().unwrap().state,
             SupervisorState::Stopped
         );
+    }
+
+    /// A failing server whose only retry is five minutes away, so nothing but
+    /// the test moves its supervisor.
+    fn failing_fixture(
+        tools: Vec<Value>,
+        calls: Arc<AtomicU64>,
+    ) -> (Router, Arc<ServerSlot>, Instant) {
+        let mut router = Router::new();
+        router.add_supervised(
+            "s".to_string(),
+            tools,
+            flaky_connect("s", usize::MAX, calls),
+            ReconnectBackoff {
+                base: Duration::from_secs(300),
+                cap: Duration::from_secs(300),
+            },
+            json!({"revision":1}),
+        );
+        let slot = Arc::clone(&router.servers[0]);
+        assert!(slot.start(true));
+        assert!(wait_until(|| slot.status().unwrap().failures == 1));
+        let asked = slot
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_demand;
+        (router, slot, asked)
+    }
+
+    fn supervisor_state(slot: &ServerSlot) -> SupervisorState {
+        slot.supervisor.as_ref().unwrap().lock().unwrap().state
+    }
+
+    #[test]
+    fn supervisor_stops_recovering_a_server_nobody_asked_for_and_demand_restarts_it() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-stops-unwanted-recovery");
+        let calls = Arc::new(AtomicU64::new(0));
+        let (router, slot, asked) =
+            failing_fixture(vec![json!({"name":"echo"})], Arc::clone(&calls));
+
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+
+        // A request inside the 15 second floor starts no attempt, but it still
+        // says someone wants the server.
+        let again = asked + Duration::from_secs(10);
+        assert!(!slot.start_at(true, again));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        slot.maintain(again + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+
+        // A call still running keeps recovery going, however long ago it began.
+        slot.handle_calls.fetch_add(1, Ordering::AcqRel);
+        slot.maintain(again + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        slot.handle_calls.fetch_sub(1, Ordering::AcqRel);
+
+        slot.maintain(again + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
+        // Stopped is terminal for the background: even a due retry stays put.
+        assert!(!slot.start_at(false, again + Duration::from_secs(3600)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // It still shows as failed, with no retry promised.
+        let status = &router.pending_statuses()[0];
+        assert_eq!((status.failures, status.retry_in), (1, None));
+        let described = status.describe();
+        assert!(
+            described.starts_with(
+                "stopped after 1 failed attempt(s), the next call to it tries again (last error: "
+            ),
+            "{described}"
+        );
+
+        // The next request does not wait out any schedule, and a second
+        // failure counts on from the first.
+        assert!(slot.start(true));
+        assert!(wait_until(|| slot.status().unwrap().failures == 2));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(slot.status().unwrap().retry_in.is_some());
+    }
+
+    #[test]
+    fn supervisor_keeps_recovering_a_server_whose_catalog_never_loaded() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-recovers-first-catalog");
+        let (_router, slot, asked) = failing_fixture(Vec::new(), Arc::new(AtomicU64::new(0)));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT * 4);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        assert_eq!(slot.status().unwrap().failures, 1);
+        // A server that did connect once is known, even with no tools at all.
+        slot.supervisor.as_ref().unwrap().lock().unwrap().ever_ready = true;
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
+    }
+
+    #[test]
+    fn supervisor_keeps_recovering_a_subscribed_server() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-recovers-subscribed");
+        let (router, slot, asked) =
+            failing_fixture(vec![json!({"name":"echo"})], Arc::new(AtomicU64::new(0)));
+        let subscribed = Arc::new(AtomicBool::new(true));
+        let used = Arc::clone(&subscribed);
+        router.set_subscription_use("s", Arc::new(move || used.load(Ordering::Acquire)));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        subscribed.store(false, Ordering::Release);
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
     }
 
     #[test]

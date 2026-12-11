@@ -1,12 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import userEvent from "@testing-library/user-event";
 import { ClientDetail } from "./ClientDetail";
 import { setLanguage } from "@/lib/i18n";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import {
+  resetClientNotices,
+  setConnectNotice,
+  setDetailNotice,
+  useClientNotices,
+} from "@/lib/clientNotice";
 import {
   importServers,
+  setClientDiscovery,
   previewImportServers,
+  previewClientSetup,
   listClientRecoveries,
   retryClientRecovery,
   type ClientRecovery,
@@ -93,6 +102,7 @@ function emptyRegistry(): Registry {
 }
 
 beforeEach(() => {
+  resetClientNotices();
   vi.mocked(listClientRecoveries).mockResolvedValue([]);
   vi.mocked(importServers).mockReset();
   vi.mocked(previewImportServers).mockReset().mockResolvedValue([]);
@@ -167,6 +177,13 @@ it("uses bulk review storage choices and leaves unsupported servers unchecked", 
       onRegistryChange={vi.fn()}
     />,
   );
+  // The same chevron fold marker as the connect dialogs and GTK's expander.
+  expect(
+    screen
+      .getByText("How importing works")
+      .closest("summary")!
+      .querySelector('[data-slot="disclosure-chevron"]'),
+  ).not.toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Import all (2)" }));
   const choice = await screen.findByRole("checkbox", { name: /Keep PORT in keychain/ });
   expect(choice).not.toBeChecked();
@@ -178,6 +195,214 @@ it("uses bulk review storage choices and leaves unsupported servers unchecked", 
       unsupported: {},
     }),
   );
+});
+
+it("lists backend import candidates by connection, not by registry name", async () => {
+  const remote = {
+    name: "github",
+    transport: "http" as const,
+    command: null,
+    args: [],
+    envKeys: [],
+    url: "https://api.githubcopilot.com/mcp/",
+  };
+  const notes = {
+    ...remote,
+    name: "notes",
+    transport: "stdio" as const,
+    command: "notes-mcp",
+    url: null,
+  };
+  const linear = { ...notes, name: "linear", command: "linear-mcp" };
+  const registry = {
+    ...emptyRegistry(),
+    servers: [{ name: "github" }, { name: "my-notes" }, { name: "linear" }],
+  } as unknown as Registry;
+  vi.mocked(previewImportServers).mockResolvedValue([
+    {
+      ...remote,
+      name: "github (2)",
+      sourceName: "github",
+      key: "remote",
+      connection: "connection:remote",
+      isNew: true,
+    },
+    {
+      ...linear,
+      name: "linear (2)",
+      sourceName: "linear",
+      key: "linear",
+      connection: "connection:linear",
+      isNew: true,
+    },
+  ]);
+  vi.mocked(importServers).mockResolvedValue(emptyRegistry());
+  const onChanged = vi.fn();
+  render(
+    <ClientDetail
+      client={client({
+        servers: [remote, notes],
+        pluginServers: [linear],
+        importableServers: [
+          { ...remote, name: "github (2)" },
+          { ...linear, name: "linear (2)" },
+        ],
+        importableKeys: ["connection:remote", "connection:linear"],
+        managedServerNames: ["notes"],
+      })}
+      registry={registry}
+      onChanged={onChanged}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const card = (name: string) =>
+    screen.getByText(name, { selector: "span.font-medium" }).closest("[data-slot=card]")!;
+  expect(
+    within(card("github (2)") as HTMLElement).getByRole("button", { name: /Import/ }),
+  ).toBeEnabled();
+  expect(within(card("linear (2)") as HTMLElement).getByText("plugin")).toBeVisible();
+  expect(within(card("notes") as HTMLElement).getByText(/in Toolport/)).toBeVisible();
+  expect(screen.queryByText("github", { selector: "span.font-medium" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Import all (2)" }));
+  expect(await screen.findByText("Import as github (2)")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Import 2 servers" }));
+  await waitFor(() => expect(importServers).toHaveBeenCalledWith(["remote", "linear"]));
+  expect(onChanged).toHaveBeenCalled();
+});
+
+it("reviews the row's own server when two servers redact alike", async () => {
+  const twin = (name: string) => ({
+    name,
+    transport: "http" as const,
+    command: null,
+    args: [],
+    envKeys: [],
+    url: "https://example.test/mcp",
+  });
+  vi.mocked(previewImportServers).mockResolvedValue([
+    { ...twin("personal"), key: "key-personal", connection: "c:a", isNew: true },
+    { ...twin("work"), key: "key-work", connection: "c:b", isNew: true },
+  ]);
+  vi.mocked(importServers).mockResolvedValue(emptyRegistry());
+  render(
+    <ClientDetail
+      client={client({
+        servers: [twin("personal"), twin("work")],
+        importableServers: [twin("personal"), twin("work")],
+        importableKeys: ["c:a", "c:b"],
+        managedServerNames: [],
+      })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const work = screen
+    .getByText("work", { selector: "span.font-medium" })
+    .closest("[data-slot=card]") as HTMLElement;
+  await userEvent.click(within(work).getByRole("button", { name: /Import/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Import 1 server" }));
+  await waitFor(() => expect(importServers).toHaveBeenCalledWith(["key-work"]));
+  await userEvent.click(screen.getByRole("button", { name: "Import all (2)" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Import 2 servers" }));
+  await waitFor(() =>
+    expect(importServers).toHaveBeenLastCalledWith(["key-personal", "key-work"]),
+  );
+});
+
+it("lists servers only review can check and confirms them there", async () => {
+  const docs = {
+    name: "docs",
+    transport: "http" as const,
+    command: null,
+    args: [],
+    envKeys: [],
+    url: "https://docs.example.test/mcp",
+  };
+  const context7 = {
+    ...docs,
+    name: "context7",
+    url: "https://context7.example.test/mcp",
+  };
+  vi.mocked(previewImportServers).mockResolvedValue([]);
+  render(
+    <ClientDetail
+      client={client({
+        servers: [docs, context7],
+        importableServers: [],
+        importableKeys: [],
+        managedServerNames: ["context7"],
+        unconfirmedServers: [docs],
+        unconfirmedKeys: ["c:docs"],
+      })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const card = screen
+    .getByText("docs", { selector: "span.font-medium" })
+    .closest("[data-slot=card]") as HTMLElement;
+  expect(
+    within(card).getByText(
+      "Open the review to check whether this is already in Toolport.",
+    ),
+  ).toBeVisible();
+  expect(within(card).queryByText(/in Toolport$/)).toBeNull();
+  expect(screen.queryByText(/Everything here is already in Toolport/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Import all/ })).toBeNull();
+  await userEvent.click(within(card).getByRole("button", { name: "Review" }));
+  expect(await screen.findByText("docs is already in Toolport.")).toBeVisible();
+  // When review still lists it, the review opens on it.
+  vi.mocked(previewImportServers).mockResolvedValue([
+    {
+      ...docs,
+      key: "k:docs",
+      connection: "c:docs",
+      isNew: false,
+      unsupported: "Could not compare docs.",
+    },
+  ]);
+  await userEvent.click(within(card).getByRole("button", { name: "Review" }));
+  expect(await screen.findByRole("dialog")).toBeVisible();
+});
+
+it("shows a refused import inside the review that is still open", async () => {
+  const server = {
+    name: "github",
+    transport: "stdio" as const,
+    command: "npx",
+    args: ["-y", "@acme/github-mcp"],
+    envKeys: [],
+    url: null,
+  };
+  vi.mocked(previewImportServers).mockResolvedValue([
+    { ...server, key: "k:github", connection: "c:a", isNew: true, sourceName: "github" },
+  ]);
+  vi.mocked(importServers).mockRejectedValue(
+    "Server changed. Refresh the client and review again.",
+  );
+  render(
+    <ClientDetail
+      client={client({
+        servers: [server],
+        importableServers: [server],
+        importableKeys: ["c:a"],
+        managedServerNames: [],
+      })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Import all (1)" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Import 1 server" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(
+    await within(dialog).findByText(
+      "Server changed. Refresh the client and review again.",
+    ),
+  ).toBeVisible();
 });
 
 describe("ClientDetail detection errors", () => {
@@ -862,6 +1087,51 @@ it("ends the disconnect line before a kept-entry warning, as GTK does", async ()
   );
 });
 
+it("shows the restart reminder as an info card with a Dismiss button", async () => {
+  uninstallGateway.mockResolvedValue({
+    path: "/fixture/config",
+    restored: [],
+    warnings: [],
+  });
+  render(
+    <ClientDetail
+      client={client({ gatewayInstalled: true, entryState: "managed" })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  await userEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Disconnect" }),
+  );
+  const notice = await screen.findByRole("status");
+  expect(notice).toHaveAttribute("data-slot", "status-card");
+  expect(notice).toHaveAttribute("data-variant", "info");
+  expect(notice).not.toHaveClass("toolport-alert");
+  const dismiss = within(notice).getByRole("button", { name: "Dismiss" });
+  expect(dismiss).toHaveAttribute("data-variant", "ghost");
+  await userEvent.click(dismiss);
+  expect(screen.queryByText("Still connected until restart")).not.toBeInTheDocument();
+});
+
+it("lets the Discovery mode select show its whole label and wrap under its text", () => {
+  render(
+    <ClientDetail
+      client={client()}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const trigger = screen.getByRole("combobox", { name: "Discovery mode" });
+  expect(trigger).not.toHaveClass("w-44");
+  expect(trigger).toHaveClass("w-auto", "max-w-full");
+  const row = trigger.parentElement!;
+  expect(row).toHaveClass("flex", "flex-wrap");
+  expect(row.firstElementChild).toHaveClass("min-w-[min(15rem,100%)]", "flex-1");
+});
+
 it("keeps a keychain warning next to the recovery notice after disconnect", async () => {
   const recovery = "Cursor needs a missing value restored.";
   uninstallGateway.mockResolvedValue({
@@ -1072,4 +1342,386 @@ it("shows the recovery card a Disconnect leaves at once, without a rescan", asyn
   expect(
     within(card).getByText(/WEATHER_API_KEY for weather-demo: keyring locked/),
   ).toBeVisible();
+});
+
+it("draws Disconnect as the tinted destructive trigger", () => {
+  render(
+    <ClientDetail
+      client={client({ gatewayInstalled: true, entryState: "managed" })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const disconnect = screen.getByRole("button", { name: "Disconnect" });
+  expect(disconnect).toHaveAttribute("data-variant", "destructive");
+  expect(disconnect).not.toHaveAttribute("data-confirm");
+  expect(disconnect).toHaveClass("bg-destructive/12", "text-destructive");
+  expect(disconnect.className).not.toMatch(/dark:bg-destructive\/20(\s|$)/);
+});
+
+it("keeps a connect's restart reminder for the Clients list until it is dismissed", async () => {
+  migrateClient.mockResolvedValue({
+    registry: emptyRegistry(),
+    tools: [],
+    servers: [],
+    outcome: { path: "/fixture/client.json", backup: null },
+  });
+  const store = renderHook(() => useClientNotices());
+  const view = render(
+    <ClientDetail
+      client={client()}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: /connect to toolport/i }));
+  await userEvent.click(
+    await within(await screen.findByRole("dialog")).findByRole("button", {
+      name: /connect to toolport/i,
+    }),
+  );
+  await userEvent.click(await screen.findByRole("button", { name: "Done" }));
+  expect(await screen.findByText("Not live yet")).toBeVisible();
+  expect(store.result.current.list).toMatchObject({
+    clientId: "claude-desktop",
+    title: "Not live yet",
+  });
+  // Leaving the page keeps it, for the list and for coming back.
+  view.unmount();
+  render(
+    <ClientDetail
+      client={client()}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  const card = screen.getByText("Not live yet").closest('[data-slot="status-card"]')!;
+  await userEvent.click(
+    within(card as HTMLElement).getByRole("button", { name: "Dismiss" }),
+  );
+  expect(screen.queryByText("Not live yet")).not.toBeInTheDocument();
+  expect(store.result.current).toEqual({ detail: null, list: null });
+});
+
+it("shows a client's list reminder on its details after another client's feedback", () => {
+  const reminder = {
+    clientId: "claude-desktop",
+    title: "Not live yet",
+    text: "Restart Claude Desktop so it loads Toolport.",
+  };
+  setConnectNotice(reminder);
+  // Codex's feedback replaces the details notice; the list still names Claude Desktop.
+  setDetailNotice({ clientId: "codex", title: "refused", text: "" });
+  render(
+    <ClientDetail
+      client={client()}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  expect(screen.getByText("Not live yet")).toBeVisible();
+  expect(screen.queryByText("refused")).not.toBeInTheDocument();
+});
+
+it("offers code mode discovery and explains it once chosen", async () => {
+  const chosen = { ...emptyRegistry(), clientDiscovery: { codex: "code-mode" } };
+  vi.mocked(setClientDiscovery).mockResolvedValue(chosen);
+  const onRegistryChange = vi.fn();
+  const view = render(
+    <ClientDetail
+      client={client({ id: "codex", name: "Codex" })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={onRegistryChange}
+    />,
+  );
+  await userEvent.click(screen.getByRole("combobox", { name: "Discovery mode" }));
+  await userEvent.click(
+    await screen.findByRole("option", { name: "Code mode · scripts" }),
+  );
+  expect(setClientDiscovery).toHaveBeenCalledWith("codex", "code-mode");
+  await waitFor(() => expect(onRegistryChange).toHaveBeenCalledWith(chosen));
+
+  view.rerender(
+    <ClientDetail
+      client={client({ id: "codex", name: "Codex" })}
+      registry={chosen}
+      onChanged={vi.fn()}
+      onRegistryChange={onRegistryChange}
+    />,
+  );
+  expect(
+    screen.getByText(
+      "Search and run scripts. Client per-tool permission rules need Full mode.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Discovery mode" })).toHaveTextContent(
+    "Code mode · scripts",
+  );
+});
+
+it("drops discovery feedback that arrives after the details page closed", async () => {
+  const reminder = {
+    clientId: "cursor",
+    title: "Not live yet",
+    text: "Restart Cursor so it loads Toolport.",
+  };
+  setConnectNotice(reminder);
+  let finish: (registry: Registry) => void = () => {};
+  vi.mocked(setClientDiscovery).mockReturnValue(
+    new Promise<Registry>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const store = renderHook(() => useClientNotices());
+  const view = render(
+    <ClientDetail
+      client={client({ id: "codex", name: "Codex" })}
+      registry={emptyRegistry()}
+      onChanged={vi.fn()}
+      onRegistryChange={vi.fn()}
+    />,
+  );
+  await userEvent.click(screen.getByRole("combobox", { name: "Discovery mode" }));
+  await userEvent.click(await screen.findByRole("option", { name: "Lazy · search" }));
+  expect(setClientDiscovery).toHaveBeenCalledWith("codex", "lazy");
+  view.unmount();
+  await act(async () => finish(emptyRegistry()));
+  expect(store.result.current).toEqual({ detail: reminder, list: reminder });
+});
+
+describe("ClientDetail shared config entries", () => {
+  const registryWithProfiles = (): Registry => ({
+    version: 1,
+    servers: [],
+    profiles: [
+      { id: "work", name: "Work", enabledServerIds: [] },
+      { id: "personal", name: "Personal", enabledServerIds: [] },
+    ],
+    activeProfileId: null,
+    defaultAccessContextId: "local",
+    clientScopes: { windsurf: "work", "devin-cli": "personal" },
+  });
+
+  it("shows the shared badge, locks access, and hides Apply access for a joined client", () => {
+    const detail = (registry: Registry) => (
+      <ClientDetail
+        client={client({
+          id: "devin-cli",
+          name: "Devin CLI",
+          gatewayInstalled: true,
+          entryState: "managed",
+          shared: { joined: true, with: "Devin Desktop", carrierId: "windsurf" },
+        })}
+        registry={registry}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />
+    );
+    const registry = {
+      ...registryWithProfiles(),
+      clientDiscovery: { windsurf: "lazy", "devin-cli": "full" },
+    };
+    const view = render(detail(registry));
+    expect(screen.getByText("Shared with Devin Desktop")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Uses Devin Desktop's access settings (they share one config file).",
+      ),
+    ).toBeInTheDocument();
+    const access = screen.getByRole("combobox", { name: "Access" });
+    const discovery = screen.getByRole("combobox", { name: "Discovery mode" });
+    expect(discovery).toBeDisabled();
+    expect(discovery).toHaveTextContent("Lazy · search");
+    expect(access).toBeDisabled();
+    expect(access).toHaveTextContent("Work");
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+    view.rerender(
+      detail({
+        ...registry,
+        clientScopes: { ...registry.clientScopes, windsurf: "@all-enabled:local" },
+        clientDiscovery: { ...registry.clientDiscovery, windsurf: "grouped" },
+      }),
+    );
+    expect(access).toHaveTextContent("All enabled servers");
+    expect(discovery).toBeDisabled();
+    expect(discovery).toHaveTextContent("Grouped · per-server");
+    view.rerender(
+      detail({
+        ...registry,
+        clientScopes: { ...registry.clientScopes, windsurf: "@default-access:local" },
+      }),
+    );
+    expect(access).toHaveTextContent("Default access (from Settings)");
+  });
+
+  it.each(["managed", "customized"] as const)(
+    "explains what Disconnect does for a joined client with a %s entry",
+    async (entryState) => {
+      render(
+        <ClientDetail
+          client={client({
+            id: "devin-cli",
+            name: "Devin CLI",
+            gatewayInstalled: true,
+            entryState,
+            shared: { joined: true, with: "Devin Desktop", carrierId: "windsurf" },
+          })}
+          registry={registryWithProfiles()}
+          onChanged={vi.fn()}
+          onRegistryChange={vi.fn()}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+      expect(
+        await screen.findByText(
+          "This removes Devin CLI from the shared Toolport connection. The config file and Devin Desktop's setup stay as they are.",
+        ),
+      ).toBeVisible();
+    },
+  );
+
+  it("shows handover in the customized carrier's Disconnect confirmation", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: true,
+          entryState: "customized",
+          shared: { joined: false, with: "Devin CLI" },
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    expect(await screen.findByText(/Toolport stays in it for Devin CLI/)).toBeVisible();
+  });
+
+  it("reviews the unsaved Access choice before joining a shared config file", async () => {
+    const notice =
+      "Devin CLI's own settings (access: Personal, discovery: Auto) will be replaced by Devin Desktop's, because they share one config file.";
+    const review = {
+      configPath: "/fixture/config",
+      backupDir: "/fixture/backups",
+      revision: "reviewed",
+      items: [],
+      gatewaySettings: [],
+      sharedNotice: notice,
+    };
+    const ipc = vi.fn().mockReturnValue(review);
+    mockIPC(ipc);
+    const api = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+    vi.mocked(previewClientSetup).mockImplementationOnce(api.previewClientSetup);
+    render(
+      <ClientDetail
+        client={client({ id: "devin-cli", name: "Devin CLI" })}
+        registry={{ ...registryWithProfiles(), clientScopes: { windsurf: "work" } }}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    try {
+      await userEvent.click(screen.getByRole("combobox", { name: "Access" }));
+      await userEvent.click(await screen.findByRole("option", { name: "Personal" }));
+      await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+      expect(await screen.findByText(notice)).toBeVisible();
+      expect(ipc).toHaveBeenCalledWith("preview_client_setup", {
+        clientId: "devin-cli",
+        quiet: false,
+        profile: "personal",
+      });
+    } finally {
+      clearMocks();
+    }
+  });
+
+  it("blocks confirmation if Connect review reports a customized carrier", async () => {
+    const refusal =
+      "Devin Desktop's Toolport entry in /fixture/config was changed or removed. Disconnect or reconnect Devin Desktop first.";
+    vi.mocked(previewClientSetup).mockRejectedValueOnce(refusal);
+    render(
+      <ClientDetail
+        client={client({ id: "devin-cli", name: "Devin CLI" })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+    expect(await screen.findByText(refusal)).toBeVisible();
+    expect(
+      within(screen.getByRole("dialog")).queryByRole("button", {
+        name: "Connect to Toolport",
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps Access enabled on the carrier and warns on Disconnect that the partner stays connected", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: true,
+          entryState: "managed",
+          shared: { joined: false, with: "Devin CLI" },
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/^Shared with /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/they share one config file/)).not.toBeInTheDocument();
+    const access = screen.getByRole("combobox", { name: "Access" });
+    expect(access).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(access);
+    await userEvent.click(
+      await screen.findByRole("option", { name: "All enabled servers" }),
+    );
+    expect(screen.getByRole("button", { name: "Apply access" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    expect(
+      await screen.findByText(
+        "Devin CLI uses the same config file, so Toolport stays in it for Devin CLI, with the same access settings. This disconnects only Devin Desktop.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("never shows Apply access when disconnected even after changing the pre-connect scope", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: false,
+          entryState: "absent",
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Access" }));
+    await userEvent.click(
+      await screen.findByRole("option", { name: "All enabled servers" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+  });
 });

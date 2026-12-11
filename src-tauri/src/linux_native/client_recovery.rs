@@ -571,7 +571,18 @@ impl ClientPage {
     /// Lists from the recovery files only; it never contacts the credential
     /// store, so it is safe on the UI thread.
     pub(super) fn reload_recoveries(&self) {
-        match crate::clients::recovery::list() {
+        self.recovery_generation
+            .set(self.recovery_generation.get().wrapping_add(1));
+        self.rendered.set(None);
+        self.apply_recoveries(crate::clients::recovery::list());
+    }
+
+    /// Show a recovery listing read here or on a scan's worker.
+    pub(super) fn apply_recoveries(
+        &self,
+        records: Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+    ) {
+        match records {
             Ok(records) => *self.recoveries.borrow_mut() = records,
             Err(error) => self.show_error(&error),
         }
@@ -1910,7 +1921,7 @@ mod tab_order_tests {
             page.detail_notice
                 .borrow()
                 .as_ref()
-                .map(|(id, _)| id.clone()),
+                .map(|(id, _, _)| id.clone()),
             Some("cursor".to_string())
         );
         page.set_recovery_result("cursor", "Cursor: record deleted.".into(), true);

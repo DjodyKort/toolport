@@ -1,9 +1,14 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DetectedClient, McpServer, T3CodeOther } from "@/lib/types";
 import { type ComponentProps, useRef, useState } from "react";
 import { ClientsView, type ConnectAllCard, type T3CodeSeen } from "./ClientsView";
+import {
+  resetClientNotices,
+  setConnectNotice,
+  useClientNotices,
+} from "@/lib/clientNotice";
 import {
   getClientSessions,
   listClientRecoveries,
@@ -578,6 +583,38 @@ describe("ClientsView", () => {
     ).toBeInTheDocument();
   });
 
+  it("describes a code-mode client the way the GTK Clients page does", () => {
+    render(
+      <ClientsView
+        clients={[
+          client({
+            id: "codex",
+            name: "Codex",
+            gatewayInstalled: true,
+            entryState: "managed",
+            servers: [server("toolport", "toolport-gateway"), server("github", "npx")],
+          }),
+        ]}
+        registry={{
+          version: 1,
+          servers: [],
+          profiles: [],
+          activeProfileId: null,
+          clientDiscovery: { codex: "code-mode" },
+        }}
+        onSelectClient={vi.fn()}
+      />,
+    );
+
+    const line = screen.getByText("1 other server · Search and run scripts");
+    expect(line).toHaveAttribute(
+      "title",
+      expect.stringContaining(
+        "Search and run scripts. Client per-tool permission rules need Full mode.",
+      ),
+    );
+  });
+
   it("does not describe a customized gateway entry as connected", () => {
     render(
       <ClientsView
@@ -887,7 +924,7 @@ describe("ClientsView", () => {
         .mockResolvedValueOnce([
           other("muse", "Muse Code", "Muse Code", "unsupported"),
           other("fx", "fx", "My fx", "unsupported", false),
-          other("antigravity", "Antigravity", "Antigravity", "privateHome"),
+          other("antigravity", "Antigravity", "Antigravity", "missingHome"),
         ])
         .mockResolvedValue([]);
       render(
@@ -905,7 +942,7 @@ describe("ClientsView", () => {
         "Not supported by Toolport yet: Muse Code, My fx (fx) (off).",
       );
       expect(card()).toHaveTextContent(
-        "Toolport can't connect Antigravity yet: T3 Code gives it a private settings folder.",
+        "Toolport can't connect Antigravity yet: its home folder doesn't exist yet. Start it once in T3 Code, then refresh Clients.",
       );
       expect(card()).not.toHaveTextContent(/not connected|is connected/);
       expect(within(card() as HTMLElement).queryByRole("button")).not.toBeInTheDocument();
@@ -1030,18 +1067,18 @@ describe("ClientsView", () => {
       expect(card()).not.toHaveTextContent(/not connected|is connected/);
     });
 
-    it("says to add an OpenCode, Grok or Pi home no row covers by hand", async () => {
+    it("says an OpenCode home that doesn't exist yet must be started once", async () => {
       vi.useFakeTimers();
       vi.mocked(t3CodeRevision).mockResolvedValue("a");
       vi.mocked(t3CodeOtherInstances).mockResolvedValue([
-        other("notes", "OpenCode", "Notes", "unlistedOpenCodeHome"),
+        other("notes", "OpenCode", "Notes", "missingHome"),
       ]);
       render(
         <ClientsView clients={[client()]} registry={null} onSelectClient={vi.fn()} />,
       );
       await act(() => vi.advanceTimersByTimeAsync(0));
       expect(card()).toHaveTextContent(
-        "Toolport makes rows only for T3 Code's Claude Code and Codex homes. Once Notes (OpenCode)'s config folder exists, add the opencode folder inside it by hand as a client location to connect it.",
+        "Toolport can't connect Notes (OpenCode) yet: its home folder doesn't exist yet. Start it once in T3 Code, then refresh Clients.",
       );
     });
 
@@ -2020,4 +2057,32 @@ it("keeps a T3 Code home row's label beside its recovery cards", async () => {
   expect(screen.getByText(`${name} is disconnected.`)).toBeInTheDocument();
   expect(screen.getByText(`${name} recovery needs attention.`)).toBeInTheDocument();
   expect(screen.getByText("Used by T3 Code: Codex Extra (off)")).toBeInTheDocument();
+});
+
+it("shows a connect's restart reminder above the list and dismisses it everywhere", async () => {
+  resetClientNotices();
+  const notice = {
+    clientId: "cursor",
+    title: "Not live yet",
+    text: "Restart Cursor so it loads Toolport.",
+  };
+  act(() => setConnectNotice(notice));
+  const store = renderHook(() => useClientNotices());
+  render(<ClientsView clients={[client()]} registry={null} onSelectClient={vi.fn()} />);
+  const card = (await screen.findByText("Not live yet")).closest<HTMLElement>(
+    '[data-slot="status-card"]',
+  )!;
+  expect(card).toHaveAttribute("role", "status");
+  expect(card).toHaveAttribute("data-slot", "status-card");
+  expect(card).toHaveAttribute("data-variant", "info");
+  expect(card).toHaveTextContent("Not live yet");
+  expect(card).toHaveTextContent("Restart Cursor so it loads Toolport.");
+  // Above the list.
+  const list = screen.getByText("Available to connect");
+  expect(
+    card.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await userEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText("Not live yet")).not.toBeInTheDocument();
+  expect(store.result.current).toEqual({ detail: null, list: null });
 });

@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::registry::{ManagedEntry, ServerEntry};
 
+pub(crate) mod backup_local;
 #[cfg(windows)]
 pub(crate) mod backup_permissions;
 pub(crate) mod backup_storage;
@@ -36,7 +37,7 @@ mod reasonix;
 pub(crate) mod reasonix_paths;
 mod synced;
 mod t3code;
-pub use discovery::DiscoveryCapabilities;
+pub use discovery::{chosen_mode as chosen_discovery_mode, DiscoveryCapabilities};
 pub(crate) use locations::folder_key as claude_profile_key;
 #[cfg(feature = "test-support")]
 pub use locations::measure_scan as measure_client_location_scan;
@@ -58,6 +59,7 @@ mod paths_tests;
 pub mod recovery;
 mod relocate;
 mod restore;
+pub(crate) mod shared;
 mod toml_preservation;
 #[cfg(test)]
 mod typed_entries_tests;
@@ -65,6 +67,8 @@ pub(crate) use restore::after_capture_conflict as record_config_capture_conflict
 pub(crate) use restore::after_rollback as record_config_rollback;
 #[cfg(test)]
 mod codex_settings_tests;
+#[cfg(test)]
+mod data_dir_pin_tests;
 pub(crate) mod nanobot;
 pub(crate) mod openclaw;
 mod openhands;
@@ -148,6 +152,19 @@ pub struct DetectedClient {
     /// The T3 Code provider instances that use this config. Empty without T3 Code.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub t3_code: Vec<T3CodeUse>,
+    /// Set when this client's config file holds one Toolport entry for several clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedEntry>,
+}
+
+/// A joined client shows whose entry it uses; the carrier lists who stays on it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedEntry {
+    pub joined: bool,
+    pub with: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier_id: Option<String>,
 }
 
 fn serialize_config_error<S: serde::Serializer>(
@@ -491,6 +508,66 @@ impl CodexValue {
     }
 }
 
+/// Keys a client itself saves into a server's entry, which it edits in place: Pi's
+/// `enabled` switch and how its tools are exposed and kept running, and the `disabled`
+/// switch Antigravity's `agy` writes. A rewrite of Toolport's entry keeps them, they
+/// never make the entry count as changed by hand, and Disconnect takes them out with
+/// the entry.
+fn client_entry_settings(client_id: &str) -> &'static [&'static str] {
+    match client_id.split('@').next().unwrap_or(client_id) {
+        "pi" => &[
+            "enabled",
+            "exposure",
+            "toolExposure",
+            "lifecycle",
+            "idleTimeout",
+        ],
+        "antigravity" => &["disabled"],
+        _ => &[],
+    }
+}
+
+/// `entry` with the [`client_entry_settings`] the client saved into Toolport's current
+/// entry in `path`. Any other client, or a file without such an entry, gets `entry` as
+/// it is.
+fn with_client_settings(
+    client_id: &str,
+    format: Format,
+    path: &Path,
+    entry: &ServerEntry,
+) -> ServerEntry {
+    let mut entry = entry.clone();
+    let keys = client_entry_settings(client_id);
+    if keys.is_empty() || !matches!(format, Format::JsonMcpServers) {
+        return entry;
+    }
+    let Some(root) = read_config_file(path)
+        .ok()
+        .and_then(|text| mutation::value(format, Some(&text)).ok())
+    else {
+        return entry;
+    };
+    let Some(prior) = root["mcpServers"].as_object().and_then(|servers| {
+        servers
+            .get(GATEWAY_ENTRY_NAME)
+            .filter(|value| gateway_edit_matches(GATEWAY_ENTRY_NAME, value["command"].as_str()))
+            .or_else(|| {
+                servers
+                    .iter()
+                    .find(|(name, value)| gateway_edit_matches(name, value["command"].as_str()))
+                    .map(|(_, value)| value)
+            })
+    }) else {
+        return entry;
+    };
+    for key in keys {
+        if let Some(value) = prior.get(*key) {
+            entry.unknown_fields.insert(key.to_string(), value.clone());
+        }
+    }
+    entry
+}
+
 /// Codex, including a Codex home added as a location (`codex@<key>`).
 fn is_codex_client(client_id: &str) -> bool {
     client_id == "codex" || client_id.starts_with("codex@")
@@ -647,8 +724,17 @@ fn client_gateway_entry_needs_rewrite(
     current: &str,
     config_text: Option<&str>,
     handled: &[String],
+    record: Option<&ManagedEntry>,
 ) -> bool {
     gateway_entry_needs_rewrite(entry_name, stored_command, current, config_text)
+        || data_dir_pin_is_stale(
+            client_id,
+            || find_def(client_id).map(|def| def.format),
+            entry_name,
+            stored_command,
+            config_text,
+            record,
+        )
         || (command_is_gateway_binary(stored_command)
             && !codex_entry_missing_settings(client_id, entry_name, config_text, handled, false)
                 .is_empty())
@@ -1002,6 +1088,7 @@ fn resolve_client_config_path(
         "pi" => home.join(".pi").join("agent").join("mcp.json"),
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
+        "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
         "amp" => home.join(".config").join("amp").join("settings.json"),
         // Devin Desktop (formerly Windsurf) and the Devin CLI read one shared file.
         // `~/.codeium/windsurf/mcp_config.json` only feeds Cascade's optional
@@ -1054,6 +1141,11 @@ fn resolve_client_config_path(
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
+        "workbuddy" => home.join(".workbuddy").join("mcp.json"),
+        "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
+        "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
+        "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -1710,6 +1802,7 @@ fn resolve_client_config_path_linux_in(
         "pi" => home.join(".pi").join("agent").join("mcp.json"),
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
+        "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
         // Amp documents this literal home-relative location on Linux.
         "amp" => home.join(".config").join("amp").join("settings.json"),
         "windsurf" | "devin-cli" => config.join("devin").join("mcp_config.json"),
@@ -1753,6 +1846,11 @@ fn resolve_client_config_path_linux_in(
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
+        "workbuddy" => home.join(".workbuddy").join("mcp.json"),
+        "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
+        "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
+        "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -2680,6 +2778,121 @@ fn resolve_kilo_path(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsStrin
     .unwrap_or_else(|| dir.join("kilo.jsonc"))
 }
 
+/// CodeBuddy Code's user folder: a non-blank `CODEBUDDY_CONFIG_DIR`, else `~/.codebuddy`.
+/// A relative value resolves against CodeBuddy's own working directory, which Toolport
+/// cannot know, so it falls back to the default.
+fn codebuddy_home(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    absolute_trimmed(env, "CODEBUDDY_CONFIG_DIR").unwrap_or_else(|| home.join(".codebuddy"))
+}
+
+/// The user-scope files CodeBuddy Code reads, in its order (`PathUtils.getMcpCandidatePaths`
+/// in `@tencent-ai/codebuddy-code` 2.187.0): `.mcp.json` and `mcp.json` in its user folder,
+/// then `.codebuddy.json` in `CODEBUDDY_CONFIG_DIR` or the home folder.
+fn codebuddy_candidates(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> [PathBuf; 3] {
+    let dir = codebuddy_home(home, env);
+    let base = absolute_trimmed(env, "CODEBUDDY_CONFIG_DIR").unwrap_or_else(|| home.to_path_buf());
+    [
+        dir.join(".mcp.json"),
+        dir.join("mcp.json"),
+        base.join(".codebuddy.json"),
+    ]
+}
+
+/// CodeBuddy Code reads and writes the first candidate that exists and creates the first
+/// when none does, so Toolport edits that same file instead of starting a competing one.
+fn resolve_codebuddy_path(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    let candidates = codebuddy_candidates(home, env);
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .unwrap_or(&candidates[0])
+        .clone()
+}
+
+fn codebuddy_path() -> Option<PathBuf> {
+    Some(resolve_codebuddy_path(&home()?, &client_path_env))
+}
+
+/// Validate that a folder name is a non-empty, single normal directory name without traversal or path separators.
+fn is_valid_single_dir_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    let mut components = p.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => {
+            let s = name.to_string_lossy();
+            !s.contains('/') && !s.contains('\\') && s != "." && s != ".."
+        }
+        _ => false,
+    }
+}
+
+fn aiderdesk_home_override(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("AIDER_DESK_HOME_DIR")
+        .and_then(|value| value.into_string().ok())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+/// AiderDesk's config folder: an absolute `AIDER_DESK_HOME_DIR`, else `~/<AIDER_DESK_DIR>`
+/// when `AIDER_DESK_DIR` is a valid single directory name under home, else `~/.aider-desk`.
+pub(crate) fn aiderdesk_dir_from(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(home_dir) = aiderdesk_home_override(env) {
+        return home_dir;
+    }
+
+    if let Some(dir_name) = env("AIDER_DESK_DIR").and_then(|v| v.into_string().ok()) {
+        let trimmed = dir_name.trim();
+        if is_valid_single_dir_name(trimmed) {
+            return home.join(trimmed);
+        }
+    }
+
+    home.join(".aider-desk")
+}
+
+fn resolve_aiderdesk_path(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    aiderdesk_dir_from(home, env).join("mcp-servers.json")
+}
+
+fn aiderdesk_path() -> Option<PathBuf> {
+    resolve_aiderdesk_path_without_home(home().as_deref(), &client_path_env)
+}
+
+fn resolve_aiderdesk_path_without_home(
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(home_dir) = aiderdesk_home_override(env) {
+        return Some(home_dir.join("mcp-servers.json"));
+    }
+
+    Some(resolve_aiderdesk_path(home?, env))
+}
+
+/// Per the maintainer's guidance, ignore empty or relative `SNOWFLAKE_HOME`
+/// values and fall back to `~/.snowflake/cortex/mcp.json`.
+fn cortex_code_path() -> Option<PathBuf> {
+    if let Some(root) = absolute_env_dir(client_path_env("SNOWFLAKE_HOME")) {
+        return Some(root.join("cortex").join("mcp.json"));
+    }
+    client_config_path("cortex-code")
+}
+
 fn lm_studio_path() -> Option<PathBuf> {
     Some(resolve_lm_studio_home(&home()?).join("mcp.json"))
 }
@@ -2708,6 +2921,32 @@ fn lm_studio_default_homes(home: &Path) -> [PathBuf; 2] {
         home.join(".lmstudio"),
         home.join(".cache").join("lm-studio"),
     ]
+}
+
+/// The plain message a write gets when a client's data folder is gone. WorkBuddy and
+/// WorkBuddy AI are desktop apps that create their own folder; Toolport never creates
+/// it, even when it disappears after the Clients page found it.
+pub(crate) fn folder_gone_message(client_id: &str) -> Option<&'static str> {
+    match client_id {
+        "workbuddy" => Some("WorkBuddy's folder is gone. Client config unchanged."),
+        "workbuddy-ai" => Some("WorkBuddy AI's folder is gone. Client config unchanged."),
+        _ => None,
+    }
+}
+
+/// [`folder_gone_message`] for the client whose fixed config file is `path`.
+pub(crate) fn folder_gone_message_for_path(path: &Path) -> Option<&'static str> {
+    ["workbuddy", "workbuddy-ai"]
+        .into_iter()
+        .find(|id| client_config_path(id).is_some_and(|own| own == path))
+        .and_then(folder_gone_message)
+}
+
+/// A client from [`folder_gone_message`] is installed only when its data folder is a
+/// real folder; a stray file with that name is not an install.
+fn data_folder_missing(client_id: &str, config_path: Option<&Path>) -> bool {
+    folder_gone_message(client_id).is_some()
+        && !config_path.and_then(Path::parent).is_some_and(Path::is_dir)
 }
 
 fn amazon_q_dir(home: &Path) -> PathBuf {
@@ -3154,6 +3393,19 @@ fn defs() -> Vec<ClientDef> {
             path: || client_config_path("vscode"),
             plugin_scan: None,
         },
+        // VS Code Insiders: <config>/Code - Insiders/User/mcp.json (same `servers` JSONC shape as VS Code;
+        // https://code.visualstudio.com/docs/agent-customization/mcp-servers).
+        ClientDef {
+            location: None,
+            id: "vscode-insiders",
+            discovery: discovery::capabilities("vscode-insiders"),
+            tool_names: None,
+            name: "VS Code Insiders",
+            format: Format::JsonServers,
+            uses_connectors: false,
+            path: || client_config_path("vscode-insiders"),
+            plugin_scan: None,
+        },
         ClientDef {
             location: None,
             id: "amp",
@@ -3502,6 +3754,79 @@ fn defs() -> Vec<ClientDef> {
         },
         ClientDef {
             location: None,
+            id: "workbuddy",
+            discovery: discovery::capabilities("workbuddy"),
+            tool_names: None,
+            name: "WorkBuddy",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // WorkBuddy, Tencent's desktop agent (China build, `com.tencent.workbuddy.mac`),
+            // reads `mcp.json` (`mcpServers`) in its `product.json` data folder,
+            // `~/.workbuddy` on every OS (`dataFolderName` in the 5.11.3 app bundle's
+            // `cli/product.json`; MCP setup: the Connector guide, workbuddy.ai/docs). Per-project `.workbuddy/mcp.json` files are left
+            // alone. Toolport never creates the folder (see `folder_gone_message`).
+            path: || client_config_path("workbuddy"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "workbuddy-ai",
+            discovery: discovery::capabilities("workbuddy-ai"),
+            tool_names: None,
+            name: "WorkBuddy AI",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // WorkBuddy AI, the international build (`com.workbuddy.workbuddy-ai`), is a
+            // separate app with its own data folder, `~/.workbuddy-ai` (`dataFolderName`
+            // in the 5.11.4 app bundle's `cli/product.json`), and the same `mcp.json`
+            // shape. It never reads the China build's file.
+            path: || client_config_path("workbuddy-ai"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "codebuddy-code",
+            discovery: discovery::capabilities("codebuddy-code"),
+            tool_names: None,
+            name: "CodeBuddy Code",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // Tencent's CodeBuddy Code CLI (`codebuddy`, npm `@tencent-ai/codebuddy-code`).
+            // Its user scope is `~/.codebuddy/.mcp.json` (`mcpServers`, read as JSONC), or the
+            // first existing of `mcp.json` there and `~/.codebuddy.json`; `CODEBUDDY_CONFIG_DIR`
+            // moves all three. Project `.mcp.json` files are left alone.
+            path: codebuddy_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "aiderdesk",
+            discovery: discovery::capabilities("aiderdesk"),
+            tool_names: None,
+            name: "AiderDesk",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // AiderDesk's user-scope MCP config: `~/.aider-desk/mcp-servers.json` (`mcpServers`).
+            // Relocated by an absolute `AIDER_DESK_HOME_DIR` or a single directory name in
+            // `AIDER_DESK_DIR`.
+            path: aiderdesk_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "cortex-code",
+            discovery: discovery::capabilities("cortex-code"),
+            tool_names: None,
+            name: "Snowflake Cortex Code",
+            format: Format::JsonDroidMcpServers,
+            uses_connectors: false,
+            // CLI and Desktop share ~/.snowflake/cortex/mcp.json (mcpServers).
+            // https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file
+            path: cortex_code_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
             id: "tabnine",
             discovery: discovery::capabilities("tabnine"),
             tool_names: None,
@@ -3711,10 +4036,12 @@ pub struct ParsedSnippetServer {
     /// with one are refused rather than saved without it.
     #[serde(skip)]
     pub unsupported_headers: bool,
-    /// The paste sets environment variables. A remote server cannot use them,
-    /// and a vaulted one would go out as its bearer token, so it is refused.
-    #[serde(skip)]
-    pub plain_env: bool,
+    /// A native setting that explicitly names the bearer token variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// Remote environment rows omitted from the paste.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_env: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3753,8 +4080,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // ownership matching and import need both visible as env_keys). Tabnine nests
     // remote headers under `requestInit.headers`, the MCP SDK transport option.
     let mut env: Vec<SnippetEnvVar> = Vec::new();
-    push_new_env(&mut env, def.get("env"));
-    let plain_env = !env.is_empty();
+    for field in ["env", "environment", "envs"] {
+        push_new_env(&mut env, def.get(field));
+    }
     let unsupported_headers = fold_headers(def, &mut env);
     // `type` is the common hint key (VS Code, Droid); Kimi Code marks legacy
     // SSE endpoints with `transport: "sse"` instead. Both mean the same thing
@@ -3763,8 +4091,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // (the value never sits in the file). Surface the var NAME as a value-less
     // env key so import vaults the token and remote connects send it as
     // `Authorization: Bearer` (see `remote::first_vaulted_secret`).
-    if let Some(var) = def.get("bearerTokenEnvVar").and_then(|v| v.as_str()) {
-        if !var.is_empty() && !env.iter().any(|e| e.key == var) {
+    let bearer_env = crate::import_credentials::bearer_env(def).map(String::from);
+    if let Some(var) = &bearer_env {
+        if !env.iter().any(|e| &e.key == var) {
             env.push(SnippetEnvVar {
                 key: var.to_string(),
                 value: None,
@@ -3784,7 +4113,8 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env,
+        skipped_env: Vec::new(),
     }
 }
 
@@ -3957,8 +4287,6 @@ fn refused_header(servers: &[ParsedSnippetServer]) -> Option<claude_add::PasteEr
     let remote = || servers.iter().filter(|server| server.transport != "stdio");
     if remote().any(|server| server.unsupported_headers) {
         Some(claude_add::PasteError::CustomHeader)
-    } else if remote().any(|server| server.plain_env) {
-        Some(claude_add::PasteError::EnvOnRemote)
     } else {
         None
     }
@@ -3984,12 +4312,54 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
     if let Err(error) = claude_add::parse(content.trim()) {
         return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
-    let servers =
+    let mut servers =
         parse_snippet_formats(content).map_err(|_| SnippetError(SnippetErrorKind::Unreadable))?;
-    match refused_header(&servers) {
-        Some(error) => Err(SnippetError(SnippetErrorKind::Command(error))),
-        None => Ok(servers),
+    if let Some(error) = refused_header(&servers) {
+        return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_mut_slice() {
+        // A single paste goes through the editor's typed-row save.
+        if !server.skipped_env.is_empty() {
+            return Err(SnippetError(SnippetErrorKind::Command(
+                claude_add::PasteError::EnvOnRemote,
+            )));
+        }
+        if let Some(bearer) = &server.bearer_env {
+            let has_header = server
+                .env
+                .iter()
+                .any(|row| row.key.eq_ignore_ascii_case("authorization"));
+            if has_header {
+                server.env.retain(|row| {
+                    &row.key != bearer || row.key.eq_ignore_ascii_case("authorization")
+                });
+            } else if let Some(row) = server.env.iter_mut().find(|row| &row.key == bearer) {
+                row.key = "Authorization".into();
+            }
+        }
+    }
+    Ok(servers)
+}
+
+fn filter_remote_snippet(server: &mut ParsedSnippetServer) {
+    if server.transport == "stdio" {
+        return;
+    }
+    server.env.retain(|row| {
+        let keep = crate::import_credentials::remote_row_allowed(
+            &row.key,
+            false,
+            None,
+            server.bearer_env.as_deref(),
+        );
+        if !keep {
+            server.skipped_env.push(row.key.clone());
+        }
+        keep
+    });
 }
 
 /// Parse a pasted config snippet, auto-detecting the format.
@@ -4001,11 +4371,19 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
 /// Unlike `detect_clients`, this includes env-var values because the user
 /// explicitly pasted them.
 pub fn parse_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String> {
-    let servers = parse_snippet_formats(content)?;
-    match refused_header(&servers) {
-        Some(error) => Err(error.message()),
-        None => Ok(servers),
+    let mut servers = parse_snippet_formats(content)?;
+    if let Some(error) = refused_header(&servers) {
+        return Err(error.message());
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_slice() {
+        if !server.skipped_env.is_empty() {
+            return Err(claude_add::PasteError::EnvOnRemote.message());
+        }
+    }
+    Ok(servers)
 }
 
 /// [`parse_snippet`] before the header check.
@@ -4165,20 +4543,125 @@ fn name_from_invocation(command: &str, args: &[String]) -> String {
     command_stem(command)
 }
 
-/// Key an imported server for bulk-import dedupe. The friendly display name
-/// intentionally drops a package scope, so keying on it alone collapses
-/// `@acme/mcp-weather` and `@other/mcp-weather` (both name "weather") during
-/// import (#257). Fold the launched package spec into the key so those stay
-/// distinct, but keep the name as a tiebreaker so two entries for the SAME
-/// package under different names (e.g. `github-personal` and `github-work`,
-/// one token each) both survive instead of silently collapsing to one. Servers
-/// without a recognizable runner package key on name alone, as before.
-pub fn import_dedupe_key(name: &str, command: Option<&str>, args: &[String]) -> String {
-    let name = name.to_ascii_lowercase();
-    match command.and_then(|command| launcher_package_arg(command, args)) {
-        Some(package) => format!("package:{}|name:{}", package.to_ascii_lowercase(), name),
-        None => format!("name:{}", name),
+/// Connection identity for import. Display names and credentials do not identify
+/// an endpoint. Keep transports distinct and compare commands/argv or URLs exactly.
+pub fn connection_key(
+    transport: &str,
+    command: Option<&str>,
+    args: &[String],
+    url: Option<&str>,
+) -> String {
+    if transport == "stdio" {
+        serde_json::to_string(&(transport, command, args)).expect("serializable identity")
+    } else {
+        serde_json::to_string(&(transport, url)).expect("serializable identity")
     }
+}
+
+/// Lowercased names of the client's servers already in Toolport under the one identity
+/// rule (`registry_controller::existing_connection`). A server whose identity cannot be
+/// confirmed is neither managed nor importable.
+pub fn managed_server_names(
+    client: &DetectedClient,
+    registry: &crate::registry::Registry,
+) -> Vec<String> {
+    client
+        .servers
+        .iter()
+        .chain(&client.plugin_servers)
+        .filter(|s| {
+            matches!(
+                crate::registry_controller::existing_connection(
+                    registry,
+                    client,
+                    s,
+                    crate::registry_controller::Confirm::VaultFree
+                ),
+                crate::registry_controller::ConnectionState::Existing(_)
+            )
+        })
+        .map(|s| s.name.to_lowercase())
+        .collect()
+}
+
+/// The client's servers Import would add, deduped by connection (and by name when
+/// they carry env or header keys) and named as they
+/// would be saved (`github (2)` beside an unrelated `github`). Each is paired with its
+/// index in `servers` followed by `plugin_servers`. Only servers that are certainly new
+/// count: an unconfirmed identity is not claimed as importable. The last field is the
+/// opaque connection id the import review carries for the same server.
+pub fn importable_server_slots(
+    client: &DetectedClient,
+    registry: &crate::registry::Registry,
+) -> Vec<(usize, McpServer, String)> {
+    server_slots(client, registry, false)
+}
+
+/// The client's servers that only the keychain could match to one in Toolport, under
+/// their own names, with the same index and connection id fields as
+/// [`importable_server_slots`]. Detection does not read the keychain; review does.
+pub fn unconfirmed_server_slots(
+    client: &DetectedClient,
+    registry: &crate::registry::Registry,
+) -> Vec<(usize, McpServer, String)> {
+    server_slots(client, registry, true)
+}
+
+fn server_slots(
+    client: &DetectedClient,
+    registry: &crate::registry::Registry,
+    unconfirmed: bool,
+) -> Vec<(usize, McpServer, String)> {
+    use crate::registry_controller::{import_connection_key, server_from_detected};
+    // Detection never reads the vault: a server only it could confirm is unconfirmed.
+    let names = crate::registry_controller::import_candidates(
+        std::slice::from_ref(client),
+        registry,
+        crate::registry_controller::Confirm::VaultFree,
+    )
+    .into_iter()
+    .filter(|c| c.unknown.is_some() == unconfirmed)
+    .map(|c| (import_connection_key(&c.entry), c.name))
+    .collect::<std::collections::HashMap<_, _>>();
+    let mut seen = std::collections::HashSet::new();
+    client
+        .servers
+        .iter()
+        .chain(&client.plugin_servers)
+        .enumerate()
+        .filter_map(|(index, server)| {
+            let key = import_connection_key(&server_from_detected(server, &client.id));
+            if !seen.insert(key.clone()) {
+                return None;
+            }
+            let mut server = server.clone();
+            server.name = names.get(&key)?.clone();
+            Some((index, server, key))
+        })
+        .collect()
+}
+
+/// [`importable_server_slots`] without the indices.
+pub fn importable_servers(
+    client: &DetectedClient,
+    registry: &crate::registry::Registry,
+) -> Vec<McpServer> {
+    importable_server_slots(client, registry)
+        .into_iter()
+        .map(|(_, server, _)| server)
+        .collect()
+}
+
+/// `name`, or `name (2)`, `name (3)` and so on, whichever no name in `names` already
+/// uses (ignoring ASCII case).
+pub fn distinct_import_name(name: &str, names: &[String]) -> String {
+    let mut candidate = name.to_owned();
+    let mut suffix = 2;
+    while names.iter().any(|n| n.eq_ignore_ascii_case(&candidate)) {
+        candidate = format!("{name} ({suffix})");
+        suffix += 1;
+    }
+    candidate
 }
 
 /// Parse a JSON snippet, trying each known wrapper key, then a bare server object.
@@ -4366,7 +4849,6 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 })
                 .unwrap_or_default();
             let type_hint = def.get("type").and_then(|t| t.as_str());
-            let plain_env = !env.is_empty();
             let unsupported_headers =
                 fold_headers(&serde_json::to_value(def).unwrap_or_default(), &mut env);
             let transport = classify(&command, &url, type_hint);
@@ -4378,7 +4860,8 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 url,
                 env,
                 unsupported_headers,
-                plain_env,
+                bearer_env: None,
+                skipped_env: Vec::new(),
             }
         })
         .collect();
@@ -4446,7 +4929,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4457,7 +4939,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4496,7 +4979,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4507,7 +4989,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4555,7 +5038,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     })
                     .unwrap_or_default();
 
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
 
@@ -4567,7 +5049,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4645,6 +5128,26 @@ fn parse_json(content: &str, key: &str) -> Result<Vec<McpServer>, String> {
     }
     servers.sort_by_key(|s| s.name.to_lowercase());
     Ok(servers)
+}
+
+/// The servers under `key` in a project's own MCP file (`.mcp.json`, `.vscode/mcp.json`),
+/// each with its raw definition, parsed the way detection parses an agent's file.
+pub(crate) fn project_servers(
+    content: &str,
+    key: &str,
+) -> Result<Vec<(McpServer, serde_json::Value)>, String> {
+    let doc = parse_json_value(content)?;
+    Ok(parse_json(content, key)?
+        .into_iter()
+        .map(|server| {
+            let def = doc
+                .get(key)
+                .and_then(|servers| servers.get(&server.name))
+                .cloned()
+                .unwrap_or_default();
+            (server, def)
+        })
+        .collect())
 }
 
 fn parse_qwen_json(content: &str) -> Result<Vec<McpServer>, String> {
@@ -4762,10 +5265,6 @@ fn opencode_server_with_values(
     }
     env.sort_by(|left, right| left.key.cmp(&right.key));
     env.dedup_by(|left, right| left.key == right.key);
-    let plain_env = obj
-        .get("environment")
-        .and_then(|environment| environment.as_object())
-        .is_some_and(|environment| !environment.is_empty());
     let unsupported_headers = obj
         .get("headers")
         .and_then(|headers| headers.as_object())
@@ -4787,7 +5286,8 @@ fn opencode_server_with_values(
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env: None,
+        skipped_env: Vec::new(),
     }))
 }
 
@@ -4955,6 +5455,9 @@ fn install_override(id: &str) -> Option<PathBuf> {
         // stable user-scope data root created by Junie.
         "junie" => Some(home()?.join(".junie")),
         "zcode" => Some(home()?.join(".zcode")),
+        // The legacy `~/.codebuddy.json` sits in the home folder, so its parent says
+        // nothing; CodeBuddy Code creates its user folder on first run.
+        "codebuddy-code" => Some(codebuddy_home(&home()?, &client_path_env)),
         // The state dir OpenClaw creates on its first run.
         "openclaw" => Some(openclaw_dirs()?.state),
         // The persistence dir the OpenHands CLI creates on its first run.
@@ -4988,6 +5491,8 @@ fn read_client(def: &ClientDef) -> DetectedClient {
         Vec::new()
     };
 
+    // The native path for the folder check; `config_path` below is only for display.
+    let native_path = resolved_definition_path(def).ok();
     let build = |config_path: String,
                  config_exists: bool,
                  servers: Vec<McpServer>,
@@ -5016,7 +5521,8 @@ fn read_client(def: &ClientDef) -> DetectedClient {
         let app_present =
             !def.location.as_ref().is_some_and(|row| {
                 locations::is_t3_home(row) && !t3code::path_is_safe(&row.config_path)
-            }) && app_present_with_override(&config_path, config_exists, install_marker.as_deref());
+            }) && app_present_with_override(&config_path, config_exists, install_marker.as_deref())
+                && !data_folder_missing(def.id, native_path.as_deref());
         DetectedClient {
             id: def
                 .location
@@ -5045,6 +5551,7 @@ fn read_client(def: &ClientDef) -> DetectedClient {
             error,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     };
 
@@ -5089,6 +5596,18 @@ fn read_client(def: &ClientDef) -> DetectedClient {
                 Some(error),
             ),
         };
+    }
+
+    // A client from `folder_gone_message` is there only when its data folder is a real
+    // folder: a missing folder, or a stray file with its name, is no install and no config.
+    if folder_gone_message(def.id).is_some() && mutation::read(&path).is_none() {
+        match path.parent().map(std::fs::metadata) {
+            Some(Ok(meta)) if !meta.is_dir() => return build(config_path, false, Vec::new(), None),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return build(config_path, false, Vec::new(), None)
+            }
+            _ => {}
+        }
     }
 
     if mutation::read(&path).is_none() {
@@ -5190,6 +5709,7 @@ fn config_error_row(id: &str, name: &str, path: String, error: String) -> Detect
         error: Some(error),
         claude_profile: None,
         t3_code: Vec::new(),
+        shared: None,
     }
 }
 
@@ -5341,6 +5861,22 @@ fn detect_clients_for_display_in(
 }
 
 fn location_launch_id(format: Format, name: &str, text: &str) -> Result<Option<String>, String> {
+    entry_env_value_with_legacy(
+        format,
+        name,
+        text,
+        crate::brand::CLIENT_ID,
+        crate::brand::CLIENT_ID_LEGACY,
+    )
+}
+
+fn entry_env_value_with_legacy(
+    format: Format,
+    name: &str,
+    text: &str,
+    key: &str,
+    legacy: &str,
+) -> Result<Option<String>, String> {
     let value = mutation::value(format, Some(text))?;
     let container = moved::server_container(format, &value);
     let entry = if matches!(format, Format::YamlMcpServersList) {
@@ -5358,8 +5894,8 @@ fn location_launch_id(format: Format, name: &str, text: &str) -> Result<Option<S
     Ok(entry
         .and_then(|entry| {
             entry[env_key]
-                .get(crate::brand::CLIENT_ID)
-                .or_else(|| entry[env_key].get(crate::brand::CLIENT_ID_LEGACY))
+                .get(key)
+                .or_else(|| entry[env_key].get(legacy))
         })
         .and_then(|value| value.as_str())
         .map(str::to_string))
@@ -5398,7 +5934,7 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
-            let config_exists = path.is_some_and(|path| path.is_file());
+            let config_exists = path.as_ref().is_some_and(|path| path.is_file());
             DetectedClient {
                 id: def.client_id().into(),
                 name: def
@@ -5410,7 +5946,8 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 location_removable: def.location.as_ref().is_some_and(|row| row.manual),
                 location_kept_by_t3_code: false,
                 discovery: def.discovery,
-                app_present: app_present_for(&config_path, config_exists),
+                app_present: app_present_for(&config_path, config_exists)
+                    && !data_folder_missing(def.id, path.as_deref()),
                 config_path,
                 config_exists,
                 servers: Vec::new(),
@@ -5420,6 +5957,7 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 error: None,
                 claude_profile: None,
                 t3_code: Vec::new(),
+                shared: None,
             }
         })
         .collect()
@@ -5585,6 +6123,7 @@ pub fn apply_entry_states(clients: &mut [DetectedClient], managed: &HashMap<Stri
         // Keep gateway_installed aligned with identity presence (not ownership).
         client.gateway_installed = client.entry_state != GatewayEntryState::Absent;
     }
+    shared::classify(clients, managed);
 }
 
 // ---------------------------------------------------------------------------
@@ -5625,6 +6164,23 @@ pub struct WriteOutcome {
     pub existed_before: bool,
 }
 
+impl WriteOutcome {
+    /// An outcome for `path` that wrote nothing.
+    pub(crate) fn unchanged(path: &Path) -> Self {
+        Self {
+            existed_before: true,
+            path: path.display().to_string(),
+            backup: None,
+            managed: None,
+            restored: Vec::new(),
+            used_move_record: false,
+            revision: None,
+            warnings: Vec::new(),
+            recovery_path: None,
+        }
+    }
+}
+
 fn revision_outcome(
     client_id: &str,
     path: &Path,
@@ -5633,6 +6189,9 @@ fn revision_outcome(
     let existed_before = mutation::exists(path);
     let mut outcome = write()?;
     outcome.existed_before = existed_before;
+    if let Some(managed) = outcome.managed.as_mut() {
+        managed.config_path = Some(path.to_string_lossy().into_owned());
+    }
     let path = Path::new(&outcome.path);
     outcome.recovery_path = Some(restore::record_path(client_id, path)?);
     outcome.revision = if mutation::exists(path) {
@@ -5814,7 +6373,11 @@ impl PurgeBackupClient {
                 "config.json",
             ],
             "amp" => &["settings.jsonc"],
+            "codebuddy-code" => &["mcp.json", ".codebuddy.json"],
             "amazon-q" => &["default.json"],
+            // The hook settings files `toolport hook` backs up before editing.
+            "claude-code" => &["settings.json"],
+            "codex" => &["hooks.json"],
             _ => &[],
         };
         basenames.extend(alternates.iter().map(|name| name.to_string()));
@@ -5915,6 +6478,40 @@ fn epoch_millis() -> u128 {
 /// check, so this only guards against an abnormally huge regular file.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The larger bound a Disconnect reads under. A whole-app-state file such as
+/// `~/.claude.json` can outgrow [`MAX_CONFIG_BYTES`], and refusing it would leave
+/// Toolport's entry in that client with no way to take it out. Reading, parsing,
+/// re-serializing, and backing up a file at this bound can spike peak memory to a
+/// few gigabytes, so it stays bounded and scoped strictly to Disconnect.
+pub(crate) const MAX_DISCONNECT_CONFIG_BYTES: u64 = 512 * 1024 * 1024;
+
+thread_local! {
+    static DISCONNECT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The size limit for client config reads on this thread: the larger
+/// Disconnect bound inside [`with_disconnect_read_limit`], else
+/// [`MAX_CONFIG_BYTES`].
+pub(crate) fn config_read_limit() -> u64 {
+    if DISCONNECT_READS.with(std::cell::Cell::get) {
+        MAX_DISCONNECT_CONFIG_BYTES
+    } else {
+        MAX_CONFIG_BYTES
+    }
+}
+
+/// Run a Disconnect with the larger read bound, on this thread only.
+pub(crate) fn with_disconnect_read_limit<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISCONNECT_READS.with(|slot| slot.set(self.0));
+        }
+    }
+    let _reset = Reset(DISCONNECT_READS.with(|slot| slot.replace(true)));
+    run()
+}
+
 /// Read authenticated, byte-exact rollback data bound to this client config.
 pub(crate) fn read_client_backup(path: &Path, source: &Path) -> Result<String, String> {
     backup_storage::read_exact(path, source)
@@ -5949,7 +6546,31 @@ fn is_toolport_backup(path: &Path) -> bool {
     canonical(parent) == canonical(&root)
 }
 
+/// An operating system error ("Permission denied (os error 13)") names no file, so say
+/// which config it was about. Toolport's own messages are left as they are.
+pub(crate) fn name_file_in_error(path: &Path, error: String) -> String {
+    if !error.contains("(os error") {
+        return error;
+    }
+    let shown = home()
+        .and_then(|home| {
+            path.strip_prefix(&home)
+                .ok()
+                .map(|rest| format!("~/{}", rest.display()))
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    if !error.contains(&shown) && !error.contains(&*path.to_string_lossy()) {
+        format!("{shown}: {error}")
+    } else {
+        error
+    }
+}
+
 fn read_config_file_disk(path: &Path) -> Result<String, String> {
+    read_config_file_unnamed(path).map_err(|error| name_file_in_error(path, error))
+}
+
+fn read_config_file_unnamed(path: &Path) -> Result<String, String> {
     // `metadata` follows symlinks, so this reflects the real target's type/size.
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
@@ -5958,12 +6579,12 @@ fn read_config_file_disk(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    if meta.len() > MAX_CONFIG_BYTES {
+    let limit = config_read_limit();
+    if meta.len() > limit {
         return Err(format!(
-            "{} is {} bytes, larger than the {}-byte config limit",
+            "{} is {} bytes, larger than the {limit}-byte config limit",
             path.display(),
             meta.len(),
-            MAX_CONFIG_BYTES
         ));
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -6018,7 +6639,7 @@ fn backup_file_named(
     backup_name: &str,
 ) -> Result<Option<PathBuf>, String> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {}
+        Ok(meta) if meta.is_file() && meta.len() <= config_read_limit() => {}
         // Genuinely missing: nothing to back up yet, and the caller may create
         // the file from scratch. Special file or oversized: deliberately nothing
         // safe to back up (kept from the original behaviour).
@@ -6045,15 +6666,19 @@ fn backup_file_named(
         }
         stamp += 1;
     };
-    crate::registry::atomic_write(
+    let encoded = backup_storage::encode_backup(
         &dest,
-        &backup_storage::encode_backup(
-            &dest,
-            &read_config_file(path)?,
-            mutation::is_disconnecting(),
-            path,
-        )?,
+        &read_config_file(path)?,
+        mutation::is_disconnecting(),
+        path,
     )?;
+    if let Err(error) = crate::registry::atomic_write(&dest, &encoded) {
+        // The vault entries it sealed belong to no file: release them.
+        if let Err(release) = backup_storage::release_encoded(&dest, &encoded) {
+            eprintln!("toolport: unwritten client backup entries left for cleanup: {release}");
+        }
+        return Err(error);
+    }
     if !attempt::created(&dest, &dir, backup_name) {
         prune_backups(&dir, backup_name);
     }
@@ -6126,6 +6751,17 @@ pub(crate) mod attempt {
             let data = crate::registry::conduit_dir().ok_or("Could not resolve data dir")?;
             let _lock = crate::registry::lock_at(&data.join("client-config-mutation"))?;
             for path in self.created {
+                // The file goes first, then the vault entries its text named:
+                // a file that cannot be removed keeps everything it refers to.
+                // One that cannot be read stays too, so a later cleanup can
+                // still release what it names.
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(format!("Could not read {}: {error}", path.display()))
+                    }
+                };
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -6133,8 +6769,54 @@ pub(crate) mod attempt {
                         return Err(format!("Could not remove {}: {error}", path.display()))
                     }
                 }
+                if let Some(text) = text {
+                    if let Err(error) = super::backup_storage::release_encoded(&path, &text) {
+                        eprintln!(
+                            "toolport: entries of undone backup {} left for cleanup: {error}",
+                            path.display()
+                        );
+                    }
+                }
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A backup that cannot be read is kept, with its vault entries, and
+        /// the error is reported; one already gone is fine.
+        #[test]
+        fn undo_keeps_a_backup_it_cannot_read() {
+            let _data = crate::registry::DataDirTestEnv::new("attempt-undo-unreadable");
+            let dir = crate::registry::conduit_dir()
+                .unwrap()
+                .join("backups/cursor");
+            // Unreadable as text for any user, root included: a folder.
+            let path = dir.join("1-mcp.json");
+            std::fs::create_dir_all(&path).unwrap();
+            let attempt = Attempt {
+                created: vec![path.clone(), dir.join("2-gone.json")],
+                prunes: Vec::new(),
+            };
+            let refused = attempt.undo();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Could not read")),
+                "{refused:?}"
+            );
+            assert!(path.exists(), "an unreadable backup is kept");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let attempt = Attempt {
+                created: vec![dir.join("2-gone.json"), path.clone()],
+                prunes: Vec::new(),
+            };
+            attempt.undo().unwrap();
+            assert!(!path.exists());
         }
     }
 }
@@ -9024,9 +9706,159 @@ fn files_have_same_bytes(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// The variable that names the gateway's data folder outright.
+const DATA_DIR_ENV: &str = "TOOLPORT_DATA_DIR";
+
+/// The data folder a gateway entry names for `client_id`, or `None` when the entry
+/// leaves it to the gateway.
+///
+/// On Linux and the BSDs the gateway finds its data folder through `XDG_CONFIG_HOME`.
+/// A location row (any row that is not a client's main config, such as a T3 Code
+/// home or a folder added by hand) is a client run with its own home, and some of
+/// those homes set their own `XDG_CONFIG_HOME` (T3 Code's OpenCode instances, which
+/// pass it on to MCP servers). The gateway would then open an empty registry, so
+/// these entries name this Toolport's folder. Main rows run in the user's own
+/// environment and stay as they are, so no existing entry changes. macOS and Windows
+/// never read `XDG_CONFIG_HOME` for it, and on Windows an explicit folder would skip
+/// the redirect check a gateway inside a packaged app needs, so nothing is pinned there.
+pub(crate) fn pinned_data_dir(client_id: &str) -> Option<String> {
+    if !cfg!(all(unix, not(target_os = "macos"))) || !client_id.contains('@') {
+        return None;
+    }
+    // A relative folder would be read against the client's working directory.
+    crate::registry::conduit_dir()
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| dir.to_str().map(str::to_string))
+}
+
+/// The environment Toolport's gateway entry for `client_id` carries, for tests that
+/// start the gateway the way a client would.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn gateway_entry_env(client_id: &str) -> Vec<(String, String)> {
+    gateway_entry_env_vars(None, client_id)
+        .into_iter()
+        .filter_map(|var| Some((var.key, var.value?)))
+        .collect()
+}
+
+/// Whether a location row's entry names a data folder other than this Toolport's,
+/// as after the `Conduit` folder was renamed. Only a pin this Toolport wrote (its
+/// ownership record holds the same value) counts: a pin from another Toolport on its
+/// own data folder, or one the user set by hand, is theirs and stays. An entry
+/// without a pin is left alone.
+fn data_dir_pin_is_stale(
+    client_id: &str,
+    format: impl FnOnce() -> Option<Format>,
+    entry_name: &str,
+    stored_command: &str,
+    config_text: Option<&str>,
+    record: Option<&ManagedEntry>,
+) -> bool {
+    let Some(written) = record
+        .and_then(|record| record.env.get(DATA_DIR_ENV))
+        .filter(|written| !written.is_empty())
+    else {
+        return false;
+    };
+    // Only location rows carry a pin; read the entry before resolving the data folder.
+    if !client_id.contains('@') || !command_is_gateway_binary(stored_command) {
+        return false;
+    }
+    // Entries without the key anywhere in the file need no parse or location lookup.
+    let Some(pinned) = config_text
+        .filter(|text| text.contains(DATA_DIR_ENV))
+        .and_then(|text| {
+            format().and_then(|format| entry_env_value(format, text, entry_name, DATA_DIR_ENV))
+        })
+    else {
+        return false;
+    };
+    pinned == *written && pinned_data_dir(client_id).is_some_and(|current| pinned != current)
+}
+
+/// Keep a pin in `entry` that the file had and this Toolport did not write, when a
+/// scan or start-up pass rewrites the entry for another reason. Returns whether it did.
+fn keep_foreign_data_dir_pin(
+    entry: &mut ServerEntry,
+    format: Format,
+    text: &str,
+    entry_name: &str,
+    record: Option<&ManagedEntry>,
+) -> bool {
+    let Some(prior) = entry_env_value(format, text, entry_name, DATA_DIR_ENV) else {
+        if record
+            .and_then(|record| record.env.get(DATA_DIR_ENV))
+            .is_some_and(|written| !written.is_empty())
+        {
+            entry.env.retain(|var| var.key != DATA_DIR_ENV);
+        }
+        return false;
+    };
+    if !prior.is_empty() && record.and_then(|record| record.env.get(DATA_DIR_ENV)) == Some(&prior) {
+        return false;
+    }
+    entry.env.retain(|var| var.key != DATA_DIR_ENV);
+    entry.env.push(crate::registry::EnvVar {
+        key: DATA_DIR_ENV.into(),
+        value: Some(prior),
+        secret: false,
+        unknown_fields: Default::default(),
+    });
+    true
+}
+
+/// The string value of `key` in the environment of the entry named `name`, read from
+/// the parsed config (not by searching the text, which may quote the name elsewhere).
+fn entry_env_value(format: Format, text: &str, name: &str, key: &str) -> Option<String> {
+    let value = mutation::value(format, Some(text)).ok()?;
+    let container = moved::server_container(format, &value);
+    let entry = if matches!(format, Format::YamlMcpServersList) {
+        container
+            .as_array()?
+            .iter()
+            .find(|entry| entry["name"] == name)?
+    } else {
+        container.get(name)?
+    };
+    let env_key = match format {
+        Format::JsonOpenCodeMcp => "environment",
+        Format::YamlExtensions => "envs",
+        _ => "env",
+    };
+    entry[env_key].get(key)?.as_str().map(str::to_string)
+}
+
 fn gateway_entry(profile: Option<&str>, client_id: &str) -> Result<ServerEntry, String> {
     let path =
         resolve_gateway_path_for_launch()?.ok_or("Could not locate the toolport-gateway binary")?;
+    let env = gateway_entry_env_vars(profile, client_id);
+    let unknown_fields = gateway_entry_client_fields(client_id);
+    Ok(ServerEntry {
+        enabled: false,
+        inherit_env: false,
+        id: GATEWAY_ENTRY_NAME.to_string(),
+        name: GATEWAY_ENTRY_NAME.to_string(),
+        transport: "stdio".to_string(),
+        command: Some(path.to_string_lossy().into_owned()),
+        args: Vec::new(),
+        env,
+        url: None,
+        source: Some("toolport".to_string()),
+        disabled_tools: Vec::new(),
+        hide_prompts: false,
+        prefer_modern: false,
+        cwd: None,
+        client_credentials: None,
+        request_timeout_ms: None,
+        initialize_timeout_ms: None,
+        launch: None,
+        unknown_fields,
+    })
+}
+
+/// The environment of Toolport's gateway entry for `client_id`.
+fn gateway_entry_env_vars(profile: Option<&str>, client_id: &str) -> Vec<crate::registry::EnvVar> {
     let env_var = |k: &str, v: &str| crate::registry::EnvVar {
         key: k.to_string(),
         value: Some(v.to_string()),
@@ -9055,27 +9887,10 @@ fn gateway_entry(profile: Option<&str>, client_id: &str) -> Result<ServerEntry, 
     if let Some(p) = profile.map(str::trim).filter(|p| !p.is_empty()) {
         env.push(env_var(crate::brand::PROFILE, p));
     }
-    let unknown_fields = gateway_entry_client_fields(client_id);
-    Ok(ServerEntry {
-        enabled: false,
-        inherit_env: false,
-        id: GATEWAY_ENTRY_NAME.to_string(),
-        name: GATEWAY_ENTRY_NAME.to_string(),
-        transport: "stdio".to_string(),
-        command: Some(path.to_string_lossy().into_owned()),
-        args: Vec::new(),
-        env,
-        url: None,
-        source: Some("toolport".to_string()),
-        disabled_tools: Vec::new(),
-        hide_prompts: false,
-        cwd: None,
-        client_credentials: None,
-        request_timeout_ms: None,
-        initialize_timeout_ms: None,
-        launch: None,
-        unknown_fields,
-    })
+    if let Some(dir) = pinned_data_dir(client_id) {
+        env.push(env_var(DATA_DIR_ENV, &dir));
+    }
+    env
 }
 
 fn main_location_identity_changed(id: &str, prior: Option<&str>) -> bool {
@@ -9319,6 +10134,12 @@ fn edit_json_gateway_body(
                 .unwrap()
                 .insert("tools".into(), serde_json::json!(["*"]));
         }
+        // Settings the client keeps in Toolport's entry (Pi's), never over its shape.
+        if let Some(fields) = value.as_object_mut() {
+            for (key, setting) in &entry.unknown_fields {
+                fields.entry(key.clone()).or_insert_with(|| setting.clone());
+            }
+        }
         servers.insert(GATEWAY_ENTRY_NAME.to_string(), value);
     }
 
@@ -9467,6 +10288,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "openclaw"
             | "nanobot"
             | "tabnine-cli"
+            | "codebuddy-code"
     )
 }
 
@@ -9499,7 +10321,8 @@ fn install_or_remove_inner(
     if let Some(record) = managed.as_mut().filter(|_| is_codex_client(client_id)) {
         record.codex_settings = codex_setting_keys(false);
     }
-    edit_format(def.format, &path, entry, lenient)?;
+    let entry = entry.map(|entry| with_client_settings(client_id, def.format, &path, entry));
+    edit_format(def.format, &path, entry.as_ref(), lenient)?;
     Ok(WriteOutcome {
         existed_before: true,
         path: path.display().to_string(),
@@ -9568,8 +10391,9 @@ fn backfill_gateway_identity(
     path: &Path,
     entry_name: &str,
     id: &str,
+    writer: &str,
 ) -> Result<(), String> {
-    backup_file(id, path)?;
+    backup_file(writer, path)?;
     moved::backfill_identity(def.format, path, entry_name, id)
 }
 
@@ -9594,6 +10418,7 @@ pub fn install_gateway_for(
     keep: Option<&[String]>,
 ) -> Result<WriteOutcome, String> {
     let mut entry = gateway_entry(profile, client_id)?;
+    let mut kept_pin = false;
     if let Some(handled) = keep {
         let def = find_def(client_id).ok_or("Unknown client")?;
         let path = resolved_definition_path(&def)?;
@@ -9610,8 +10435,20 @@ pub fn install_gateway_for(
             handled,
             &mut entry,
         );
+        let record = crate::registry::load()
+            .ok()
+            .and_then(|mut reg| reg.client_managed_entries.remove(client_id));
+        kept_pin = text.as_deref().is_some_and(|text| {
+            keep_foreign_data_dir_pin(&mut entry, def.format, text, &entry_name, record.as_ref())
+        });
     }
-    install_or_remove(client_id, Some(&entry))
+    let mut write = install_or_remove(client_id, Some(&entry))?;
+    if kept_pin {
+        if let Some(record) = write.managed.as_mut() {
+            record.env.insert(DATA_DIR_ENV.into(), String::new());
+        }
+    }
+    Ok(write)
 }
 
 /// Limit the Codex defaults in a rebuilt gateway `entry` to the ones a rewrite that is
@@ -9655,6 +10492,10 @@ fn keep_only_missing_codex_settings(
 /// any servers "Move into gateway" took out of it (UX-03). Restoring first means
 /// a failure in between leaves the client with both, never with neither.
 pub fn uninstall_gateway(client_id: &str) -> Result<WriteOutcome, String> {
+    with_disconnect_read_limit(|| uninstall_gateway_bounded(client_id))
+}
+
+fn uninstall_gateway_bounded(client_id: &str) -> Result<WriteOutcome, String> {
     backup_storage::reset_missing();
     recovery_values::reset_progress();
     let def = find_def(client_id).ok_or_else(|| format!("Unknown client '{client_id}'"))?;
@@ -9729,6 +10570,9 @@ fn uninstall_gateway_inner(client_id: &str) -> Result<WriteOutcome, String> {
         });
     }
     let mut outcome = install_or_remove(client_id, None)?;
+    if shared::discarded(client_id, &path) {
+        outcome.warnings.push(crate::i18n::tr("Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded."));
+    }
     if let Some(restored) = restored {
         // A rollback must undo the restore too, so point at the copy taken before it.
         if let Some(backup) = restored.backup {
@@ -9832,7 +10676,13 @@ pub(crate) fn migrate_reviewed(
             let backup = backup_file(client_id, &path)?;
             moved::record_selected(client_id, def.format, &path, names)?;
             moved::remove_selected(def.format, &path, names)?;
-            let entry = gateway_entry(profile, client_id)?;
+            // Settings the client saved in the entry it replaces stay, as on Connect.
+            let entry = with_client_settings(
+                client_id,
+                def.format,
+                &path,
+                &gateway_entry(profile, client_id)?,
+            );
             edit_format(
                 def.format,
                 &path,
@@ -10148,6 +10998,10 @@ pub(crate) static UPGRADE_WAITERS: std::sync::atomic::AtomicUsize =
 
 fn repoint_stale_gateways_quietly(managed: &HashMap<String, ManagedEntry>) -> RepointOutcome {
     let mut outcome = RepointOutcome::default();
+    // Before anything else, so a keyring holding raw multi-line backups is
+    // saved in a form that still loads at the next login. Items still locked
+    // are left for the next pass (a later start or a recovery Retry).
+    crate::secrets::repair_line_unsafe_items();
     match backup_storage::upgrade_legacy_at_start() {
         Some(Ok(_)) => {}
         // Refused as locked inside the start-up pass: retried on the next start
@@ -10379,6 +11233,27 @@ fn cleanup_legacy_gateway_copies(current: &Path, dir: &Path, references: Option<
     }
 }
 
+/// The launch repair pass without its binary checks: relocation (with the old
+/// file read or not), then the re-point.
+#[cfg(test)]
+pub(crate) fn repoint_for_test(
+    current: &str,
+    managed: &HashMap<String, ManagedEntry>,
+    unread: bool,
+) -> RepointOutcome {
+    relocate::STATUS_OVERRIDE.with(|status| {
+        status.set(unread.then_some(relocate::OldFile::Unread("test")));
+    });
+    let relocated = relocate::relocate_all(current, managed);
+    relocate::STATUS_OVERRIDE.with(|status| status.set(None));
+    let mut managed = managed.clone();
+    managed.extend(relocated.repointed.iter().cloned());
+    let mut outcome = repoint_stale_gateways_in(current, detect_clients(), &managed);
+    outcome.repointed.splice(0..0, relocated.repointed);
+    outcome.failed.extend(relocated.failed);
+    outcome
+}
+
 fn repoint_stale_gateways_in(
     current: &str,
     clients: Vec<DetectedClient>,
@@ -10413,6 +11288,32 @@ fn repoint_stale_gateways_in(
         if !client.config_exists || client.error.is_some() {
             continue;
         }
+        // A shared entry is written once, by its carrier against the owner's
+        // receipt (section 6.8). A joined member never writes.
+        let path_lock = if shared::shares_entry_with(&client.id).is_empty() {
+            Ok(None)
+        } else {
+            shared::lock_client(&client.id)
+        };
+        let _path_lock = match path_lock {
+            Ok(lock) => lock,
+            Err(error) => {
+                outcome.failed.push((client.id.clone(), error));
+                continue;
+            }
+        };
+        let group = shared::derive(&client.id, managed).ok().flatten();
+        let carrier = group.as_ref().and_then(|group| group.carrier.clone());
+        if carrier
+            .as_ref()
+            .is_some_and(|carrier| *carrier != client.id)
+        {
+            continue;
+        }
+        let writer = group
+            .and_then(|group| group.owner)
+            .filter(|_| carrier.is_some())
+            .unwrap_or_else(|| client.id.clone());
         // Find our entry by identity (recognizes the legacy `conduit` name too), so
         // a pre-rename entry is migrated rather than missed.
         let entry = gateway_entry_for_client(&client.id, &client.servers);
@@ -10492,6 +11393,7 @@ fn repoint_stale_gateways_in(
                 current,
                 config_text.as_deref(),
                 handled,
+                managed.get(&client.id),
             )
             && entry
                 .env_keys
@@ -10512,7 +11414,7 @@ fn repoint_stale_gateways_in(
             .ok_or("Unknown client".to_string())
             .and_then(|def| {
                 let path = resolved_definition_path(&def)?;
-                mutation::run(&client.id, &path, def.format, || {
+                mutation::run(&writer, &path, def.format, || {
                     let fresh = read_client(&def);
                     if entry_state_for(
                         gateway_entry_for_client(&client.id, &fresh.servers),
@@ -10541,9 +11443,10 @@ fn repoint_stale_gateways_in(
                             current,
                             config_text.as_deref(),
                             handled,
+                            managed.get(&client.id),
                         )
                     {
-                        backfill_gateway_identity(&def, &path, entry_name, &client.id)?;
+                        backfill_gateway_identity(&def, &path, entry_name, &client.id, &writer)?;
                         let mut updated =
                             repair_gateway_entry(def.format, &path, entry_name, &client.id)?;
                         updated.command = Some(current.to_string());
@@ -10553,6 +11456,7 @@ fn repoint_stale_gateways_in(
                             .iter()
                             .find(|s| s.name == entry_name)
                             .ok_or("Gateway disappeared during identity repair")?;
+                        let had_record = managed.contains_key(&client.id);
                         let mut managed = managed
                             .get(&client.id)
                             .cloned()
@@ -10561,6 +11465,12 @@ fn repoint_stale_gateways_in(
                         managed.args = server.args.clone();
                         for key in &server.env_keys {
                             managed.env.entry(key.clone()).or_default();
+                        }
+                        // Only the identity was added to the file, not a data folder.
+                        if !server.env_keys.iter().any(|key| key == DATA_DIR_ENV) {
+                            managed.env.remove(DATA_DIR_ENV);
+                        } else if !had_record {
+                            managed.env.insert(DATA_DIR_ENV.into(), String::new());
                         }
                         managed
                             .env
@@ -10589,17 +11499,45 @@ fn repoint_stale_gateways_in(
                         let mut entry =
                             repair_gateway_entry(def.format, &path, entry_name, &client.id)?;
                         entry.command = Some(current.to_string());
+                        let text = read_config_file(&path).ok();
                         // A repair is not a Connect: it adds only the Codex settings a
                         // launch would add, so a handled key stays as the user left it
                         // and an entry without a record keeps its removals.
                         keep_only_missing_codex_settings(
                             &client.id,
                             entry_name,
-                            read_config_file(&path).ok().as_deref(),
+                            text.as_deref(),
                             handled,
                             &mut entry,
                         );
-                        install_or_remove(&client.id, Some(&entry))
+                        // Nor does it move a data folder pin this Toolport did not write.
+                        let kept_pin = text.as_deref().is_some_and(|text| {
+                            keep_foreign_data_dir_pin(
+                                &mut entry,
+                                def.format,
+                                text,
+                                entry_name,
+                                managed.get(&client.id),
+                            )
+                        });
+                        let mut write = if writer == client.id {
+                            install_or_remove(&client.id, Some(&entry))?
+                        } else {
+                            shared::write_entry(
+                                Some(&writer),
+                                &client.id,
+                                &path,
+                                def.format,
+                                &entry,
+                            )?
+                        };
+                        // Owned, but not a value this Toolport wrote, so never stale.
+                        if kept_pin {
+                            if let Some(record) = write.managed.as_mut() {
+                                record.env.insert(DATA_DIR_ENV.into(), String::new());
+                            }
+                        }
+                        Ok(write)
                     }
                 })
             });
@@ -11013,6 +11951,10 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "OPENCLAW_STATE_DIR",
         "OPENCLAW_CONFIG_PATH",
         "OPENCLAW_WORKSPACE_DIR",
+        "CODEBUDDY_CONFIG_DIR",
+        "AIDER_DESK_HOME_DIR",
+        "AIDER_DESK_DIR",
+        "SNOWFLAKE_HOME",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
@@ -11127,6 +12069,81 @@ mod tests {
     }
 
     #[test]
+    fn operating_system_errors_name_the_config_file() {
+        let path = home().unwrap().join(".cursor").join("mcp.json");
+        let shown = format!("~/{}", Path::new(".cursor").join("mcp.json").display());
+        let denied = "Permission denied (os error 13)".to_string();
+        assert_eq!(
+            name_file_in_error(&path, denied.clone()),
+            format!("{shown}: {denied}")
+        );
+        // Named once, whichever form the error already uses.
+        for named in [
+            format!("{shown}: {denied}"),
+            format!("could not open {}: {denied}", path.display()),
+        ] {
+            assert_eq!(name_file_in_error(&path, named.clone()), named);
+        }
+        // Toolport's own messages are left as they are.
+        let own = "Client config changed. Review it again.".to_string();
+        assert_eq!(name_file_in_error(&path, own.clone()), own);
+        let outside = std::env::temp_dir().join("toolport-outside-home.json");
+        assert_eq!(
+            name_file_in_error(&outside, denied.clone()),
+            format!("{}: {denied}", outside.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_or_unreadable_configs_name_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores the permission bits these failures come from.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "toolport-unwritable-config-{}-{}",
+            std::process::id(),
+            epoch_millis()
+        ));
+        let folder = root.join("client");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("mcp.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let revision = crate::registry::client_file::read(&path).unwrap();
+        mode(&path, 0o444);
+        mode(&folder, 0o555);
+        let write = crate::registry::client_file::commit(&path, &revision, Some("{\"a\":1}"));
+        let remove = crate::registry::client_file::commit(&path, &revision, None);
+        mode(&folder, 0o755);
+        mode(&path, 0o000);
+        let read = crate::registry::client_file::read(&path).map(|_| ());
+        let disk = read_config_file_disk(&path).map(|_| ());
+        mode(&path, 0o644);
+        std::fs::remove_dir_all(&root).unwrap();
+        // As the error shows it: `~/...` when HOME holds the temp folder.
+        let shown = name_file_in_error(&path, "(os error 0)".into())
+            .trim_end_matches(": (os error 0)")
+            .to_string();
+        for (what, result) in [
+            ("write", write),
+            ("remove", remove),
+            ("read", read),
+            ("disk read", disk),
+        ] {
+            let error = result.expect_err(what);
+            assert!(
+                error.contains("(os error") && error.contains(&shown),
+                "{what}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn client_parse_diagnostics_never_expose_credential_source() {
         let _data = crate::registry::DataDirTestEnv::new("client-safe-parse-errors");
         let log = crate::registry::conduit_dir()
@@ -11225,6 +12242,14 @@ mod tests {
             );
             assert_eq!(
                 after["mcpServers"]["toolport"]["env"]["TOOLPORT_CLIENT_ID"], id,
+                "{mode}"
+            );
+            // A rewrite names the data folder; adding only the identity does not.
+            assert_eq!(
+                after["mcpServers"]["toolport"]["env"]
+                    .get(DATA_DIR_ENV)
+                    .is_some(),
+                stale && cfg!(all(unix, not(target_os = "macos"))),
                 "{mode}"
             );
             assert_eq!(
@@ -12052,6 +13077,7 @@ mod tests {
             source: Some("toolport".into()),
             disabled_tools: Vec::new(),
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -12437,6 +13463,7 @@ mod tests {
             source: None,
             disabled_tools: vec![],
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -12465,6 +13492,7 @@ mod tests {
             source: None,
             disabled_tools: vec![],
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -12586,6 +13614,43 @@ mod tests {
             });
             attempt.keep();
             assert_eq!(files().len(), CONFIG_BACKUP_GENERATIONS);
+        });
+    }
+
+    /// H2: undoing a refused try releases the vault entries of the backups it
+    /// wrote, so nothing is left that no file names.
+    #[test]
+    fn an_undone_try_releases_the_vault_entries_of_its_backups() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let keychain = std::rc::Rc::new(backup_local::testing::FakeKeychain::default());
+            backup_local::testing::with_provider(keychain, || {
+                let dir = backup_dir("cursor").unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                let config = crate::registry::conduit_dir().unwrap().join("mcp.json");
+                let secret = "sk-undone-try-fixture-secret";
+                std::fs::write(
+                    &config,
+                    format!(r#"{{"mcpServers":{{"a":{{"env":{{"API_KEY":"{secret}"}}}}}}}}"#),
+                )
+                .unwrap();
+                backup_storage::register("a", "API_KEY", secret);
+                let vault = crate::registry::conduit_dir()
+                    .unwrap()
+                    .join(backup_local::DIR_NAME);
+                let records = || {
+                    std::fs::read_dir(&vault)
+                        .map(|entries| entries.flatten().count())
+                        .unwrap_or(0)
+                };
+                let ((), attempt) = attempt::recorded(|| {
+                    backup_file("cursor", &config).unwrap();
+                });
+                backup_storage::clear();
+                assert_eq!(records(), 2, "payload and credential copy");
+                attempt.undo().unwrap();
+                assert_eq!(records(), 0);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            });
         });
     }
 
@@ -13551,6 +14616,7 @@ bad = "not-a-table"
                 url: Some("http://127.0.0.1:8765/mcp".into()),
                 updated_at: 1,
                 codex_settings: Vec::new(),
+                config_path: None,
                 unknown_fields: Default::default(),
             };
             // Even an old ownership record must not authorize a startup conversion.
@@ -13590,6 +14656,7 @@ bad = "not-a-table"
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     }
 
@@ -13705,6 +14772,7 @@ bad = "not-a-table"
             url: None,
             updated_at: 1,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         };
         let matching = McpServer {
@@ -13770,6 +14838,7 @@ bad = "not-a-table"
             url: None,
             updated_at: 0,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         }
     }
@@ -14126,6 +15195,7 @@ bad = "not-a-table"
                 current,
                 Some(text),
                 &[],
+                None,
             )
         };
         // Keys Toolport handled before never trigger a repair again.
@@ -14137,6 +15207,7 @@ bad = "not-a-table"
             current,
             Some(&lacking),
             &all_handled,
+            None,
         ));
         assert!(needs("codex", current, &lacking));
         assert!(needs("codex@work", current, &lacking));
@@ -14156,6 +15227,7 @@ bad = "not-a-table"
             current,
             None,
             &[],
+            None,
         ));
     }
 
@@ -14578,7 +15650,7 @@ command = "npx"
                     (profile, tools)
                 };
                 let before = read_env();
-                backfill_gateway_identity(&def, &path, GATEWAY_ENTRY_NAME, def.id).unwrap();
+                backfill_gateway_identity(&def, &path, GATEWAY_ENTRY_NAME, def.id, def.id).unwrap();
                 let after = read_env();
                 assert_eq!(
                     effective_launch(&before),
@@ -16650,6 +17722,10 @@ command = "npx"
             "junie",
             "devin-cli",
             "command-code",
+            "workbuddy",
+            "workbuddy-ai",
+            "codebuddy-code",
+            "aiderdesk",
             "tabnine",
         ] {
             let d = defs()
@@ -16831,6 +17907,93 @@ command = "npx"
     }
 
     #[test]
+    fn cortex_code_reads_typed_and_untyped_servers() {
+        let content = r#"{
+          "mcpServers": {
+            "local": {"type": "stdio", "command": "uvx", "args": ["example-mcp"], "env": {"MODE": "dev"}},
+            "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer fixture"}},
+            "events": {"type": "sse", "url": "https://example.com/events"},
+            "desktop-local": {"command": "npx"},
+            "desktop-remote": {"url": "https://example.com/desktop"}
+          }
+        }"#;
+        let def = find_def("cortex-code").unwrap();
+        let servers = parse_client_content(def.format, content).unwrap();
+        assert_eq!(servers.len(), 5);
+        let by_name = |name: &str| servers.iter().find(|server| server.name == name).unwrap();
+
+        let local = by_name("local");
+        assert_eq!(local.transport, "stdio");
+        assert_eq!(local.command.as_deref(), Some("uvx"));
+        assert_eq!(local.args, ["example-mcp"]);
+        assert_eq!(local.env_keys, ["MODE"]);
+        let remote = by_name("remote");
+        assert_eq!(remote.transport, "http");
+        assert_eq!(remote.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(remote.env_keys, ["Authorization"]);
+        assert_eq!(by_name("events").transport, "sse");
+        assert_eq!(by_name("desktop-local").transport, "stdio");
+        assert_eq!(by_name("desktop-remote").transport, "http");
+    }
+
+    #[test]
+    fn cortex_code_writes_explicit_transport_types() {
+        let fixture = paths_tests::Fixture::new("cortex-code-transports");
+        let path = fixture.home.join(".snowflake/cortex/mcp.json");
+        let servers = [
+            stdio("local"),
+            remote("remote-http", "http"),
+            remote("remote-sse", "sse"),
+        ];
+        write_servers("cortex-code", &servers).unwrap();
+
+        let root = paths_tests::read(&path);
+        let written = &root["mcpServers"];
+        assert_eq!(written["local"]["type"], "stdio");
+        assert_eq!(written["local"]["env"]["TOKEN"], "plain-value");
+        for (name, transport) in [("remote-http", "http"), ("remote-sse", "sse")] {
+            assert_eq!(written[name]["type"], transport);
+            assert_eq!(written[name]["headers"]["Authorization"], "Bearer fixture");
+        }
+    }
+
+    #[test]
+    fn cortex_code_connect_and_disconnect_preserve_unrelated_config() {
+        let fixture = paths_tests::Fixture::new("cortex-code-connect");
+        let custom_home = fixture.data.dir.join("custom-snowflake");
+        let _env = EnvRestore::set("SNOWFLAKE_HOME", &custom_home);
+        let path = custom_home.join("cortex/mcp.json");
+        let original = serde_json::json!({
+            "mcpServers": {
+                "local": {"command": "uvx", "args": ["example-mcp"], "enabled": true},
+                "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"X-Mode": "dev"}}
+            },
+            "preferences": {"enabled": true}
+        });
+        paths_tests::write(&path, &original);
+
+        install_gateway("cortex-code", None).unwrap();
+        let mut connected = paths_tests::read(&path);
+        let gateway = connected["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(GATEWAY_ENTRY_NAME)
+            .unwrap();
+        assert_eq!(gateway["type"], "stdio");
+        assert_eq!(gateway["env"][crate::brand::CLIENT_ID], "cortex-code");
+        assert_eq!(connected, original);
+
+        // Disconnect also preserves user edits made since Connect.
+        connected["mcpServers"]["local"]["enabled"] = serde_json::json!(false);
+        let mut edited = connected.clone();
+        edited["mcpServers"][GATEWAY_ENTRY_NAME] = gateway;
+        paths_tests::write(&path, &edited);
+        let outcome = uninstall_gateway("cortex-code").unwrap();
+        finish_uninstall("cortex-code", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), connected);
+    }
+
+    #[test]
     fn tabnine_reads_its_documented_examples() {
         // Shapes from Tabnine's MCP setup page: stdio, Streamable HTTP with
         // `requestInit.headers`, and legacy SSE marked by `transport`.
@@ -16890,6 +18053,85 @@ command = "npx"
         let servers = root["mcpServers"].as_object().unwrap();
         assert!(!servers.contains_key(GATEWAY_ENTRY_NAME));
         assert_eq!(servers["remote-api"]["url"], "https://api.example.com/mcp");
+    }
+
+    #[test]
+    fn vscode_insiders_reads_its_documented_examples() {
+        let content = r#"// VS Code Insiders MCP servers
+{
+  "servers": {
+    "local-tools": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    },
+    "remote-docs": {
+      "type": "http",
+      "url": "https://api.example.com/mcp",
+      "headers": {"Authorization": "Bearer secret"}
+    }
+  }
+}"#;
+        let def = find_def("vscode-insiders").unwrap();
+        let servers = parse_client_content(def.format, content).unwrap();
+        let by_name = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(by_name("local-tools").transport, "stdio");
+        assert_eq!(by_name("local-tools").command.as_deref(), Some("npx"));
+        let remote = by_name("remote-docs");
+        assert_eq!(remote.transport, "http");
+        assert_eq!(remote.url.as_deref(), Some("https://api.example.com/mcp"));
+        assert_eq!(remote.env_keys, ["Authorization"]);
+    }
+
+    #[test]
+    fn vscode_insiders_connect_and_disconnect_preserve_jsonc_and_other_servers() {
+        let _data = crate::registry::DataDirTestEnv::new("vscode-insiders-jsonc");
+        let path = temp_path("vscode-insiders-mcp-jsonc");
+        std::fs::write(
+            &path,
+            r#"// Keep this JSONC comment
+{
+  "servers": {
+    "native": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "x"]
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let def = find_def("vscode-insiders").unwrap();
+        let lenient = config_is_whole_app_state("vscode-insiders");
+        let entry = sample_gateway(None, "vscode-insiders");
+
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, Some(&entry), lenient)
+        })
+        .unwrap();
+        let connected = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            connected.contains("// Keep this JSONC comment"),
+            "{connected}"
+        );
+        let parsed = parse_client_content(def.format, &connected).unwrap();
+        assert!(parsed.iter().any(|s| s.name == GATEWAY_ENTRY_NAME));
+        assert!(parsed.iter().any(|s| s.name == "native"));
+
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, None, lenient)
+        })
+        .unwrap();
+        let disconnected = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(
+            disconnected.contains("// Keep this JSONC comment"),
+            "{disconnected}"
+        );
+        let parsed = parse_client_content(def.format, &disconnected).unwrap();
+        assert!(!parsed.iter().any(|s| s.name == GATEWAY_ENTRY_NAME));
+        assert!(parsed.iter().any(|s| s.name == "native"));
     }
 
     #[test]
@@ -17988,6 +19230,12 @@ rules:
             ("kimi-code", |home, _| {
                 home.join(".kimi-code").join("mcp.json")
             }),
+            ("codebuddy-code", |home, _| {
+                home.join(".codebuddy").join(".mcp.json")
+            }),
+            ("aiderdesk", |home, _| {
+                home.join(".aider-desk").join("mcp-servers.json")
+            }),
             ("tabnine", |home, _| {
                 home.join(".tabnine").join("mcp_servers.json")
             }),
@@ -18413,6 +19661,33 @@ OD_DATA_DIR = "/tmp/data"
     }
 
     #[test]
+    fn npx_bat_names_its_package_like_npx_cmd() {
+        let vs = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = vs(&["-y", "@acme/mcp-weather"]);
+        let b = vs(&["-y", "@other/mcp-weather"]);
+        for runner in [
+            r"C:\Program Files\nodejs\npx.cmd",
+            r"C:\Program Files\nodejs\npx.bat",
+        ] {
+            assert_eq!(
+                launcher_package_arg(runner, &a).as_deref(),
+                Some("@acme/mcp-weather"),
+                "{runner}"
+            );
+            assert_ne!(
+                launcher_package_arg(runner, &a),
+                launcher_package_arg(runner, &b),
+                "{runner}"
+            );
+        }
+        // Only runners lose the extension: a plain batch program is not a package runner.
+        assert_eq!(
+            launcher_package_arg(r"C:\tools\my-server.bat", &vs(&["--port", "1"])),
+            None
+        );
+    }
+
+    #[test]
     fn launcher_handles_package_flag_and_separator() {
         let vs = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // An explicit --package=/--package/-p names the package, not the command
@@ -18544,6 +19819,18 @@ mcpServers:
         let json = r#"{"mcpServers":{"one":{"command":"npx","args":["a"]},"two":{"command":"node","args":["b"]}}}"#;
         let servers = parse_snippet(json).unwrap();
         assert_eq!(servers.len(), 2);
+    }
+
+    #[test]
+    fn single_remote_snippet_rejects_unsupported_environment() {
+        let json =
+            r#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(
+            parse_snippet(json).unwrap_err(),
+            claude_add::PasteError::EnvOnRemote.message()
+        );
+        let json = r#"{"mcpServers":{"local":{"command":"npx","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(parse_snippet(json).unwrap()[0].env[0].key, "REGION");
     }
 
     #[test]

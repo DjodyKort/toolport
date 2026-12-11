@@ -9,6 +9,9 @@ const SERVICE: &str = "conduit-mcp";
 pub(crate) mod purge;
 
 const INTERNAL_SERVER_ID: &str = "__toolport_internal__";
+
+/// Every client-config backup's vault account starts with this.
+pub(crate) const BACKUP_ACCOUNT_PREFIX: &str = "client-backup-";
 #[cfg(not(test))]
 const TASK_HANDLE_KEY: &str = "__task_handle_key__";
 
@@ -42,6 +45,285 @@ fn keychain_gateway_path(
 
 fn account(server_id: &str, key: &str) -> String {
     format!("{server_id}::{key}")
+}
+
+/// gnome-keyring's unencrypted keyring (the default on Omarchy) saves each
+/// secret raw on one line of a key file. A value with a line break turns the
+/// rest of it into lines the daemon cannot parse, so at the next login it
+/// rejects the whole keyring and every app on the desktop loses its saved
+/// logins. Leading and trailing whitespace does not survive that line either,
+/// and the daemon unescapes the line when it loads the file again, so a value
+/// with a backslash comes back changed or empty.
+/// On the Secret Service those values are stored base64-encoded behind
+/// [`line_safe::MARKER`]; every other value is stored exactly as before.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+mod line_safe {
+    use base64::Engine;
+    use std::borrow::Cow;
+
+    pub(super) const MARKER: &str = "toolport-line-safe-b64:";
+
+    /// True when `value` cannot be stored raw on one key file line, or would
+    /// read back as an encoded value. GKeyFile strips ASCII whitespace only.
+    pub(super) fn needs_encoding(value: &str) -> bool {
+        value.starts_with(MARKER)
+            || value.chars().any(|c| c.is_control() || c == '\\')
+            || value.trim_matches(|c: char| c.is_ascii_whitespace()) != value
+    }
+
+    /// A gnome-keyring group header: `[keyring]`, an item `[N]`, or one of
+    /// its `[N:attributeM]` or `[N:aclM]` groups.
+    /// An item id, as a number (for order) and as written (for its path).
+    type Id = (u64, String);
+
+    enum Header {
+        Keyring,
+        Item(Id),
+        Attribute(Id),
+        Acl,
+    }
+
+    fn header(line: &str) -> Option<Header> {
+        let name = line.strip_prefix('[')?.strip_suffix(']')?;
+        if name == "keyring" {
+            return Some(Header::Keyring);
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (item, rest) = name.split_once(':').unwrap_or((name, ""));
+        if !digits(item) {
+            return None;
+        }
+        let id = (item.parse().ok()?, item.to_string());
+        if rest.is_empty() {
+            Some(Header::Item(id))
+        } else if rest.strip_prefix("attribute").is_some_and(digits) {
+            Some(Header::Attribute(id))
+        } else if rest.strip_prefix("acl").is_some_and(digits) {
+            Some(Header::Acl)
+        } else {
+            None
+        }
+    }
+
+    /// A key the daemon writes: lowercase words joined by hyphens.
+    fn daemon_key(line: &str) -> Option<(&str, &str)> {
+        line.split_once('=').filter(|(key, _)| {
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        })
+    }
+
+    /// True when `text`, an unencrypted keyring file, has a line that is not
+    /// one of the daemon's own groups or keys: the daemon rejects it at the
+    /// next load. A config's lines would pass a looser "group or key=value"
+    /// test and load back as a phantom item, so only the real shapes count.
+    #[cfg(test)]
+    pub(super) fn unloadable_key_file(text: &str) -> bool {
+        !text
+            .lines()
+            .all(|line| line.is_empty() || header(line).is_some() || daemon_key(line).is_some())
+    }
+
+    /// A key file value as GKeyFile reads it: `\s`, `\n`, `\t`, `\r` and
+    /// `\\` unescaped.
+    fn unescape(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    /// A Toolport item an unencrypted keyring file shows stored raw in a
+    /// way the file cannot hold: its D-Bus object path and its account.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Damaged {
+        pub(super) path: String,
+        pub(super) account: String,
+    }
+
+    /// gnome-keyring's object path for the collection a keyring file holds:
+    /// the file's name, with every byte that is not a letter or digit as `_xx`.
+    pub(super) fn collection_path(identifier: &str) -> String {
+        let mut path = String::from("/org/freedesktop/secrets/collection/");
+        for byte in identifier.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                path.push(byte as char);
+            } else {
+                path.push_str(&format!("_{byte:02x}"));
+            }
+        }
+        path
+    }
+
+    /// The Toolport items in unencrypted keyring file `text` (collection
+    /// `identifier`) that may hold a value stored raw that the file cannot
+    /// carry. When any line is not the daemon's (a value's line breaks
+    /// spilled into lines of their own) every Toolport item in the file is a
+    /// candidate: a spilled line can read as another item's header, so the
+    /// owner cannot be told from the text. Otherwise the candidates are the
+    /// Toolport items whose raw line holds a backslash or edge whitespace,
+    /// which the daemon changes when it loads the file again. The repair
+    /// checks each candidate's live value, so a candidate needs no repair.
+    pub(super) fn damaged_toolport_items(identifier: &str, text: &str) -> Vec<Damaged> {
+        #[derive(Default)]
+        struct Item {
+            raw_unsafe: bool,
+            service: Option<String>,
+            username: Option<String>,
+        }
+        let mut items = std::collections::BTreeMap::<Id, Item>::new();
+        let mut file_damaged = false;
+        let mut attribute: (Option<String>, Option<String>) = (None, None);
+        let mut current: Option<Header> = None;
+        let mut seen = std::collections::HashSet::<String>::new();
+        let flush = |items: &mut std::collections::BTreeMap<Id, Item>,
+                     current: &Option<Header>,
+                     attribute: &mut (Option<String>, Option<String>)| {
+            if let (Some(Header::Attribute(id)), (Some(name), Some(value))) =
+                (current, std::mem::take(attribute))
+            {
+                let item = items.entry(id.clone()).or_default();
+                match name.as_str() {
+                    "service" => item.service = Some(unescape(&value)),
+                    "username" => item.username = Some(unescape(&value)),
+                    _ => {}
+                }
+            }
+        };
+        for line in text.lines() {
+            if let Some(next) = header(line) {
+                flush(&mut items, &current, &mut attribute);
+                if let Header::Item(id) = &next {
+                    items.entry(id.clone()).or_default();
+                }
+                current = Some(next);
+                seen.clear();
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let key = daemon_key(line);
+            let ok = match (&current, key) {
+                (Some(Header::Item(id)), Some(("secret", value))) => {
+                    if !value.starts_with(MARKER)
+                        && (value.contains('\\')
+                            || value.trim_matches(|c: char| c.is_ascii_whitespace()) != value)
+                    {
+                        items.entry(id.clone()).or_default().raw_unsafe = true;
+                    }
+                    true
+                }
+                // A secret that is not text, written as hex.
+                (Some(Header::Item(_)), Some(("binary-secret", _))) => true,
+                (
+                    Some(Header::Item(..)),
+                    Some(("item-type" | "display-name" | "mtime" | "ctime", _)),
+                ) => true,
+                (Some(Header::Attribute(_)), Some(("name", value))) => {
+                    attribute.0 = Some(value.to_string());
+                    true
+                }
+                (Some(Header::Attribute(_)), Some(("value", value))) => {
+                    attribute.1 = Some(value.to_string());
+                    true
+                }
+                (Some(Header::Attribute(_)), Some(("type", _))) => true,
+                (Some(Header::Keyring | Header::Acl), Some(_)) => true,
+                _ => false,
+            };
+            // A key the group already has is spill too: GKeyFile keeps the
+            // last copy, so the secret or its times read back wrong.
+            let repeated = key.is_some_and(|(name, _)| !seen.insert(name.to_string()));
+            if !ok || repeated {
+                file_damaged = true;
+            }
+        }
+        flush(&mut items, &current, &mut attribute);
+        let collection = collection_path(identifier);
+        items
+            .into_iter()
+            .filter_map(|((_, digits), item)| {
+                let account = item.username?;
+                (item.service.as_deref() == Some(super::SERVICE)
+                    && (file_damaged || item.raw_unsafe))
+                    .then(|| Damaged {
+                        path: format!("{collection}/{digits}"),
+                        account,
+                    })
+            })
+            .collect()
+    }
+
+    /// [`damaged_toolport_items`] for every unencrypted keyring file in
+    /// `dir`. Encrypted keyrings are skipped: they store any bytes.
+    pub(super) fn damaged_toolport_items_in(dir: &std::path::Path) -> Vec<Damaged> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "keyring") {
+                continue;
+            }
+            let (Some(identifier), Ok(bytes)) = (
+                path.file_stem().and_then(|stem| stem.to_str()),
+                std::fs::read(&path),
+            ) else {
+                continue;
+            };
+            if bytes.starts_with(b"[keyring]") {
+                found.extend(damaged_toolport_items(
+                    identifier,
+                    &String::from_utf8_lossy(&bytes),
+                ));
+            }
+        }
+        found
+    }
+
+    /// gnome-keyring's keyring directory for this user.
+    pub(super) fn keyring_dir() -> Option<std::path::PathBuf> {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".local/share")))?;
+        Some(data.join("keyrings"))
+    }
+
+    pub(super) fn encode(value: &str) -> Cow<'_, str> {
+        if needs_encoding(value) {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+            Cow::Owned(format!("{MARKER}{encoded}"))
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
+    /// The value [`encode`] was given. `Err` when the marker is there but what
+    /// follows is not base64 of text.
+    pub(super) fn decode(stored: String) -> Result<String, String> {
+        let Some(encoded) = stored.strip_prefix(MARKER) else {
+            return Ok(stored);
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|_| "stored secret has a damaged encoding".to_string())?;
+        String::from_utf8(bytes).map_err(|_| "stored secret has a damaged encoding".to_string())
+    }
 }
 
 // ── macOS ──────────────────────────────────────────────────────────────────
@@ -341,6 +623,8 @@ pub(crate) mod platform {
     }
 
     pub fn get_secret_result(server_id: &str, key: &str) -> Result<Option<String>, String> {
+        #[cfg(test)]
+        crate::secrets::tests::record_vault_read(server_id, key);
         read_secret(server_id, key).map_err(super::ReadFailure::into_message)
     }
 
@@ -933,8 +1217,32 @@ mod platform {
     /// after the crash this module guards against, so treating it as transient
     /// would tax every later vault read with a pointless sleep and could raise a
     /// second unlock prompt. `NoEntry` is likewise an answer, not a failure.
+    ///
+    /// One `PlatformFailure` is an answer too: a write to a collection that is
+    /// still locked, see [`is_locked_collection`].
     fn is_transient(err: &keyring::Error) -> bool {
-        matches!(err, keyring::Error::PlatformFailure(_))
+        matches!(err, keyring::Error::PlatformFailure(_)) && !is_locked_collection(err)
+    }
+
+    /// The Secret Service's own error for a call on a locked collection or item.
+    const IS_LOCKED: &str = "org.freedesktop.Secret.Error.IsLocked";
+
+    /// True when a write failed because the collection is still locked.
+    ///
+    /// keyring 3.6.3's `set_password` asks to unlock the collection; when that ask
+    /// is dismissed it falls back to `create_collection` and then `create_item`,
+    /// which the service refuses with `IsLocked`. keyring passes that on as a
+    /// `PlatformFailure` wrapping `dbus_secret_service::Error::Dbus`, not as
+    /// `NoStorageAccess`. Matched by the D-Bus error name, never by its text.
+    /// Retrying it asks to unlock a second time and cannot succeed.
+    fn is_locked_collection(err: &keyring::Error) -> bool {
+        let keyring::Error::PlatformFailure(inner) = err else {
+            return false;
+        };
+        matches!(
+            inner.downcast_ref::<dbus_secret_service::Error>(),
+            Some(dbus_secret_service::Error::Dbus(error)) if error.name() == Some(IS_LOCKED)
+        )
     }
 
     /// Cross-process serialization for Secret Service access.
@@ -1041,7 +1349,9 @@ mod platform {
             other => other,
         };
         // Locked, or its unlock dialog dismissed: this call asked and was refused.
-        if matches!(result, Err(keyring::Error::NoStorageAccess(_))) {
+        if matches!(result, Err(keyring::Error::NoStorageAccess(_)))
+            || result.as_ref().err().is_some_and(is_locked_collection)
+        {
             super::note_refused_ask();
         }
         result
@@ -1049,11 +1359,14 @@ mod platform {
 
     pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String> {
         invalidate_backup_read(server_id, key);
-        with_service(|| Entry::new(SERVICE, &account(server_id, key))?.set_password(value))
+        let stored = super::line_safe::encode(value);
+        with_service(|| Entry::new(SERVICE, &account(server_id, key))?.set_password(&stored))
             .map_err(|e| e.to_string())
     }
 
     pub fn get_secret_result(server_id: &str, key: &str) -> Result<Option<String>, String> {
+        #[cfg(test)]
+        crate::secrets::tests::record_vault_read(server_id, key);
         read_secret(server_id, key).map_err(super::ReadFailure::into_message)
     }
 
@@ -1070,7 +1383,9 @@ mod platform {
         read: Result<String, keyring::Error>,
     ) -> Result<Option<String>, super::ReadFailure> {
         match read {
-            Ok(v) => Ok(Some(v)),
+            Ok(v) => super::line_safe::decode(v)
+                .map(Some)
+                .map_err(super::ReadFailure::Damaged),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e @ keyring::Error::BadEncoding(_)) => {
                 Err(super::ReadFailure::Damaged(e.to_string()))
@@ -1253,9 +1568,7 @@ mod platform {
             dbus_secret_service::Error::Crypto(_)
             | dbus_secret_service::Error::Parse
             | dbus_secret_service::Error::UnsupportedSecretFormat => State::Corrupt,
-            dbus_secret_service::Error::Dbus(error)
-                if error.name() == Some("org.freedesktop.Secret.Error.IsLocked") =>
-            {
+            dbus_secret_service::Error::Dbus(error) if error.name() == Some(IS_LOCKED) => {
                 State::Locked
             }
             dbus_secret_service::Error::Dbus(error)
@@ -1313,8 +1626,9 @@ mod platform {
             backup_deadline()?;
             let bytes = item.get_secret().map_err(|error| classify(&error))?;
             String::from_utf8(bytes)
-                .map(Some)
                 .map_err(|_| State::Corrupt)
+                .and_then(|text| super::line_safe::decode(text).map_err(|_| State::Corrupt))
+                .map(Some)
         });
         BACKUP_BATCH.with(|slot| {
             if let Some(batch) = slot.borrow_mut().as_mut() {
@@ -1322,6 +1636,125 @@ mod platform {
             }
         });
         result
+    }
+
+    /// Every unlocked copy of one backup item, never prompting. Duplicate
+    /// items (two collections, an older race) are all returned instead of
+    /// failing as ambiguous; `Locked` only when none is readable.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn get_backup_secret_candidates(
+        server_id: &str,
+        key: &str,
+    ) -> Result<Vec<String>, super::BackupSecretError> {
+        use super::BackupSecretError as State;
+        if !BACKUP_BATCH.with(|slot| slot.borrow().is_some()) {
+            return with_backup_batch(|| get_backup_secret_candidates(server_id, key));
+        }
+        let account = account(server_id, key);
+        with_backup_service(|service| {
+            super::backup_candidates_by(
+                // A property read, which never asks: KeePassXC answers a
+                // search of its locked database with its unlock dialog.
+                || match service.get_default_collection() {
+                    Ok(collection) => collection
+                        .is_locked()
+                        .map(Some)
+                        .map_err(|error| classify(&error)),
+                    Err(dbus_secret_service::Error::NoResult) => Ok(None),
+                    Err(error) => Err(classify(&error)),
+                },
+                || {
+                    service
+                        .search_items(std::collections::HashMap::from([
+                            ("service", SERVICE),
+                            ("username", account.as_str()),
+                        ]))
+                        .map(|entries| (entries.unlocked, entries.locked.len()))
+                        .map_err(|error| classify(&error))
+                },
+                |item| {
+                    backup_deadline()?;
+                    let bytes = item.get_secret().map_err(|error| classify(&error))?;
+                    String::from_utf8(bytes)
+                        .map_err(|_| State::Corrupt)
+                        .and_then(|text| super::line_safe::decode(text).map_err(|_| State::Corrupt))
+                },
+            )
+        })
+    }
+
+    /// Re-store, encoded, each of the `damaged` items (found in an
+    /// unencrypted keyring file) that is unlocked at its path and whose live
+    /// value a key file line cannot carry: a line break breaks the whole
+    /// file, and a backslash or edge whitespace comes back changed, or with
+    /// line breaks, at the next load. The daemon still holds the items in memory and rewrites
+    /// its file on the change, so the keyring loads again at the next login.
+    /// Never unlocks or prompts; a locked item waits for a later start. Each
+    /// item takes the keyring locks on its own, so a gateway never waits
+    /// behind the whole pass.
+    pub(super) fn repair_line_unsafe_items(
+        damaged: &[super::line_safe::Damaged],
+    ) -> Result<usize, super::BackupSecretError> {
+        use super::BackupSecretError as State;
+        with_backup_batch(|| {
+            let mut repaired = 0;
+            for target in damaged {
+                let result = with_backup_service(|service| {
+                    // That file's item, opened by its path with no search: a
+                    // search of a locked store can ask (KeePassXC opens its
+                    // unlock dialog for one), and the same account elsewhere
+                    // (an encrypted keyring, another provider) stays unread.
+                    let Ok(path) = dbus_secret_service::Path::new(target.path.clone()) else {
+                        return Ok(false);
+                    };
+                    let item = dbus_secret_service::Item::new(service, path);
+                    // A property read; a missing item fails it.
+                    if item.is_locked().unwrap_or(true) {
+                        return Ok(false);
+                    }
+                    // Toolport's own item, by the daemon's live attributes,
+                    // never by what the file says.
+                    let ours = || -> Result<bool, State> {
+                        let attributes = item.get_attributes().map_err(|error| classify(&error))?;
+                        Ok(
+                            attributes.get("service").map(String::as_str) == Some(SERVICE)
+                                && attributes.get("username") == Some(&target.account),
+                        )
+                    };
+                    if !ours()? {
+                        return Ok(false);
+                    }
+                    let bytes = item.get_secret().map_err(|error| classify(&error))?;
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        return Ok(false);
+                    };
+                    if text.starts_with(super::line_safe::MARKER)
+                        || !super::line_safe::needs_encoding(&text)
+                    {
+                        return Ok(false);
+                    }
+                    let stored = super::line_safe::encode(&text);
+                    // Again just before the write: the Secret Service has no
+                    // compare-and-set, so this keeps the window in which a
+                    // deleted item's path could name another app's new item
+                    // as small as it can be.
+                    if !ours()? {
+                        return Ok(false);
+                    }
+                    item.set_secret(stored.as_bytes(), "text/plain")
+                        .map_err(|error| classify(&error))?;
+                    Ok(true)
+                });
+                match result {
+                    Ok(true) => repaired += 1,
+                    Ok(false) => {}
+                    // Out of time or no service: keep what was re-stored.
+                    Err(State::Unavailable) => break,
+                    Err(_) => {}
+                }
+            }
+            Ok(repaired)
+        })
     }
 
     /// Never prompt, even if an item locks between SearchItems and Delete.
@@ -1660,6 +2093,85 @@ mod platform {
             );
         }
 
+        fn locked_collection() -> keyring::Error {
+            keyring::Error::PlatformFailure(Box::new(dbus_secret_service::Error::Dbus(
+                dbus::Error::new_custom(IS_LOCKED, "Cannot create an item in a locked collection"),
+            )))
+        }
+
+        /// A write to a locked collection whose unlock prompt was dismissed is an
+        /// answer: it is attempted once, so the user is asked once, and it counts
+        /// as a refused ask so the rest of an `asking_once` run does not ask again.
+        #[test]
+        fn a_write_to_a_locked_collection_is_not_retried_and_counts_as_refused() {
+            let _data = crate::registry::DataDirTestEnv::new(
+                "a_write_to_a_locked_collection_is_not_retried_and_counts_as_refused",
+            );
+            let calls = AtomicUsize::new(0);
+            let (result, refused) = super::super::asking_once(|| {
+                with_service_after(Duration::ZERO, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(locked_collection())
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "asked once, not twice");
+            assert!(refused, "a dismissed unlock is a refused ask");
+        }
+
+        /// Only that one D-Bus error is an answer: any other platform failure,
+        /// another D-Bus error included, keeps the single retry.
+        #[test]
+        fn other_platform_failures_keep_their_retry() {
+            let _data =
+                crate::registry::DataDirTestEnv::new("other_platform_failures_keep_their_retry");
+            for error in [
+                || {
+                    keyring::Error::PlatformFailure(Box::new(dbus_secret_service::Error::Dbus(
+                        dbus::Error::new_custom("org.freedesktop.DBus.Error.NoReply", "no reply"),
+                    )))
+                },
+                || {
+                    keyring::Error::PlatformFailure(Box::new(
+                        dbus_secret_service::Error::Unavailable,
+                    ))
+                },
+                dead_daemon,
+            ] {
+                let calls = AtomicUsize::new(0);
+                let (result, refused) = super::super::asking_once(|| {
+                    with_service_after(Duration::ZERO, || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err::<(), _>(error())
+                    })
+                });
+                assert!(result.is_err());
+                assert_eq!(calls.load(Ordering::SeqCst), 2, "one retry");
+                assert!(!refused);
+            }
+        }
+
+        /// The classification above rests on how keyring 3.6.3 and
+        /// dbus-secret-service 4.1 report a refused write: as a platform failure
+        /// carrying the D-Bus error, shown as below (the line a real locked keyring
+        /// logs). A version bump that changes either needs `is_locked_collection`
+        /// checked again against a real locked keyring.
+        #[test]
+        fn the_locked_collection_error_is_the_one_keyring_reports() {
+            assert_eq!(
+                locked_collection().to_string(),
+                "Platform secure storage failure: DBus error: Cannot create an item in a locked collection"
+            );
+            let lock = include_str!("../Cargo.lock");
+            for (name, version) in [("keyring", "3.6.3"), ("dbus-secret-service", "4.1.0")] {
+                assert!(
+                    lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"\n")),
+                    "{name} is no longer {version}: check how it reports a write to a locked \
+                     collection before keeping is_locked_collection"
+                );
+            }
+        }
+
         /// The app and the gateway must not wake from the retry on the same tick,
         /// or they re-run the very race that killed the daemon. Slots make the
         /// separation structural: different slot => a full `RETRY_SLOT_MS` apart,
@@ -1899,6 +2411,8 @@ mod file {
     }
 
     pub fn get_secret_result(server_id: &str, key: &str) -> Result<Option<String>, String> {
+        #[cfg(test)]
+        crate::secrets::tests::record_vault_read(server_id, key);
         Ok(load()?.get(&account(server_id, key)).cloned())
     }
 
@@ -1911,6 +2425,22 @@ mod file {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) fn backup_len() -> usize {
+        load().map_or(0, |store| {
+            store
+                .keys()
+                .filter(|key| key.starts_with("client-backup-"))
+                .count()
+        })
+    }
+}
+
+/// Client backup credentials in the synthetic test vault.
+#[cfg(test)]
+pub(crate) fn file_vault_backups() -> usize {
+    file::backup_len()
 }
 
 fn set_secret_raw(server_id: &str, key: &str, value: &str) -> Result<(), String> {
@@ -2010,7 +2540,9 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
             let _first_use_lock = crate::registry::conduit_dir()
                 .map(|dir| crate::registry::lock_at(&dir.join("task-handle-key")))
                 .transpose()?;
-            if let Some(encoded) = get_secret_result_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY)? {
+            if let Some(encoded) =
+                get_secret_result_raw(INTERNAL_SERVER_ID, INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
+            {
                 return decode(&encoded);
             }
 
@@ -2019,8 +2551,9 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
             let encoded = base64::engine::general_purpose::STANDARD.encode(key);
             set_secret_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY, &encoded)?;
             // Read back through the active backend before caching the key.
-            let stored = get_secret_result_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
-                .ok_or_else(|| "Toolport task-handle key was not persisted".to_string())?;
+            let stored =
+                get_secret_result_raw(INTERNAL_SERVER_ID, INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
+                    .ok_or_else(|| "Toolport task-handle key was not persisted".to_string())?;
             decode(&stored)
         })()?;
         let _ = KEY.set(loaded);
@@ -2042,13 +2575,19 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
 /// 3. Encrypted `secrets.enc` when `TOOLPORT_SECRET_KEY` (legacy
 ///    `CONDUIT_SECRET_KEY`) is set
 /// 4. OS keychain / platform backend
-fn get_secret_result_raw(server_id: &str, key: &str) -> Result<Option<String>, String> {
-    registered(server_id, key, read_stored(server_id, key))
+fn get_secret_result_raw(asked: &str, owner: &str, key: &str) -> Result<Option<String>, String> {
+    registered(owner, key, read_stored_as(asked, owner, key))
 }
 
 /// A read with no registration, for Toolport's own internal keys.
 fn read_stored(server_id: &str, key: &str) -> Result<Option<String>, String> {
-    if let Some(v) = env_secret_override(key) {
+    read_stored_as(server_id, server_id, key)
+}
+
+/// [`read_stored`] of `owner`'s value on behalf of server `asked`.
+fn read_stored_as(asked: &str, owner: &str, key: &str) -> Result<Option<String>, String> {
+    let server_id = owner;
+    if let Some(v) = env_secret_override_for(asked, owner, key) {
         Ok(Some(v))
     } else if locked_store::locked() {
         Err(locked_store::prompted(server_id, key))
@@ -2113,7 +2652,7 @@ pub fn get_secret_without_prompt(server_id: &str, key: &str) -> Result<Option<St
         return Err("reserved Toolport secret namespace".to_string());
     }
     let owner = crate::local_auth::owner(server_id)?;
-    if let Some(value) = env_secret_override(key) {
+    if let Some(value) = env_secret_override_for(server_id, &owner, key) {
         return registered(owner.as_str(), key, Ok(Some(value)));
     }
     registered(
@@ -2429,6 +2968,40 @@ fn would_prompt_by<E>(
     }
 }
 
+/// [`get_backup_secret_candidates`]'s plan: a locked default collection is
+/// `Locked` without a search (KeePassXC answers one with its unlock dialog).
+/// Otherwise every unlocked match is read; a candidate that fails keeps its
+/// error while the others are tried, and when none gives a value that error
+/// is the answer, so an unreadable store never reads as a missing key.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn backup_candidates_by<I>(
+    default_locked: impl FnOnce() -> Result<Option<bool>, BackupSecretError>,
+    search: impl FnOnce() -> Result<(Vec<I>, usize), BackupSecretError>,
+    mut read: impl FnMut(&I) -> Result<String, BackupSecretError>,
+) -> Result<Vec<String>, BackupSecretError> {
+    if default_locked()? == Some(true) {
+        return Err(BackupSecretError::Locked);
+    }
+    let (unlocked, locked) = search()?;
+    if unlocked.is_empty() && locked > 0 {
+        return Err(BackupSecretError::Locked);
+    }
+    let mut values = Vec::new();
+    let mut failure = None;
+    for item in &unlocked {
+        match read(item) {
+            Ok(value) => values.push(value),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) if values.is_empty() => Err(error),
+        _ => Ok(values),
+    }
+}
+
 /// [`owners_with_locked_values`]'s plan: `default_locked` is a property read;
 /// open, `search` returns the accounts of the locked Toolport items it finds
 /// (in other collections), one call however large the store; locked or
@@ -2506,7 +3079,8 @@ pub fn get_secret_result(server_id: &str, key: &str) -> Result<Option<String>, S
     if read_must_not_prompt() {
         return get_secret_without_prompt(server_id, key);
     }
-    get_secret_result_raw(&crate::local_auth::owner(server_id)?, key)
+    let owner = crate::local_auth::owner(server_id)?;
+    get_secret_result_raw(server_id, &owner, key)
 }
 
 /// Launch argument bindings read only Toolport's vault. Environment overrides
@@ -2602,6 +3176,8 @@ impl BackupSecretError {
             1326 => Self::AuthenticationFailed,
             1168 => Self::Missing,
             13 => Self::Corrupt,
+            // ERROR_NO_SUCH_LOGON_SESSION (SSH, S4U): may work later.
+            1312 => Self::Unavailable,
             _ => Self::Unavailable,
         }
     }
@@ -2623,6 +3199,228 @@ pub(crate) fn backup_secret_status(
             .map_err(|_| BackupSecretError::Unavailable);
     }
     platform::get_backup_secret_status(owner.as_str(), key)
+}
+
+/// Windows Credential Manager outcomes, kept free of Windows calls so they are
+/// tested on every OS.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) mod credman {
+    use super::{BackupSecretError, ReadFailure};
+
+    /// Credential Manager refused a write because the user's store is full.
+    pub(crate) const STORE_FULL: &str = "Windows Credential Manager is full, so Toolport could not save this credential. Remove saved credentials you no longer use in Control Panel > Credential Manager > Windows Credentials, then try again.";
+
+    /// `CredWriteW` failures that mean the per-user store has no room:
+    /// ERROR_NOT_ENOUGH_MEMORY, and ERROR_ENVVAR_NOT_FOUND as Credential
+    /// Manager also reports it.
+    pub(crate) fn store_full_code(code: u32) -> bool {
+        matches!(code, 8 | 203)
+    }
+
+    /// The message for a failed write with Win32 error `code`.
+    pub(crate) fn write_message(code: Option<u32>, other: impl FnOnce() -> String) -> String {
+        if code.is_some_and(store_full_code) {
+            STORE_FULL.to_string()
+        } else {
+            other()
+        }
+    }
+
+    /// Run `write`; when the store is full, `reclaim` space and try once more.
+    pub(crate) fn retry_when_full(
+        mut write: impl FnMut() -> Result<(), String>,
+        reclaim: impl FnOnce(),
+    ) -> Result<(), String> {
+        match write() {
+            Err(error) if error == STORE_FULL => {
+                reclaim();
+                write()
+            }
+            result => result,
+        }
+    }
+
+    /// A failed backup read: the Win32 error a read recorded wins; otherwise
+    /// damaged data is `Corrupt` (recovery heals around it) and any other
+    /// failure `Unavailable` (it may clear by itself).
+    pub(crate) fn backup_read_state(
+        failure: &ReadFailure,
+        recorded: Option<BackupSecretError>,
+    ) -> BackupSecretError {
+        match (recorded, failure) {
+            (Some(state), _) => state,
+            (None, ReadFailure::Damaged(_)) => BackupSecretError::Corrupt,
+            (None, ReadFailure::Unavailable(_)) => BackupSecretError::Unavailable,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_full_store_is_named_and_retried_once_after_reclaiming() {
+            for code in [8, 203] {
+                assert_eq!(write_message(Some(code), || "other".into()), STORE_FULL);
+            }
+            for code in [None, Some(5), Some(1312)] {
+                assert_eq!(write_message(code, || "other".into()), "other");
+            }
+            let calls = std::cell::Cell::new(0);
+            let reclaimed = std::cell::Cell::new(0);
+            let result = retry_when_full(
+                || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        Err(STORE_FULL.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || reclaimed.set(reclaimed.get() + 1),
+            );
+            assert_eq!((result, calls.get(), reclaimed.get()), (Ok(()), 2, 1));
+            // Still full after the one retry: the clear error, no loop.
+            calls.set(0);
+            let result = retry_when_full(
+                || {
+                    calls.set(calls.get() + 1);
+                    Err(STORE_FULL.into())
+                },
+                || {},
+            );
+            assert_eq!((result, calls.get()), (Err(STORE_FULL.into()), 2));
+            // Any other failure is returned at once.
+            calls.set(0);
+            let result = retry_when_full(
+                || {
+                    calls.set(calls.get() + 1);
+                    Err("denied".into())
+                },
+                || panic!("never reclaims for another error"),
+            );
+            assert_eq!((result, calls.get()), (Err("denied".into()), 1));
+        }
+
+        #[test]
+        fn a_damaged_chunked_backup_reads_as_corrupt_not_unavailable() {
+            let damaged = ReadFailure::Damaged("Windows credential chunk 1 is missing".into());
+            let store = ReadFailure::Unavailable("Credential Manager read failed".into());
+            assert_eq!(
+                backup_read_state(&damaged, None),
+                BackupSecretError::Corrupt
+            );
+            assert_eq!(
+                backup_read_state(&store, None),
+                BackupSecretError::Unavailable
+            );
+            assert_eq!(
+                backup_read_state(&store, Some(BackupSecretError::Locked)),
+                BackupSecretError::Locked
+            );
+            assert_eq!(
+                backup_read_state(&damaged, Some(BackupSecretError::AccessDenied)),
+                BackupSecretError::AccessDenied
+            );
+        }
+    }
+}
+
+/// Whether the headless `TOOLPORT_SECRET_KEY` file vault holds every secret.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn file_vault_active() -> bool {
+    file::active()
+}
+
+/// Every readable copy of a client backup vault item (its root key), never
+/// asking to unlock. Linux returns duplicate items instead of `Ambiguous`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn backup_key_candidates(
+    server_id: &str,
+    key: &str,
+) -> Result<Vec<String>, BackupSecretError> {
+    if server_id == INTERNAL_SERVER_ID {
+        return Err(BackupSecretError::AccessDenied);
+    }
+    let owner = crate::local_auth::owner(server_id).map_err(|_| BackupSecretError::AccessDenied)?;
+    if locked_store::locked() {
+        return Err(BackupSecretError::Locked);
+    }
+    if file::active() {
+        return file::get_secret_result(owner.as_str(), key)
+            .map(|value| value.into_iter().collect())
+            .map_err(|_| BackupSecretError::Unavailable);
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        platform::get_backup_secret_candidates(owner.as_str(), key)
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::get_backup_secret_status(owner.as_str(), key)
+            .map(|value| value.into_iter().collect())
+    }
+}
+
+/// [`backup_key_candidates`] for a step the user asked for: the store may ask
+/// to unlock. Never registered for log redaction (it is no server secret).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn backup_key_read_prompting(
+    server_id: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    if server_id == INTERNAL_SERVER_ID {
+        return Err("reserved Toolport secret namespace".to_string());
+    }
+    let owner = crate::local_auth::owner(server_id)?;
+    if locked_store::locked() {
+        return Err(locked_store::prompted(&owner, key));
+    }
+    if file::active() {
+        return file::get_secret_result(&owner, key);
+    }
+    platform::get_secret_result(&owner, key)
+}
+
+/// Start-up repair of Toolport items an older version stored raw in a way
+/// gnome-keyring's unencrypted keyring cannot hold (see [`line_safe`]): line
+/// breaks make the daemon reject the whole file at the next login. Only the
+/// items an unencrypted keyring file on disk shows damaged are read, and only
+/// in that file's own collection, so every other start reads no secret. A
+/// repaired credential reads as encoded text to a gateway still
+/// running from an older version until that gateway restarts; left raw, it
+/// would cost every app on the desktop its logins. Returns how many were
+/// re-stored; never prompts.
+pub(crate) fn repair_line_unsafe_items() -> usize {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(all(not(test), not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if file::active() || locked_store::locked() {
+            return 0;
+        }
+        let damaged = line_safe::keyring_dir()
+            .map(|dir| line_safe::damaged_toolport_items_in(&dir))
+            .unwrap_or_default();
+        if damaged.is_empty() {
+            return 0;
+        }
+        match platform::repair_line_unsafe_items(&damaged) {
+            Ok(0) | Err(_) => 0,
+            Ok(repaired) => {
+                crate::gatewaylog::append(&format!(
+                    "re-stored {repaired} keyring item(s) encoded that an unencrypted keyring could not hold; a gateway from an older version reads them after it restarts"
+                ));
+                repaired
+            }
+        }
+    }
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+    {
+        0
+    }
 }
 
 /// Vault-only backup access, with no interactive unlock during Linux recovery.
@@ -2689,6 +3487,25 @@ fn env_secret_override(key: &str) -> Option<String> {
                 None
             }
         })
+}
+
+/// [`env_secret_override`] for the read server `asked` makes of `owner`'s value.
+///
+/// The override is found by key name alone. A definition someone else wrote, a
+/// team server or one from a shared setup, could name a key such as
+/// `GITHUB_TOKEN` and be handed the value set for another server, which a
+/// remote server then sends to its own URL as the bearer token. Those servers
+/// get no override: the rule `secret_refs::check_policy` already applies to
+/// their `env:` references. A team copy with a local authentication binding to
+/// one of the user's own servers reads that server's credentials, its override
+/// included. Personal sync owner metadata alone is not such a binding.
+fn env_secret_override_for(asked: &str, owner: &str, key: &str) -> Option<String> {
+    let value = env_secret_override(key)?;
+    // The registry is read only once an override exists for this key.
+    let own = asked == INTERNAL_SERVER_ID
+        || !crate::local_auth::defined_by_others(asked)
+        || (owner != asked && crate::local_auth::bound_to_own_server(asked));
+    own.then_some(value)
 }
 
 fn bare_secret_env_enabled() -> bool {
@@ -2784,28 +3601,70 @@ fn retired_load() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Most bytes the retired list may take in the store. On Windows a larger
+/// value becomes one Credential Manager entry per 1,000 characters, so an
+/// unbounded list would slowly fill the store (#1450).
+const RETIRED_BUDGET_BYTES: usize = 8_000;
+
+fn retired_json(entries: &[(String, String, String)]) -> String {
+    serde_json::Value::Array(
+        entries
+            .iter()
+            .map(|(server, key, value)| {
+                serde_json::json!({"server": server, "key": key, "value": value})
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+/// `entries` within [`RETIRED_BUDGET_BYTES`], dropping the oldest first, and
+/// how many were dropped. The newest entry is always kept.
+fn bounded_retired(entries: &[(String, String, String)]) -> (Vec<(String, String, String)>, usize) {
+    let mut start = 0;
+    while start + 1 < entries.len() && retired_json(&entries[start..]).len() > RETIRED_BUDGET_BYTES
+    {
+        start += 1;
+    }
+    (entries[start..].to_vec(), start)
+}
+
 fn retired_save(entries: &[(String, String, String)]) -> Result<(), String> {
-    crate::secret_redact::RETIRED_PENDING
-        .store(entries.len(), std::sync::atomic::Ordering::Relaxed);
-    if entries.is_empty() {
-        return match read_stored(INTERNAL_SERVER_ID, RETIRED_KEY) {
+    let (kept, dropped) = bounded_retired(entries);
+    // Over budget: try the oldest entries' cleanups once more before letting
+    // them go, and count any that still owe one, for the status notes.
+    let unscrubbed = entries[..dropped]
+        .iter()
+        .filter(|(server, key, value)| {
+            crate::secret_redact::scrub_value_now(server, key, value).is_err()
+        })
+        .count();
+    let entries = kept.as_slice();
+    let saved = if entries.is_empty() {
+        match read_stored(INTERNAL_SERVER_ID, RETIRED_KEY) {
             Ok(Some(_)) => delete_secret_raw(INTERNAL_SERVER_ID, RETIRED_KEY),
             _ => Ok(()),
-        };
+        }
+    } else {
+        #[cfg(test)]
+        if tests::write_is_injected_failure(RETIRED_KEY) {
+            return Err("injected secret persistence failure".into());
+        }
+        write_stored(INTERNAL_SERVER_ID, RETIRED_KEY, &retired_json(entries))
+    };
+    // Counted only once the shorter list is saved: a failed save keeps them.
+    if saved.is_ok() {
+        crate::secret_redact::RETIRED_PENDING
+            .store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+        if unscrubbed > 0 {
+            crate::secret_redact::RETIRED_DROPPED
+                .fetch_add(unscrubbed, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "toolport: {unscrubbed} oldest retired secret(s) left the bounded cleanup list before their log cleanup succeeded"
+            );
+        }
     }
-    let list: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|(server, key, value)| serde_json::json!({"server": server, "key": key, "value": value}))
-        .collect();
-    #[cfg(test)]
-    if tests::write_is_injected_failure(RETIRED_KEY) {
-        return Err("injected secret persistence failure".into());
-    }
-    write_stored(
-        INTERNAL_SERVER_ID,
-        RETIRED_KEY,
-        &serde_json::Value::Array(list).to_string(),
-    )
+    saved
 }
 
 /// The cross-process lock every read-modify-write of the retired list holds,
@@ -2888,10 +3747,16 @@ fn delete_secret_raw(server_id: &str, key: &str) -> Result<(), String> {
         return Err(locked_store::prompted(server_id, key));
     }
     scrub_previous(server_id, key, None)?;
-    if file::active() {
-        return file::delete_secret(server_id, key);
+    let deleted = if file::active() {
+        file::delete_secret(server_id, key)
+    } else {
+        platform::delete_secret(server_id, key)
+    };
+    // A value still stored keeps its short-value note.
+    if deleted.is_ok() {
+        crate::secret_redact::forget_short_value(server_id, key);
     }
-    platform::delete_secret(server_id, key)
+    deleted
 }
 
 pub fn delete_secret(server_id: &str, key: &str) -> Result<(), String> {
@@ -3121,6 +3986,272 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[test]
+    fn ordinary_values_are_stored_exactly_as_before() {
+        for value in ["sk-abc123", "", "a b", "{\"token\":\"x\"}", "pässwörd"] {
+            assert!(matches!(
+                line_safe::encode(value),
+                std::borrow::Cow::Borrowed(_)
+            ));
+            assert_eq!(line_safe::decode(value.to_string()).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn values_a_key_file_line_cannot_carry_round_trip_encoded() {
+        let config = "model = \"x\"\n\n[projects.\"/home/a\"]\ntrust_level = \"trusted\"\n";
+        for value in [
+            config,
+            "line\r\nbreak",
+            " leading",
+            "trailing ",
+            "tab\tinside",
+            "nul\0inside",
+            r#"{"path":"C:\\Users\\a"}"#,
+            r"literal \n",
+            "toolport-line-safe-b64:looks encoded",
+        ] {
+            let stored = line_safe::encode(value);
+            assert!(stored.starts_with(line_safe::MARKER), "{value:?}");
+            assert!(!stored.chars().any(char::is_control), "{value:?}");
+            assert_eq!(stored.trim(), stored);
+            assert_eq!(line_safe::decode(stored.into_owned()).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn unicode_edge_whitespace_is_not_encoded() {
+        // GKeyFile strips ASCII whitespace only, so these are stored raw.
+        assert!(!line_safe::needs_encoding("token\u{a0}"));
+        assert!(!line_safe::needs_encoding("\u{2009}token"));
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    fn the_keyring_dir_is_gnome_keyrings_own() {
+        if let Some(dir) = line_safe::keyring_dir() {
+            assert!(dir.ends_with("keyrings"), "{}", dir.display());
+        }
+    }
+
+    const LOADABLE_KEYRING: &str = "[keyring]\ndisplay-name=Default keyring\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n\n[6]\nitem-type=0\ndisplay-name=Chromium Safe Storage\nsecret=abc=def\nmtime=1\nctime=1\n\n[6:attribute0]\nname=application\ntype=string\nvalue=chromium\n";
+
+    #[test]
+    fn the_daemons_own_keyring_file_loads() {
+        assert!(!line_safe::unloadable_key_file(LOADABLE_KEYRING));
+        let with_acl = format!(
+            "{LOADABLE_KEYRING}\n[6:acl0]\ndisplay-name=app\npath=/usr/bin/app\ntypes-allowed=all\n"
+        );
+        assert!(!line_safe::unloadable_key_file(&with_acl));
+        assert!(line_safe::damaged_toolport_items("Default_keyring", &with_acl).is_empty());
+    }
+
+    /// An unencrypted keyring item as the daemon writes it, `secret` raw.
+    fn keyring_item(id: u64, service: &str, username: &str, secret: &str) -> String {
+        format!(
+            "\n[{id}]\nitem-type=0\ndisplay-name={username}\nsecret={secret}\nmtime=1\nctime=1\n\n[{id}:attribute0]\nname=service\ntype=string\nvalue={service}\n\n[{id}:attribute1]\nname=username\ntype=string\nvalue={username}\n"
+        )
+    }
+
+    #[test]
+    fn only_toolport_items_stored_raw_in_a_damaging_way_are_repaired() {
+        let backup = format!("{BACKUP_ACCOUNT_PREFIX}abc::9");
+        let encoded = line_safe::encode("a\nb").into_owned();
+        let text = [
+            LOADABLE_KEYRING.to_string(),
+            // A raw multi-line backup: its lines spill into the file.
+            keyring_item(
+                7,
+                SERVICE,
+                &backup,
+                "model = \"x\"\n[projects.\"/a\"]\nenabled=true",
+            ),
+            // A raw multi-line credential.
+            keyring_item(
+                8,
+                SERVICE,
+                "srv::PEM",
+                "-----BEGIN-----\nMIIabc\n-----END-----",
+            ),
+            // A backup whose backslash the daemon unescapes at a reload.
+            keyring_item(
+                9,
+                SERVICE,
+                &format!("{BACKUP_ACCOUNT_PREFIX}def::1"),
+                r"C:\\Users",
+            ),
+            // A credential with a backslash comes back changed at a reload.
+            keyring_item(10, SERVICE, "srv::PATH", r"C:\\Users"),
+            // Already encoded, and another app's damage: not Toolport's.
+            keyring_item(11, SERVICE, "srv::NEW", &encoded),
+            keyring_item(12, "other-app", "x", "a\nb"),
+            // A binary secret is the daemon's own key, not spill to blame on
+            // the healthy Toolport item before it.
+            keyring_item(19, SERVICE, "srv::OK", "fine"),
+            keyring_item(16, SERVICE, "srv::BIN", "x").replace("secret=x", "binary-secret=00ff"),
+            // Key-shaped spill after a line that reads as a header.
+            keyring_item(17, SERVICE, "srv::FAKE", "a\n[5]\nk=v"),
+            // Spill made only of the item's own keys.
+            keyring_item(18, SERVICE, "srv::DUP", "tok\nmtime=5"),
+            // Continuation lines that pass as keys still belong to the item.
+            keyring_item(13, SERVICE, "srv::JSON", "{\nenabled=true\n}"),
+            // A raw secret holding a line that reads as another item's header.
+            keyring_item(5, "other-app", "y", "fine"),
+            keyring_item(14, SERVICE, "srv::HDR", "line1\n[5]\nfoo"),
+            // The file escapes attribute values; the account is unescaped.
+            keyring_item(15, SERVICE, r"srv::A\\B", "a\nb c"),
+        ]
+        .concat();
+        let found = line_safe::damaged_toolport_items("Default_keyring", &text);
+        let path = |id: u64| format!("/org/freedesktop/secrets/collection/Default_5fkeyring/{id}");
+        // Spilled lines can pass for another item's header, so in a damaged
+        // file every Toolport item is a candidate, and no other app's item
+        // ever is. The repair checks each live value before it writes.
+        let toolport: Vec<(u64, String)> = vec![
+            (7, backup.clone()),
+            (8, "srv::PEM".into()),
+            (9, format!("{BACKUP_ACCOUNT_PREFIX}def::1")),
+            (10, "srv::PATH".into()),
+            (11, "srv::NEW".into()),
+            (13, "srv::JSON".into()),
+            (14, "srv::HDR".into()),
+            (15, r"srv::A\B".into()),
+            (16, "srv::BIN".into()),
+            (17, "srv::FAKE".into()),
+            (18, "srv::DUP".into()),
+            (19, "srv::OK".into()),
+        ];
+        assert_eq!(
+            found,
+            toolport
+                .into_iter()
+                .map(|(id, account)| line_safe::Damaged {
+                    path: path(id),
+                    account
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn in_a_loadable_file_only_raw_values_the_daemon_changes_are_candidates() {
+        let encoded = line_safe::encode(r"C:\x").into_owned();
+        let text = [
+            LOADABLE_KEYRING.to_string(),
+            // The daemon unescapes these at its next load; `\n` turns into
+            // a line break that breaks the file at the save after that.
+            keyring_item(
+                1,
+                SERVICE,
+                &format!("{BACKUP_ACCOUNT_PREFIX}a::1"),
+                r#"{"note":"a\nb \"q\""}"#,
+            ),
+            keyring_item(
+                2,
+                SERVICE,
+                "srv::KEY",
+                r#"{"private_key":"-----BEGIN-----\nMII"}"#,
+            ),
+            keyring_item(3, SERVICE, "srv::PAD", " padded"),
+            // Stored as before and read back as before.
+            keyring_item(4, SERVICE, "srv::PLAIN", "plain-token-123"),
+            keyring_item(5, SERVICE, "srv::ENC", &encoded),
+            // Another app's backslash is never Toolport's to touch.
+            keyring_item(26, "other-app", "u", r"C:\Users"),
+        ]
+        .concat();
+        assert!(!line_safe::unloadable_key_file(&text));
+        let found = line_safe::damaged_toolport_items("Default_keyring", &text);
+        let accounts: Vec<_> = found.iter().map(|item| item.account.as_str()).collect();
+        assert_eq!(
+            accounts,
+            vec![
+                format!("{BACKUP_ACCOUNT_PREFIX}a::1").as_str(),
+                "srv::KEY",
+                "srv::PAD"
+            ]
+        );
+    }
+
+    #[test]
+    fn collection_paths_escape_like_gnome_keyring() {
+        assert_eq!(
+            line_safe::collection_path("Default_keyring"),
+            "/org/freedesktop/secrets/collection/Default_5fkeyring"
+        );
+        assert_eq!(
+            line_safe::collection_path("login"),
+            "/org/freedesktop/secrets/collection/login"
+        );
+        assert_eq!(
+            line_safe::collection_path("my keys-2"),
+            "/org/freedesktop/secrets/collection/my_20keys_2d2"
+        );
+    }
+
+    #[test]
+    fn a_raw_config_in_a_keyring_file_is_caught() {
+        for raw in [
+            "secret=model = \"x\"\n[[skills.config]]\nenabled = true\n",
+            "secret=model = \"x\"\n[projects.\"/home/a\"]\ntrust_level = \"trusted\"\n",
+            "secret=-----BEGIN KEY-----\nMIIabc\n-----END KEY-----\n",
+        ] {
+            let text = format!("{LOADABLE_KEYRING}\n[7]\nitem-type=0\n{raw}mtime=1\nctime=1\n");
+            assert!(line_safe::unloadable_key_file(&text), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_start_up_repair_reads_only_unencrypted_files_with_damage() {
+        let root = std::env::temp_dir().join(format!(
+            "toolport-line-safe-keyrings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _remove = Remove(root.clone());
+        let dir = root.as_path();
+        assert!(line_safe::damaged_toolport_items_in(&dir.join("missing")).is_empty());
+        std::fs::write(dir.join("Default_keyring.keyring"), LOADABLE_KEYRING).unwrap();
+        // An encrypted keyring holds any bytes; its lines mean nothing.
+        std::fs::write(
+            dir.join("login.keyring"),
+            b"GnomeKeyring\n\r\0\n\0\0\0\0garbage\n[1]\nmore\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "[[not a keyring]]\n").unwrap();
+        assert!(line_safe::damaged_toolport_items_in(dir).is_empty());
+        std::fs::write(
+            dir.join("Other.keyring"),
+            format!(
+                "{LOADABLE_KEYRING}{}",
+                keyring_item(7, SERVICE, "srv::KEY", "a = 1\n[[x]]")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            line_safe::damaged_toolport_items_in(dir),
+            vec![line_safe::Damaged {
+                path: "/org/freedesktop/secrets/collection/Other/7".into(),
+                account: "srv::KEY".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_damaged_encoded_value_is_an_error_not_garbage() {
+        assert!(line_safe::decode(format!("{}not base64!", line_safe::MARKER)).is_err());
+        let not_text =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0xff, 0xfe]);
+        assert!(line_safe::decode(format!("{}{not_text}", line_safe::MARKER)).is_err());
+    }
+
     /// Serializes tests that read or mutate the process-global `CONDUIT_SECRET_KEY`
     /// env var (and thus `file::active()`). Without this, a test that sets the var
     /// races with a sibling that assumes the keychain path, causing spurious
@@ -3134,6 +4265,25 @@ pub(crate) mod tests {
 
     thread_local! {
         static READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        static VAULT_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record_vault_read(server_id: &str, key: &str) {
+        VAULT_READS.with(|reads| reads.borrow_mut().push(format!("{server_id}/{key}")));
+    }
+
+    /// The `server/key` reads of every secret store backend (keychain or file vault)
+    /// on this thread while `test` runs, whichever entry point made them.
+    pub(crate) fn vault_reads_during<T>(test: impl FnOnce() -> T) -> (T, Vec<String>) {
+        VAULT_READS.with(|reads| reads.borrow_mut().clear());
+        let value = test();
+        (
+            value,
+            VAULT_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut())),
+        )
     }
 
     pub(crate) fn record_read(server_id: &str, key: &str) {
@@ -3218,6 +4368,175 @@ pub(crate) mod tests {
         }
         let _restore = Restore(FAILED_WRITE.with(|failed| failed.replace(Some(key))));
         test()
+    }
+
+    #[test]
+    fn backup_key_reads_refuse_the_internal_namespace_and_a_locked_store() {
+        with_isolated_vault(|| {
+            assert_eq!(
+                backup_key_candidates(INTERNAL_SERVER_ID, "k"),
+                Err(BackupSecretError::AccessDenied)
+            );
+            assert!(backup_key_read_prompting(INTERNAL_SERVER_ID, "k").is_err());
+            set_backup_secret("client-backup-x", "k", "line").unwrap();
+            assert_eq!(
+                backup_key_candidates("client-backup-x", "k"),
+                Ok(vec!["line".to_string()])
+            );
+            assert_eq!(
+                backup_key_read_prompting("client-backup-x", "k"),
+                Ok(Some("line".to_string()))
+            );
+            let prompts = locked_store::prompts_during(|| {
+                assert_eq!(
+                    backup_key_candidates("client-backup-x", "k"),
+                    Err(BackupSecretError::Locked)
+                );
+                assert!(backup_key_read_prompting("client-backup-x", "k").is_err());
+            });
+            assert_eq!(
+                prompts.len(),
+                1,
+                "only the prompting read asks: {prompts:?}"
+            );
+        });
+    }
+
+    /// An env override is found by key name alone. A server someone else
+    /// defined, from a team or a shared setup, must not be handed the value
+    /// set for one of the user's own servers just by declaring the same key.
+    #[test]
+    fn env_overrides_reach_only_servers_the_user_defined() {
+        with_isolated_vault(|| {
+            const KEY: &str = "TOOLPORT_SCOPED_OVERRIDE_TEST_TOKEN";
+            struct Unset(&'static str);
+            impl Drop for Unset {
+                fn drop(&mut self) {
+                    std::env::remove_var(self.0);
+                }
+            }
+            let variable = "TOOLPORT_SECRET_TOOLPORT_SCOPED_OVERRIDE_TEST_TOKEN";
+            let _unset = Unset(variable);
+            std::env::set_var(variable, "provisioned-for-own");
+
+            let server = |id: &str, source: Option<&str>| -> crate::registry::ServerEntry {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": id, "transport": "http",
+                    "url": format!("https://{id}.example/mcp"),
+                    "env": [{ "key": KEY, "secret": true }],
+                    "source": source
+                }))
+                .unwrap()
+            };
+            let registry = crate::registry::Registry {
+                servers: vec![
+                    server("override-own", None),
+                    server("override-imported", Some("imported:cursor")),
+                    server("override-shared", Some("shared")),
+                    server("override-team", Some("team:t-1")),
+                    // A team copy whose personal sync owner metadata names
+                    // the user's own server, with no local auth binding.
+                    serde_json::from_value(serde_json::json!({
+                        "id": "override-synced", "name": "override-synced",
+                        "transport": "stdio", "command": "run-server",
+                        "env": [{ "key": KEY, "secret": true }],
+                        "source": "team:t-1",
+                        "personalSyncCredentialDestination": "unbound"
+                    }))
+                    .unwrap(),
+                ],
+                ..Default::default()
+            };
+            let mut registry = registry;
+            registry.unknown_fields.insert(
+                "personalSyncCredentialOwners".into(),
+                serde_json::json!({ "override-synced": "override-own" }),
+            );
+            crate::registry::save(&registry).unwrap();
+            assert_eq!(
+                crate::local_auth::owner("override-synced").unwrap(),
+                "override-own"
+            );
+
+            for own in ["override-own", "override-imported", "override-unsaved"] {
+                assert_eq!(
+                    get_secret_result(own, KEY).unwrap().as_deref(),
+                    Some("provisioned-for-own"),
+                    "{own}"
+                );
+                assert_eq!(
+                    get_secret_without_prompt(own, KEY).unwrap().as_deref(),
+                    Some("provisioned-for-own"),
+                    "{own}"
+                );
+            }
+            for others in ["override-shared", "override-team", "override-synced"] {
+                assert_eq!(get_secret_result(others, KEY).unwrap(), None, "{others}");
+                assert_eq!(
+                    get_secret_without_prompt(others, KEY).unwrap(),
+                    None,
+                    "{others}"
+                );
+                assert_eq!(get_secret(others, KEY), None, "{others}");
+            }
+            // A value stored for the shared server itself is still its own.
+            set_secret("override-shared", KEY, "its-own-value").unwrap();
+            assert_eq!(
+                get_secret_result("override-shared", KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("its-own-value")
+            );
+            // A registry that cannot be read grants nothing.
+            std::fs::write(crate::registry::resolved_path().unwrap(), "{ not json").unwrap();
+            assert!(crate::local_auth::defined_by_others("override-own"));
+        });
+    }
+
+    /// A deleted short secret is no longer named in the status notes, and
+    /// retired values dropped before their cleanup are.
+    #[test]
+    fn status_notes_follow_short_secrets_and_dropped_cleanups() {
+        with_isolated_vault(|| {
+            set_secret("short-note-srv", "FLAG", "1").unwrap();
+            let named = || {
+                crate::secret_redact::status_notes()
+                    .join("\n")
+                    .contains("short-note-srv/FLAG")
+            };
+            assert!(named());
+            delete_secret("short-note-srv", "FLAG").unwrap();
+            assert!(!named());
+            let before = crate::secret_redact::RETIRED_DROPPED
+                .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            let notes = crate::secret_redact::status_notes().join("\n");
+            crate::secret_redact::RETIRED_DROPPED
+                .store(before, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                notes.contains(&format!(
+                    "{} replaced or deleted secret(s) left the bounded cleanup list",
+                    before + 2
+                )),
+                "{notes}"
+            );
+        });
+    }
+
+    #[test]
+    fn the_retired_list_stays_within_its_budget_dropping_the_oldest() {
+        let entry = |n: usize| ("s".to_string(), format!("K{n}"), "v".repeat(500));
+        let entries: Vec<_> = (0..40).map(entry).collect();
+        let (kept, dropped) = bounded_retired(&entries);
+        assert!(super::retired_json(&kept).len() <= RETIRED_BUDGET_BYTES);
+        assert_eq!(kept.len() + dropped, 40);
+        assert!(dropped > 0);
+        assert_eq!(kept.last(), entries.last());
+        assert_eq!(kept.first(), entries.get(dropped));
+        let few: Vec<_> = (0..3).map(entry).collect();
+        assert_eq!(bounded_retired(&few), (few.clone(), 0));
+        // One entry over budget alone is still kept, so it can be scrubbed.
+        let huge = vec![("s".to_string(), "K".to_string(), "v".repeat(9_000))];
+        assert_eq!(bounded_retired(&huge), (huge.clone(), 0));
     }
 
     pub(crate) fn with_isolated_vault(test: impl FnOnce()) {
@@ -3352,6 +4671,65 @@ pub(crate) mod tests {
         assert_eq!(would_prompt_by(false, || Ok(None), search), Ok(false));
         assert_eq!(would_prompt_by(true, || Ok(None), search), Ok(true));
         assert_eq!(searches.get(), 2);
+    }
+
+    /// Failure modes: a search of a locked default collection (KeePassXC asks
+    /// to unlock), and a candidate whose read failed reading as no key.
+    #[test]
+    fn root_key_candidates_never_search_a_locked_default_and_keep_read_errors() {
+        use BackupSecretError as State;
+        let searched = std::cell::Cell::new(false);
+        let search = || {
+            searched.set(true);
+            Ok((vec![1, 2], 0))
+        };
+        assert_eq!(
+            backup_candidates_by(|| Ok(Some(true)), search, |_| Ok("k".into())),
+            Err(State::Locked)
+        );
+        assert!(!searched.get());
+        // Duplicates: one fails, the other still answers.
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((vec![1, 2], 0)),
+                |item: &i32| if *item == 1 {
+                    Err(State::Unavailable)
+                } else {
+                    Ok("k".into())
+                }
+            ),
+            Ok(vec!["k".to_string()])
+        );
+        // Every candidate fails: that error, never an empty answer.
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(None),
+                || Ok((vec![1, 2], 0)),
+                |item: &i32| Err(if *item == 1 {
+                    State::Corrupt
+                } else {
+                    State::Unavailable
+                })
+            ),
+            Err(State::Corrupt)
+        );
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((Vec::<i32>::new(), 1)),
+                |_| { Ok("k".into()) }
+            ),
+            Err(State::Locked)
+        );
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((Vec::<i32>::new(), 0)),
+                |_| { Ok("k".into()) }
+            ),
+            Ok(vec![])
+        );
     }
 
     /// Failure mode: the background write gate asked only whether a Toolport
@@ -3523,6 +4901,408 @@ pub(crate) mod tests {
         assert_eq!(get_secret(sid, key).as_deref(), Some("s3cr3t"));
         delete_secret(sid, key).unwrap();
         assert_eq!(get_secret(sid, key), None);
+    }
+
+    /// Run against a throwaway gnome-keyring whose default keyring is the
+    /// unencrypted kind, with `TOOLPORT_TEST_PLAINTEXT_KEYRING` naming its file.
+    #[test]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[ignore = "needs a throwaway gnome-keyring with an unencrypted default keyring"]
+    fn line_breaks_never_break_an_unencrypted_gnome_keyring() {
+        let Some(file) = std::env::var_os("TOOLPORT_TEST_PLAINTEXT_KEYRING") else {
+            panic!("set TOOLPORT_TEST_PLAINTEXT_KEYRING to the keyring file");
+        };
+        let _data = crate::registry::DataDirTestEnv::new(
+            "line_breaks_never_break_an_unencrypted_gnome_keyring",
+        );
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::path::Path::new(&file).parent().unwrap().to_path_buf();
+        let parses = || {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let loads = !line_safe::unloadable_key_file(&text);
+            assert_eq!(loads, line_safe::damaged_toolport_items_in(&dir).is_empty());
+            loads
+        };
+        let settle = |want: bool| {
+            for _ in 0..50 {
+                if parses() == want {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            false
+        };
+        let config = "model = \"x\"\n\n[projects.\"/home/a\"]\ntrust_level = \"trusted\"\n[[skills.config]]\n";
+        let (old, new, key) = (
+            "client-backup-line-safe-old",
+            "client-backup-line-safe-new",
+            "CLIENT_BACKUP",
+        );
+        let (pem_sid, path_sid, cred_key) = ("line-safe-pem", "line-safe-path", "API_KEY");
+        let pem = "-----BEGIN KEY-----\nabc\n-----END KEY-----\n";
+        let windows_path = r"C:\Users\a";
+        let _old_cleanup = SecretCleanupGuard::new(old, key);
+        let _new_cleanup = SecretCleanupGuard::new(new, key);
+        let _pem_cleanup = SecretCleanupGuard::new(pem_sid, cred_key);
+        let _path_cleanup = SecretCleanupGuard::new(path_sid, cred_key);
+        let raw = |sid: &str, key: &str| {
+            let owner = crate::local_auth::owner(sid).unwrap();
+            keyring::Entry::new(SERVICE, &account(&owner, key)).unwrap()
+        };
+
+        // What 2.3.6 to 2.4.2 did: the text raw, which the daemon writes raw.
+        raw(old, key).set_password(config).unwrap();
+        raw(pem_sid, cred_key).set_password(pem).unwrap();
+        // Comes back changed at a reload, so it is repaired too.
+        raw(path_sid, cred_key).set_password(windows_path).unwrap();
+        assert!(
+            settle(false),
+            "the raw write must reproduce the broken file"
+        );
+
+        let damaged = line_safe::damaged_toolport_items_in(&dir);
+        assert_eq!(damaged.len(), 3, "{damaged:?}");
+        assert!(damaged.iter().all(|item| item
+            .path
+            .starts_with("/org/freedesktop/secrets/collection/Default_5fkeyring/")));
+        assert_eq!(platform::repair_line_unsafe_items(&damaged).unwrap(), 3);
+        assert!(settle(true), "the repair leaves a file the daemon can load");
+        assert_eq!(
+            get_secret(path_sid, cred_key).as_deref(),
+            Some(windows_path)
+        );
+        set_secret(new, key, config).unwrap();
+        assert!(settle(true), "a new write stays loadable");
+        assert_eq!(get_secret(old, key).as_deref(), Some(config));
+        assert_eq!(get_secret(new, key).as_deref(), Some(config));
+        assert_eq!(get_secret(pem_sid, cred_key).as_deref(), Some(pem));
+        assert!(line_safe::damaged_toolport_items_in(&dir).is_empty());
+        assert_eq!(platform::repair_line_unsafe_items(&damaged).unwrap(), 0);
+    }
+
+    /// Values read back after gnome-keyring reloads its unencrypted file:
+    /// `TOOLPORT_TEST_KEYRING_PHASE=write`, restart the daemon, then `=read`.
+    #[test]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[ignore = "needs a throwaway gnome-keyring restarted between two runs"]
+    fn values_survive_an_unencrypted_gnome_keyring_reload() {
+        let phase = std::env::var("TOOLPORT_TEST_KEYRING_PHASE").unwrap_or_default();
+        let _data = crate::registry::DataDirTestEnv::new(
+            "values_survive_an_unencrypted_gnome_keyring_reload",
+        );
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sid = "line-safe-reload";
+        let values = [
+            "model = \"x\"\n[projects.\"/home/a\"]\n[[skills.config]]\n",
+            r#"{"path":"C:\\Users\\a","quote":"say \"hi\""}"#,
+            r"literal \n and \t and \\ and \s",
+            " padded ",
+            "plain-token-123",
+        ];
+        match phase.as_str() {
+            "write" => {
+                for (index, value) in values.iter().enumerate() {
+                    set_secret(sid, &format!("K{index}"), value).unwrap();
+                }
+            }
+            "read" => {
+                for (index, value) in values.iter().enumerate() {
+                    let key = format!("K{index}");
+                    assert_eq!(get_secret(sid, &key).as_deref(), Some(*value), "{key}");
+                    delete_secret(sid, &key).unwrap();
+                }
+            }
+            other => panic!("set TOOLPORT_TEST_KEYRING_PHASE to write or read, not {other:?}"),
+        }
+    }
+
+    /// The damage check on a real keyring file named by
+    /// `TOOLPORT_TEST_KEYRING_FILE`, expecting `TOOLPORT_TEST_EXPECT_DAMAGED`
+    /// items. Prints only item paths and accounts, never a secret.
+    #[test]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[ignore = "reads a keyring file named by TOOLPORT_TEST_KEYRING_FILE"]
+    fn the_damage_check_on_a_real_keyring_file() {
+        let file = std::path::PathBuf::from(
+            std::env::var_os("TOOLPORT_TEST_KEYRING_FILE").expect("keyring file"),
+        );
+        let expect: usize = std::env::var("TOOLPORT_TEST_EXPECT_DAMAGED")
+            .expect("expected count")
+            .parse()
+            .unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        let identifier = file.file_stem().unwrap().to_str().unwrap();
+        let damaged = line_safe::damaged_toolport_items(identifier, &text);
+        for item in &damaged {
+            println!("damaged: {} {}", item.path, item.account);
+        }
+        assert_eq!(damaged.len(), expect);
+    }
+
+    /// A foreign test item: label, attributes, secret.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    type ForeignItem = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    );
+
+    /// Items by path: label, sorted attributes, secret bytes.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    type ItemSnapshot =
+        std::collections::BTreeMap<String, (String, Vec<(String, String)>, Vec<u8>)>;
+
+    /// Every item in every collection that is not Toolport's, as
+    /// `path -> (label, sorted attributes, secret bytes)`. The repair must
+    /// never change one, add one or remove one.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    fn foreign_items_snapshot() -> ItemSnapshot {
+        let service =
+            dbus_secret_service::SecretService::connect(dbus_secret_service::EncryptionType::Dh)
+                .unwrap();
+        let mut out = std::collections::BTreeMap::new();
+        for collection in service.get_all_collections().unwrap() {
+            for item in collection.get_all_items().unwrap() {
+                let attributes = item.get_attributes().unwrap();
+                if attributes.get("service").map(String::as_str) == Some(SERVICE) {
+                    continue;
+                }
+                let mut sorted: Vec<_> = attributes.into_iter().collect();
+                sorted.sort();
+                out.insert(
+                    item.path.to_string(),
+                    (
+                        item.get_label().unwrap(),
+                        sorted,
+                        item.get_secret().unwrap(),
+                    ),
+                );
+            }
+        }
+        out
+    }
+
+    /// Other apps' items in an unencrypted keyring that also holds Toolport
+    /// items 2.3.6 to 2.4.2 stored raw. Run by a script that drives a
+    /// throwaway gnome-keyring through `TOOLPORT_TEST_KEYRING_PHASE`:
+    /// `seed` (raw Toolport items beside other apps' items), `repair` (the
+    /// start-up repair; nothing foreign changes), the daemon restarted to
+    /// reload the file, then `reloaded` (the file loaded; every item reads
+    /// back). `TOOLPORT_TEST_SNAPSHOT` names a file kept between phases.
+    /// `broken` instead runs the repair after the daemon already rejected
+    /// the file at start, as at the login after the bug: nothing may change.
+    #[test]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[ignore = "needs a throwaway gnome-keyring driven through several phases"]
+    fn the_start_up_repair_never_touches_another_apps_items() {
+        let phase = std::env::var("TOOLPORT_TEST_KEYRING_PHASE").unwrap_or_default();
+        let file = std::path::PathBuf::from(
+            std::env::var_os("TOOLPORT_TEST_PLAINTEXT_KEYRING").expect("keyring file"),
+        );
+        let dir = file.parent().unwrap().to_path_buf();
+        let snapshot_file =
+            std::path::PathBuf::from(std::env::var_os("TOOLPORT_TEST_SNAPSHOT").expect("snapshot"));
+        let _data = crate::registry::DataDirTestEnv::new(
+            "the_start_up_repair_never_touches_another_apps_items",
+        );
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config = "model = \"x\"\n\n[projects.\"/home/a\"]\ntrust_level = \"trusted\"\n[[skills.config]]\nenabled = true\n[4:attribute0]\nname=service\n";
+        let pem = "-----BEGIN KEY-----\nabc\n-----END KEY-----\n";
+        // A JSON client config holds escapes: one line, but the daemon
+        // unescapes it when it reloads the file (two such backups on the
+        // machine that found the bug came back empty).
+        let json_config = r#"{"mcpServers":{"a":{"command":"C:\\bin\\a.exe","args":["--x"],"note":"line one\nline two \"quoted\""}}}"#;
+        let sa_json = r#"{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----\n"}"#;
+        let all_toolport = [
+            ("client-backup-scenario", "CLIENT_BACKUP", config),
+            ("client-backup-scenario-json", "CLIENT_BACKUP", json_config),
+            ("scenario-pem", "API_KEY", pem),
+            // A service account key: one line, with `\n` escapes.
+            ("scenario-sa", "GOOGLE_CREDENTIALS", sa_json),
+            ("scenario-plain", "API_KEY", "plain-token-123"),
+        ];
+        // `TOOLPORT_TEST_SCENARIO=escapes`: only one-line values, so the file
+        // still loads and the repair finds them by their raw escapes alone.
+        let escapes_only = std::env::var("TOOLPORT_TEST_SCENARIO").as_deref() == Ok("escapes");
+        let toolport: Vec<_> = all_toolport
+            .into_iter()
+            .filter(|(_, _, value)| !escapes_only || !value.contains('\n'))
+            .collect();
+        let expect_candidates = if toolport.iter().any(|(_, _, v)| v.contains('\n')) {
+            toolport.len()
+        } else {
+            toolport
+                .iter()
+                .filter(|(_, _, v)| v.contains('\\') || v.trim() != *v)
+                .count()
+        };
+
+        let raw = |sid: &str, key: &str| {
+            let owner = crate::local_auth::owner(sid).unwrap();
+            keyring::Entry::new(SERVICE, &account(&owner, key)).unwrap()
+        };
+        let save = |snapshot: &ItemSnapshot| {
+            std::fs::write(&snapshot_file, serde_json::to_vec(snapshot).unwrap()).unwrap();
+        };
+        let load = || -> ItemSnapshot {
+            serde_json::from_slice(&std::fs::read(&snapshot_file).unwrap()).unwrap()
+        };
+        match phase.as_str() {
+            "seed" => {
+                let service = dbus_secret_service::SecretService::connect(
+                    dbus_secret_service::EncryptionType::Dh,
+                )
+                .unwrap();
+                let collection = service.get_default_collection().unwrap();
+                // Shapes other apps store: browsers' cookie keys, a token
+                // JSON, and look-alikes of Toolport's own attributes.
+                let foreign: [ForeignItem; 6] = [
+                    (
+                        "Chromium Safe Storage",
+                        vec![
+                            ("application", "chromium"),
+                            ("xdg:schema", "chrome_libsecret_os_crypt_password_v2"),
+                        ],
+                        "dGhpcyBpcyBub3QgYSByZWFsIGtleQ==",
+                    ),
+                    (
+                        "Brave Safe Storage",
+                        vec![
+                            ("application", "brave"),
+                            ("xdg:schema", "chrome_libsecret_os_crypt_password_v2"),
+                        ],
+                        "YW5vdGhlciBmYWtlIGtleQ==",
+                    ),
+                    (
+                        "Some app token",
+                        vec![("service", "some-app"), ("username", "me@example.com")],
+                        "{\"access\":\"a.b.c\",\"refresh\":\"r\",\"exp\":1795575891}",
+                    ),
+                    (
+                        "Look-alike backup",
+                        vec![
+                            ("service", "conduit-mcp-other"),
+                            ("username", "client-backup-abc"),
+                        ],
+                        "not toolport's",
+                    ),
+                    (
+                        "Look-alike service",
+                        vec![
+                            ("service", "other"),
+                            ("username", "client-backup-def::CLIENT_BACKUP"),
+                        ],
+                        "also not toolport's",
+                    ),
+                    (
+                        "Padded but harmless",
+                        vec![("service", "padded-app"), ("username", "u")],
+                        "value with = and [brackets] and unicode é",
+                    ),
+                ];
+                for (label, attributes, secret) in &foreign {
+                    // Named here, as libsecret clients do: the daemon adds
+                    // the generic schema to an item without one on reload.
+                    let mut attributes: std::collections::HashMap<&str, &str> =
+                        attributes.iter().copied().collect();
+                    attributes
+                        .entry("xdg:schema")
+                        .or_insert("org.freedesktop.Secret.Generic");
+                    collection
+                        .create_item(label, attributes, secret.as_bytes(), true, "text/plain")
+                        .unwrap();
+                }
+                // What 2.3.6 to 2.4.2 stored, raw, between other apps' items.
+                for (sid, key, value) in toolport {
+                    raw(sid, key).set_password(value).unwrap();
+                }
+                let snapshot = foreign_items_snapshot();
+                assert_eq!(snapshot.len(), foreign.len());
+                save(&snapshot);
+            }
+            "repair" => {
+                // What the daemon holds now. gnome-keyring 50 reloads its own
+                // file while it runs, so a raw escape can be unescaped before
+                // any repair; the repair keeps what is held, never less.
+                let held: Vec<String> = toolport
+                    .iter()
+                    .map(|(sid, key, _)| raw(sid, key).get_password().unwrap())
+                    .collect();
+                for ((sid, _, value), now) in toolport.iter().zip(&held) {
+                    if now != value {
+                        println!("NOTICE: the daemon had already changed {sid} before the repair");
+                    }
+                }
+                std::fs::write(
+                    snapshot_file.with_extension("held"),
+                    serde_json::to_vec(&held).unwrap(),
+                )
+                .unwrap();
+                let damaged = line_safe::damaged_toolport_items_in(&dir);
+                assert_eq!(damaged.len(), expect_candidates, "{damaged:?}");
+                // Only what is held now can be kept; a value the daemon
+                // already emptied has nothing to encode.
+                let expect_repaired = held
+                    .iter()
+                    .filter(|value| line_safe::needs_encoding(value))
+                    .count();
+                assert_eq!(
+                    platform::repair_line_unsafe_items(&damaged).unwrap(),
+                    expect_repaired
+                );
+                assert_eq!(foreign_items_snapshot(), load(), "a foreign item changed");
+                for ((sid, key, _), held) in toolport.iter().zip(&held) {
+                    assert_eq!(get_secret(sid, key).as_ref(), Some(held), "{sid}");
+                }
+                // The plain credential is left exactly as it was stored.
+                assert_eq!(
+                    raw("scenario-plain", "API_KEY").get_password().unwrap(),
+                    "plain-token-123"
+                );
+                assert!(line_safe::damaged_toolport_items_in(&dir).is_empty());
+            }
+            "reloaded" => {
+                assert_eq!(foreign_items_snapshot(), load(), "a foreign item changed");
+                let held: Vec<String> = serde_json::from_slice(
+                    &std::fs::read(snapshot_file.with_extension("held")).unwrap(),
+                )
+                .unwrap();
+                for ((sid, key, _), held) in toolport.iter().zip(&held) {
+                    assert_eq!(get_secret(sid, key).as_ref(), Some(held), "{sid}");
+                }
+                assert!(line_safe::damaged_toolport_items_in(&dir).is_empty());
+                assert_eq!(
+                    platform::repair_line_unsafe_items(&line_safe::damaged_toolport_items_in(&dir))
+                        .unwrap(),
+                    0
+                );
+            }
+            "broken" => {
+                let before_file = std::fs::read(&file).unwrap();
+                let mut before_dir: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                before_dir.sort();
+                let before_items = foreign_items_snapshot();
+                let damaged = line_safe::damaged_toolport_items_in(&dir);
+                assert!(!damaged.is_empty(), "the file on disk shows the damage");
+                assert_eq!(platform::repair_line_unsafe_items(&damaged).unwrap(), 0);
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    before_file,
+                    "the file changed"
+                );
+                let mut after_dir: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                after_dir.sort();
+                assert_eq!(after_dir, before_dir, "a keyring file was added or removed");
+                assert_eq!(foreign_items_snapshot(), before_items);
+            }
+            other => panic!("unknown TOOLPORT_TEST_KEYRING_PHASE {other:?}"),
+        }
     }
 
     #[test]

@@ -65,6 +65,7 @@ pub(super) fn resolve_legacy_config_paths(
         ("reasonix", _) if env("REASONIX_HOME").is_none() => {
             reasonix_legacy_configs(home, platform, env)
         }
+        ("codebuddy-code", _) => codebuddy_candidates(home, env).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -173,6 +174,7 @@ pub(super) fn relocate(
     };
     let target = resolved_definition_path(&def)?;
     for (legacy, server) in stale_files(&def, &target, managed)? {
+        let _path = shared::lock(&target)?;
         // A Shared HTTP entry carries an endpoint, args and a bearer the stdio
         // repair cannot rebuild. It stays exactly as it is, whatever the new file
         // holds, until the user reconnects the client.
@@ -323,7 +325,15 @@ pub(super) fn relocate_all(
                     eprintln!("{msg}");
                     crate::gatewaylog::append(&msg);
                 }
-                if let Some(entry) = moved.managed {
+                let joined = if moved.managed.is_none() && !moved.cleaned.is_empty() {
+                    shared::join_relocated(id, managed).unwrap_or_else(|error| {
+                        outcome.failed.push((id.to_string(), error));
+                        None
+                    })
+                } else {
+                    None
+                };
+                if let Some(entry) = moved.managed.or(joined) {
                     outcome.repointed.push((id.to_string(), entry));
                 }
             }
@@ -470,6 +480,12 @@ pub(super) fn resolve_old_file_status(
         // then reads only that folder (hermes_constants.py@v0.23.1).
         ("hermes", Platform::Windows) if env("HERMES_HOME").is_some_and(|v| !v.is_empty()) => {
             OldFile::Unread("HERMES_HOME is set, so Hermes reads only that folder")
+        }
+        // CodeBuddy Code reads only the first existing file in its candidate order
+        // (PathUtils.getMcpCandidatePaths in @tencent-ai/codebuddy-code 2.187.0),
+        // so lower-precedence candidates are ignored once a higher one exists.
+        ("codebuddy-code", _) => {
+            OldFile::Unread("CodeBuddy Code reads only the first existing candidate file")
         }
         // LM Studio's home pointer is written by lmstudio-js (the CLI and SDK);
         // the closed-source app may predate it and read ~/.lmstudio. Reasonix

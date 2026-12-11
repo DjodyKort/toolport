@@ -19,13 +19,27 @@ pub(super) struct ServerToolsPanel {
     /// The last loaded capabilities and policy, so the tool filter re-renders
     /// without reconnecting to the server.
     last_load: Rc<RefCell<Option<(crate::playground::Capabilities, ToolPolicy)>>>,
+    /// The tool rows of the last load with their lowercased name and description,
+    /// and the no-match line, so the filter only hides and shows them.
+    tool_rows: Rc<RefCell<ToolRows>>,
+}
+
+#[derive(Default)]
+struct ToolRows {
+    rows: Vec<(String, String, gtk::Box)>,
+    no_match: Option<gtk::Widget>,
 }
 
 #[derive(Clone)]
 struct ToolPolicy {
+    /// The server's name, for "Starting {server}…" without a registry read on
+    /// the UI thread.
+    name: String,
     disabled: std::collections::HashSet<String>,
     pinned: std::collections::HashSet<String>,
     overrides: std::collections::HashMap<String, crate::registry::ToolOverride>,
+    /// The global switch that hides destructive tools, as React reads it.
+    deny_destructive: bool,
 }
 
 impl ServerToolsPanel {
@@ -118,11 +132,12 @@ impl ServerToolsPanel {
             loading: Rc::new(Cell::new(false)),
             tool_filter,
             last_load: Rc::new(RefCell::new(None)),
+            tool_rows: Rc::default(),
         };
         let page_for_filter = panel.clone();
         panel
             .tool_filter
-            .connect_search_changed(move |_| page_for_filter.render_tools());
+            .connect_search_changed(move |_| page_for_filter.filter_tools());
         panel
     }
 
@@ -151,6 +166,11 @@ impl ServerToolsPanel {
             let result = gtk::gio::spawn_blocking(move || {
                 let capabilities = crate::playground::capabilities(&server_id)?;
                 let registry = crate::registry::load()?;
+                let name = registry
+                    .servers
+                    .iter()
+                    .find(|server| server.id == server_id)
+                    .map_or_else(|| server_id.clone(), |server| server.name.clone());
                 let disabled = registry
                     .servers
                     .iter()
@@ -170,9 +190,11 @@ impl ServerToolsPanel {
                 Ok::<_, String>((
                     capabilities,
                     ToolPolicy {
+                        name,
                         disabled,
                         pinned,
                         overrides,
+                        deny_destructive: registry.deny_destructive,
                     },
                 ))
             })
@@ -250,6 +272,7 @@ impl ServerToolsPanel {
         self.feedback.remove_css_class("error");
     }
 
+    /// Build a row for every loaded tool once; the filter then only hides rows.
     fn render_tools(&self) {
         let borrowed = self.last_load.borrow();
         let Some((capabilities, policy)) = borrowed.as_ref() else {
@@ -258,43 +281,54 @@ impl ServerToolsPanel {
         while let Some(child) = self.tools.first_child() {
             self.tools.remove(&child);
         }
+        let mut rows = ToolRows::default();
         if capabilities.tools.is_empty() {
             self.tools
                 .append(&empty_capability(crate::i18n::msg("No tools advertised")));
+            *self.tool_rows.borrow_mut() = rows;
             return;
         }
-        let query = self.tool_filter.text().to_lowercase();
-        let mut shown = 0usize;
         for tool in &capabilities.tools {
             let name = tool
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if !query.is_empty() {
-                let description = tool
-                    .get("description")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if !name.to_lowercase().contains(&query)
-                    && !description.to_lowercase().contains(&query)
-                {
-                    continue;
-                }
-            }
-            shown += 1;
-            self.tools.append(&tool_row(
+            let description = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let row = tool_row(
                 tool.clone(),
                 !policy.disabled.contains(&name),
                 policy.pinned.contains(&name),
                 policy.overrides.get(&name).cloned(),
+                policy.deny_destructive && hints_destructive(tool),
                 self.clone(),
-            ));
+            );
+            self.tools.append(&row);
+            rows.rows.push((name.to_lowercase(), description, row));
         }
-        if shown == 0 {
-            self.tools.append(&empty_capability(crate::i18n::msg(
-                "No tool matches the filter",
-            )));
+        let no_match = empty_capability(crate::i18n::msg("No tool matches the filter"));
+        self.tools.append(&no_match);
+        rows.no_match = Some(no_match.upcast());
+        drop(borrowed);
+        *self.tool_rows.borrow_mut() = rows;
+        self.filter_tools();
+    }
+
+    fn filter_tools(&self) {
+        let query = self.tool_filter.text().to_lowercase();
+        let rows = self.tool_rows.borrow();
+        let mut shown = 0usize;
+        for (name, description, row) in &rows.rows {
+            let matches = query.is_empty() || name.contains(&query) || description.contains(&query);
+            row.set_visible(matches);
+            shown += usize::from(matches);
+        }
+        if let Some(no_match) = &rows.no_match {
+            no_match.set_visible(shown == 0);
         }
     }
 
@@ -406,11 +440,24 @@ fn insert_state_badge(badges: &gtk::FlowBox, badge: &gtk::Label) {
     });
 }
 
+/// A tool that says it is destructive, by the rule React's tool list uses.
+fn hints_destructive(tool: &serde_json::Value) -> bool {
+    [
+        tool.pointer("/annotations/destructiveHint"),
+        tool.get("destructiveHint"),
+    ]
+    .into_iter()
+    .any(|hint| hint.and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// `blocked`: the global switch hides this destructive tool whatever its own
+/// switch says.
 fn tool_row(
     tool: serde_json::Value,
     enabled: bool,
     pinned: bool,
     exposure_override: Option<crate::registry::ToolOverride>,
+    blocked: bool,
     page: ServerToolsPanel,
 ) -> gtk::Box {
     let name = tool
@@ -537,7 +584,7 @@ fn tool_row(
         .valign(gtk::Align::Center)
         .build();
     visibility.update_property(&[gtk::accessible::Property::Label(&name)]);
-    set_visibility_look(&visibility, enabled);
+    set_visibility_look(&visibility, enabled, blocked);
     // Reverting a failed write re-enters this handler, so the guard keeps the
     // revert from being treated as a fresh toggle.
     let reverting = Rc::new(Cell::new(false));
@@ -572,7 +619,7 @@ fn tool_row(
             match result {
                 Ok(Ok(_)) => {
                     page.remember_tool_enabled(&name, enabled);
-                    set_visibility_look(&button, enabled);
+                    set_visibility_look(&button, enabled, blocked);
                     badge.remove_css_class(if enabled { "off" } else { "success" });
                     badge.add_css_class(if enabled { "success" } else { "off" });
                     run.set_sensitive(enabled);
@@ -684,9 +731,24 @@ fn tool_row(
         let name = name_for_run.clone();
         let title = crate::i18n::trf("Run {value0}", &[("value0", &name.to_string())]);
         let tool_name = name.clone();
-        open_json_action(&page, &title, &schema, move |server_id, arguments| {
-            crate::playground::call_tool(&server_id, &tool_name, arguments)
-        });
+        // A Run the dialog can cancel, and watch while the server starts.
+        let tool_run = crate::playground::ToolRun::new();
+        let run_for_call = tool_run.clone();
+        open_json_action(
+            &page,
+            &title,
+            &schema,
+            Some(tool_run),
+            move |server_id, arguments| {
+                crate::playground::call_tool_run(
+                    &server_id,
+                    &tool_name,
+                    arguments,
+                    &run_for_call,
+                    |_| {},
+                )
+            },
+        );
     });
 
     row.append(&visibility);
@@ -703,8 +765,13 @@ fn pin_label(pinned: bool) -> &'static str {
     }
 }
 
-fn set_visibility_look(button: &gtk::Switch, enabled: bool) {
-    button.set_tooltip_text(Some(&if enabled {
+fn set_visibility_look(button: &gtk::Switch, enabled: bool, blocked: bool) {
+    button.set_tooltip_text(Some(&if blocked {
+        // A click changes only the tool's own setting while the switch hides it.
+        crate::i18n::tr(
+            "Destructive tools are hidden from clients by the global switch even when individually enabled.",
+        )
+    } else if enabled {
         crate::i18n::tr("Exposed to clients. Hide it.")
     } else {
         crate::i18n::tr("Hidden from clients. Expose it.")
@@ -931,6 +998,7 @@ fn prompt_row(prompt: serde_json::Value, page: ServerToolsPanel) -> gtk::Box {
             &page,
             &title,
             &serde_json::json!({"type": "object"}),
+            None,
             move |server_id, arguments| {
                 crate::playground::get_prompt(&server_id, &prompt_name, arguments)
             },
@@ -1217,6 +1285,7 @@ fn open_json_action(
     page: &ServerToolsPanel,
     title: &str,
     schema: &serde_json::Value,
+    tool_run: Option<crate::playground::ToolRun>,
     execute: impl FnOnce(String, serde_json::Value) -> Result<serde_json::Value, String>
         + Send
         + 'static,
@@ -1369,12 +1438,17 @@ fn open_json_action(
     root.append(&actions);
     shell.append(&root);
     dialog.set_content(Some(&shell));
-    // Cancelling mid-call abandons the wait (the server finishes on its own);
-    // the completion handler checks this before touching the closed dialog.
+    // Cancelling mid-call cancels a tool Run in the gateway, including a wait
+    // for the server to start; other actions only stop waiting. The completion
+    // handler checks this before touching the closed dialog.
     let cancelled = Rc::new(Cell::new(false));
     let cancelled_on_close = cancelled.clone();
+    let run_on_close = tool_run.clone();
     dialog.connect_close_request(move |_| {
         cancelled_on_close.set(true);
+        if let Some(run) = &run_on_close {
+            run.cancel();
+        }
         gtk::glib::Propagation::Proceed
     });
     let dialog_for_cancel = dialog.clone();
@@ -1386,6 +1460,12 @@ fn open_json_action(
     let Some(server_id) = page.selected_server_id() else {
         return;
     };
+    let server_name = tool_run.as_ref().map(|_| {
+        page.last_load
+            .borrow()
+            .as_ref()
+            .map_or_else(|| server_id.clone(), |(_, policy)| policy.name.clone())
+    });
     let execute = Rc::new(RefCell::new(Some(execute)));
     let execute_for_run = execute.clone();
     let dialog_for_run = dialog.clone();
@@ -1442,18 +1522,25 @@ fn open_json_action(
         {
             let feedback = feedback.clone();
             let done = done.clone();
-            gtk::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+            let tool_run = tool_run.clone();
+            let server_name = server_name.clone();
+            // A quarter second, so "Starting" shows as soon as the gateway says
+            // so; the text changes only once a second.
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
                 if done.get() {
                     return gtk::glib::ControlFlow::Break;
                 }
-                set_dialog_status(
-                    &feedback,
-                    &crate::i18n::trf(
-                        "Calling… {seconds}s",
-                        &[("seconds", &started.elapsed().as_secs().to_string())],
+                let seconds = started.elapsed().as_secs().to_string();
+                let text = match (&tool_run, &server_name) {
+                    (Some(run), Some(name)) if run.is_starting() => crate::i18n::trf(
+                        "Starting {value0}… {value1}s",
+                        &[("value0", name), ("value1", &seconds)],
                     ),
-                    false,
-                );
+                    _ => crate::i18n::trf("Calling… {seconds}s", &[("seconds", &seconds)]),
+                };
+                if feedback.label() != text {
+                    set_dialog_status(&feedback, &text, false);
+                }
                 gtk::glib::ControlFlow::Continue
             });
         }
@@ -1720,6 +1807,7 @@ mod tests {
                 &panel,
                 "B4 pending tool",
                 &serde_json::json!({"type": "object"}),
+                None,
                 move |_, _| {
                     did_start.store(true, Ordering::SeqCst);
                     gate.recv_timeout(std::time::Duration::from_secs(3))
@@ -1860,6 +1948,126 @@ mod tests {
         );
     }
     #[test]
+    fn destructive_tools_are_the_ones_react_marks() {
+        use super::*;
+        let tool = |value: serde_json::Value| hints_destructive(&value);
+        assert!(tool(
+            serde_json::json!({"annotations": {"destructiveHint": true}})
+        ));
+        assert!(tool(serde_json::json!({"destructiveHint": true})));
+        assert!(!tool(
+            serde_json::json!({"annotations": {"destructiveHint": false}})
+        ));
+        assert!(!tool(
+            serde_json::json!({"annotations": {"readOnlyHint": true}})
+        ));
+    }
+
+    /// While the global switch hides a destructive tool, its switch's tooltip
+    /// says so whichever way it is set, as in React.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn a_tool_hidden_by_the_destructive_switch_says_so() {
+        use super::*;
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("tool-blocked-tooltip");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.BlockedToolTooltip")
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let panel = ServerToolsPanel::new(&app, "fixture");
+        let tooltip = |enabled: bool, blocked: bool| {
+            let row = tool_row(
+                serde_json::json!({"name":"remove", "toolportQuarantine":"clear", "annotations":{"destructiveHint":true}}),
+                enabled,
+                false,
+                None,
+                blocked,
+                panel.clone(),
+            );
+            let mut stack = vec![row.upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                if let Some(switch) = widget.downcast_ref::<gtk::Switch>() {
+                    return switch.tooltip_text().unwrap().to_string();
+                }
+                let mut child = widget.first_child();
+                while let Some(node) = child {
+                    child = node.next_sibling();
+                    stack.push(node);
+                }
+            }
+            panic!("no switch");
+        };
+        let blocked = "Destructive tools are hidden from clients by the global switch even when individually enabled.";
+        assert_eq!(tooltip(true, true), blocked);
+        assert_eq!(tooltip(false, true), blocked);
+        assert_eq!(tooltip(true, false), "Exposed to clients. Hide it.");
+        assert_eq!(tooltip(false, false), "Hidden from clients. Expose it.");
+    }
+
+    /// Typing in the tool filter hides rows; it does not rebuild them, so a
+    /// row keeps its identity (and any state) when the filter is cleared.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn the_tool_filter_hides_rows_without_rebuilding_them() {
+        use super::*;
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("tool-filter-rows");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.ToolFilterRows")
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let panel = ServerToolsPanel::new(&app, "fixture");
+        panel.render(
+            crate::playground::Capabilities {
+                tools: vec![
+                    serde_json::json!({"name":"read_file", "description":"Reads a FILE"}),
+                    serde_json::json!({"name":"search", "description":"Finds text"}),
+                ],
+                resources: Vec::new(),
+                prompts: Vec::new(),
+            },
+            ToolPolicy {
+                name: "Fixture".into(),
+                disabled: Default::default(),
+                pinned: Default::default(),
+                overrides: Default::default(),
+                deny_destructive: false,
+            },
+        );
+        let children = || {
+            let mut out = Vec::new();
+            let mut child = panel.tools.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                out.push(widget);
+            }
+            out
+        };
+        let before = children();
+        assert_eq!(before.len(), 3, "two rows and the hidden no-match line");
+        let shown = || {
+            children()
+                .iter()
+                .map(gtk::prelude::WidgetExt::is_visible)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(), [true, true, false]);
+        panel.tool_filter.set_text("file");
+        panel.filter_tools();
+        assert_eq!(shown(), [true, false, false], "matches the description too");
+        panel.tool_filter.set_text("nothing");
+        panel.filter_tools();
+        assert_eq!(shown(), [false, false, true]);
+        panel.tool_filter.set_text("");
+        panel.filter_tools();
+        assert_eq!(shown(), [true, true, false]);
+        assert_eq!(children(), before, "the same rows, not rebuilt ones");
+    }
+
+    #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn b5_static_tool_badges_retranslate_live_without_touching_user_names() {
         use super::*;
@@ -1878,6 +2086,7 @@ mod tests {
                 true,
                 true,
                 None,
+                false,
                 panel.clone(),
             )
         };
@@ -1999,7 +2208,7 @@ mod tests {
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         let panel = ServerToolsPanel::new(&app, "selected");
         let tool = serde_json::json!({"name":"read", "description":"Read a record", "toolportQuarantine":"clear"});
-        let row = tool_row(tool.clone(), true, false, None, panel.clone());
+        let row = tool_row(tool.clone(), true, false, None, false, panel.clone());
         fn find_switch(root: &gtk::Widget) -> Option<gtk::Switch> {
             if let Some(switch) = root.downcast_ref::<gtk::Switch>() {
                 return Some(switch.clone());
@@ -2032,7 +2241,7 @@ mod tests {
         let registry = crate::registry::load().unwrap();
         assert_eq!(registry.servers[0].disabled_tools, vec!["read"]);
         let failed_panel = ServerToolsPanel::new(&app, "missing");
-        let failed_row = tool_row(tool, true, false, None, failed_panel.clone());
+        let failed_row = tool_row(tool, true, false, None, false, failed_panel.clone());
         let failed_switch = find_switch(failed_row.upcast_ref()).unwrap();
         failed_switch.set_active(false);
         settle(&failed_switch);

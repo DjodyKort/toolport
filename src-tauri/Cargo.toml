@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "2.3.7"
+version = "2.4.8"
 description = "Local MCP gateway: manage all your MCP servers in one place, set up once and shared by every AI client, with tools found on demand for clients that load every definition"
 authors = ["South Forge AI"]
 edition = "2021"
@@ -22,6 +22,14 @@ required-features = ["gtk-desktop"]
 name = "toolport-gateway"
 path = "src/bin/toolport-gateway.rs"
 required-features = ["search-static"]
+
+# The standalone CLI. Its `cli` feature pulls in nothing, so it links none of the
+# desktop or search dependencies; the feature only keeps desktop builds from building
+# and bundling it: `cargo build --no-default-features --features cli --bin toolport`.
+[[bin]]
+name = "toolport"
+path = "src/cli/main.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "mock-mcp-server"
@@ -54,18 +62,20 @@ desktop = [
 # enable in a shipped binary. `cargo test --release --bin toolport-gateway`
 # needs it because the library is compiled without `cfg(test)` when linked
 # into the binary; docker-publish rebuilds without this feature before upload.
-test-support = ["tauri?/test"]
+test-support = ["tauri?/test", "cli"]
+# Builds the standalone `toolport` CLI binary. Adds no dependencies.
+cli = []
 # Additive Linux-native shell. This is deliberately not a default feature: the
 # current Tauri app remains the shipping desktop while the GTK shell reaches
-# behavioral parity.
-gtk-desktop = ["dep:gtk", "dep:adw", "dep:image", "dep:ksni", "dep:futures-channel"]
+# behavioral parity. It runs the CLI's commands too (`/usr/bin/toolport scan`).
+gtk-desktop = ["cli", "dep:gtk", "dep:adw", "dep:image", "dep:ksni", "dep:futures-channel"]
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "conduit_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dev-dependencies.tokio]
 version = "1"
@@ -84,6 +94,7 @@ tauri-plugin-autostart = { version = "2", optional = true }
 tauri-plugin-window-state = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 jsonschema = { version = "0.49", default-features = false }
 json5 = "0.4"
 # CST rewriter so install/write can keep comments + trailing commas in JSONC
@@ -116,6 +127,7 @@ subtle = "2.6"
 boa_engine = "0.21"
 boa_gc = "0.21"
 aho-corasick = "1"
+regex-syntax = "0.8"
 memchr = "2"
 base64 = "0.22"
 regex = "1"
@@ -159,6 +171,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
@@ -176,6 +189,10 @@ keyring = { version = "3", features = ["apple-native"] }
 security-framework = "3"
 security-framework-sys = "2"
 core-foundation = "0.10"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Builds the D-Bus errors the keychain tests classify.
+dbus = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = { version = "0.18", optional = true }
@@ -196,6 +213,24 @@ futures-channel = { version = "0.3", optional = true }
 # real debugger session.
 [profile.dev]
 debug = "line-tables-only"
+
+# Shipped builds: the desktop app, the gateway and the Docker image. Thin LTO
+# and one codegen unit make smaller, faster binaries; symbols are stripped (panic
+# messages keep file and line). Unwinding stays on: Tauri and the gateway's
+# `catch_unwind` guards need it, so never set `panic = "abort"` here.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# The profile npm packages of the CLI are built with: about 15 MB instead of 23 MB,
+# at full speed for parsing large transcript histories.
+# `cargo build --profile release-cli --no-default-features --features cli --bin toolport`
+[profile.release-cli]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
 
 # Same for the profile `cargo test` builds under.
 [profile.test]
@@ -244,3 +279,42 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.gemm-f32]
 opt-level = 3
+
+# Hot third-party parsers, regex/tokenizers, and the JS engine run heavily in
+# debug test suites (64 MB config tests, search scale, redaction window cuts,
+# code-mode isolation). Optimizing these dependencies keeps application code at
+# opt-level = 0 with full debug assertions while cutting test CPU time sharply.
+[profile.dev.package.tiktoken-rs]
+opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
+[profile.dev.package.tokenizers]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.jsonc-parser]
+opt-level = 2
+[profile.dev.package.json5]
+opt-level = 2
+[profile.dev.package.base64]
+opt-level = 2
+[profile.dev.package.boa_engine]
+opt-level = 2
+[profile.dev.package.boa_parser]
+opt-level = 2
+[profile.dev.package.boa_ast]
+opt-level = 2
+[profile.dev.package.boa_gc]
+opt-level = 2
+[profile.dev.package.boa_interner]
+opt-level = 2
+[profile.dev.package.boa_string]
+opt-level = 2

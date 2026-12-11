@@ -171,9 +171,31 @@ pub fn open_append_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Keep the last `keep` non-empty lines of `content`, newline-terminated.
+#[cfg(test)]
 pub(crate) fn trimmed_tail(content: &str, keep: usize) -> String {
+    trimmed_tail_within(content, keep, u64::MAX)
+}
+
+/// Keep the last `keep` non-empty lines of `content`, newline-terminated, and
+/// when those lines alone exceed `max_bytes`, drop more of the oldest until the
+/// tail fits in three quarters of it. Always keeps the newest line.
+///
+/// Without the byte bound a log whose `keep` lines are larger than its cap (long
+/// search-trace rows) stays over the cap after every rotation, so every later
+/// append reread, rewrote and fsynced the whole file to drop one line. Trimming
+/// to 75% leaves a quarter of the cap free before the next rotation.
+pub(crate) fn trimmed_tail_within(content: &str, keep: usize, max_bytes: u64) -> String {
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(keep);
+    let mut start = lines.len().saturating_sub(keep);
+    let line_bytes = |line: &str| line.len() as u64 + 1;
+    let mut kept: u64 = lines[start..].iter().map(|line| line_bytes(line)).sum();
+    if kept > max_bytes {
+        let target = (u128::from(max_bytes) * 3 / 4) as u64;
+        while kept > target && start + 1 < lines.len() {
+            kept -= line_bytes(lines[start]);
+            start += 1;
+        }
+    }
     let mut out = lines[start..].join("\n");
     if !out.is_empty() {
         out.push('\n');
@@ -296,9 +318,9 @@ pub(crate) fn append_lines_with_outcome(
             hook();
         }
         let content = String::from_utf8_lossy(&bytes);
-        let tail = trimmed_tail(&content, keep_lines);
-        // Large lines can cross the byte threshold before the line window fills.
-        // Rewriting that unchanged tail adds two fsyncs to every later batch.
+        let tail = trimmed_tail_within(&content, keep_lines, max_bytes);
+        // A single newest line larger than the cap is kept whole. Rewriting that
+        // unchanged tail adds two fsyncs to every later batch.
         if tail.as_bytes() == bytes {
             return Ok(());
         }
@@ -550,13 +572,7 @@ fn atomic_write_checked_with_ops(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
-        "{}.{}.{}.conduit-tmp",
-        dest.display(),
-        std::process::id(),
-        seq
-    ));
+    let tmp = temp_sibling(&dest);
     let mut cleanup = TempFileCleanup::new(tmp.clone());
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     // Arm cleanup immediately after creation. Declaring the guard before the file makes
@@ -835,6 +851,15 @@ pub struct ServerEntry {
     /// Default (false, omitted on save) exposes prompts as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_prompts: bool,
+    /// Probe the 2026-07-28 `server/discover` handshake before legacy
+    /// `initialize` (#1438). For dual-era servers that answer both: legacy-first
+    /// pins them to the legacy era, so they never receive per-request `_meta`
+    /// or modern extensions such as tasks. Default (false, omitted on save)
+    /// keeps legacy-first, which never sends an unknown method to a legacy-only
+    /// server. A server that refuses discovery still falls back to
+    /// `initialize`; one that ignores it fails the connect on the timeout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_modern: bool,
     /// Headless outbound OAuth for an HTTP server (SBS-524). Presence of this
     /// block is what selects the client-credentials flow; absence leaves
     /// interactive OAuth and pasted-token behaviour exactly as before.
@@ -1333,7 +1358,7 @@ pub struct Registry {
     /// states: absent = built-in text, a string = sent instead, empty = omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_instructions: Option<String>,
-    /// Discovery-mode override: `"lazy"` | `"grouped"` | `"full"`. When set, it takes
+    /// Discovery-mode override: `"lazy"` | `"grouped"` | `"full"` | `"code-mode"`. When set, it takes
     /// precedence over `lazy_discovery`; `None` (the default, and every pre-existing
     /// registry) falls back to that bool. An explicit `CONDUIT_DISCOVERY` env var still
     /// overrides this. Lets a user pick grouped mode once - for weak/local models that
@@ -1347,14 +1372,21 @@ pub struct Registry {
     pub legacy_lazy_discovery: bool,
     /// Server-side "code mode": advertise the `toolport_run_script` meta-tool so an
     /// agent can orchestrate many downstream tool calls in one sandboxed JS script (a single
-    /// round-trip). Off by default: each in-script call still hits the same
-    /// scope / approval gates as `toolport_call_tool`, and Settings is the kill switch.
+    /// round-trip). On by default: each in-script call still hits the same scope,
+    /// approval, content-defense and redaction gates as `toolport_call_tool`, and
+    /// Settings is the kill switch.
     /// Code mode is not a security boundary (agent-supplied JS). Shared/HTTP multi-tenant
     /// operators who do not want the surface can turn it off in Settings or set
     /// `"codeMode": false` in the registry. `TOOLPORT_CODE_MODE=1` (legacy
     /// `CONDUIT_CODE_MODE`) still force-enables regardless of the toggle.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub code_mode: bool,
+    /// Set once the one-time 2.x desktop Code mode default-on upgrade has run (or
+    /// on fresh installs, 1.x upgrades, and explicit Settings toggles). Prevents
+    /// re-enabling Code mode after a user opts out, while keeping schema version 3
+    /// so older 2.x builds preserve it via `unknown_fields`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode_default_migrated: bool,
     /// Replace PII in tool results with stable pseudonyms before they reach the model,
     /// re-hydrating them on the way back out (SBS-346). OFF by default: it rewrites tool
     /// output, and unlike content defense a missed value fails OPEN, so it is a reduction
@@ -1411,7 +1443,7 @@ pub struct Registry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_profiles: Vec<FolderProfile>,
     /// Per-client discovery-mode override, keyed by stable client id (e.g. "cursor" ->
-    /// "grouped"). Value is `"full" | "lazy" | "grouped"`; an absent entry means the client
+    /// "grouped"). Value is `"full" | "lazy" | "grouped" | "code-mode"`; an absent entry means the client
     /// uses Auto from the client capability table. The gateway
     /// resolves it live via `CONDUIT_CLIENT_ID`, so changing it re-applies without
     /// reinstalling the client (same mechanism as `client_scopes`).
@@ -1478,6 +1510,10 @@ pub struct ManagedEntry {
     /// own state, never in the client's config.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codex_settings: Vec<String>,
+    /// The config file this entry was written to. Shared files derive their
+    /// members from it; it never leaves this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
     /// Fields from newer builds, preserved on every registry save.
     #[serde(flatten)]
     pub unknown_fields: serde_json::Map<String, serde_json::Value>,
@@ -1526,6 +1562,7 @@ impl ManagedEntry {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         }
     }
@@ -1722,7 +1759,8 @@ impl Default for Registry {
             legacy_lazy_discovery: false,
             gateway_instructions: None,
             discovery_mode: None,
-            code_mode: false,
+            code_mode: true,
+            code_mode_default_migrated: true,
             block_on_injection: false,
             injection_block_exempt: HashMap::new(),
             live_inspect: false,
@@ -2171,8 +2209,13 @@ impl Registry {
             // that empties every unscoped client's catalog.
             self.active_profile_id = resolve(&active);
         }
+        // These client scopes can name built-in access without a saved profile.
+        let all_access = self.all_access_id();
+        let default_access = self.default_access_id();
         for scope in self.client_scopes.values_mut() {
-            *scope = normalize(scope);
+            if *scope != all_access && *scope != default_access {
+                *scope = normalize(scope);
+            }
         }
         for mapping in &mut self.folder_profiles {
             mapping.profile = normalize(&mapping.profile);
@@ -2741,6 +2784,16 @@ impl Registry {
             || self.team_forced_block_on_injection
             || self.kept().block_on_injection
     }
+    /// Whether Activity asks the user to review or accept tool changes. Only when
+    /// nothing can be blocked (effective level Off, no kept or team-forced
+    /// quarantine or injection block) are changes shown as plain history, and only
+    /// those verified unblocked (`integrity::tool_change_asks_review`). Both shells
+    /// read it through `tool_change_reviews_now`.
+    pub fn tool_change_reviews_enabled(&self) -> bool {
+        self.safety_level_effective() != SafetyLevel::Off
+            || self.quarantine_on_drift_effective()
+            || self.block_on_injection_effective()
+    }
     /// Whether this server should fail closed on a high-confidence injection hit:
     /// block mode effective, and the server is not on the exempt list.
     pub fn should_block_injection_for(&self, server: &str) -> bool {
@@ -2803,12 +2856,44 @@ impl Registry {
         self.lazy_discovery = lazy;
     }
 
+    /// Record an explicit Code mode choice from Settings so the one-time 2.x
+    /// desktop default-on upgrade never overrides it later.
+    pub fn set_code_mode(&mut self, enabled: bool) {
+        self.code_mode = enabled;
+        self.code_mode_default_migrated = true;
+    }
+
+    /// One-time desktop upgrade for existing 2.0-2.4.3 registries where Code mode
+    /// defaulted to `false`. Installs upgraded from 1.x (where Code mode was
+    /// already on by default) keep `false` as an explicit 1.x opt-out. Returns
+    /// `true` when the registry changed and should be saved.
+    pub(crate) fn apply_desktop_code_mode_default_upgrade(&mut self) -> bool {
+        if self.code_mode_default_migrated || self.code_mode {
+            return false;
+        }
+        let from_v1 = self.legacy_lazy_discovery
+            || self.default_access_legacy_policy
+            || self.kept_v1_safety.is_some()
+            || self.unknown_fields.contains_key("removedFeaturesNotice")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticePending")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticeDismissed");
+        if !from_v1 {
+            self.code_mode = true;
+        }
+        self.code_mode_default_migrated = true;
+        true
+    }
+
     /// Set the discovery-mode override. `"lazy"`/`"grouped"`/`"full"` are honored;
     /// any other value (including clearing to the empty string) resets to `None`, so
     /// resolution falls back to `lazy_discovery`. Keeps `lazy_discovery` in sync for
     /// the "lazy"/"full" cases so an older gateway reading only that bool still agrees.
     pub fn set_discovery_mode(&mut self, mode: &str) {
-        match mode.trim().to_ascii_lowercase().as_str() {
+        match crate::clients::chosen_discovery_mode(mode).unwrap_or_default() {
             "lazy" => {
                 self.discovery_mode = Some("lazy".into());
                 self.lazy_discovery = true;
@@ -2818,6 +2903,12 @@ impl Registry {
                 self.lazy_discovery = false;
             }
             "grouped" => self.discovery_mode = Some("grouped".into()),
+            // An older gateway reads only the bool: the nearest mode it knows is Lazy,
+            // which advertises the same floor less the script tool.
+            "code-mode" => {
+                self.discovery_mode = Some("code-mode".into());
+                self.lazy_discovery = true;
+            }
             _ => self.discovery_mode = None,
         }
     }
@@ -3005,16 +3096,16 @@ impl Registry {
         }
     }
 
-    /// Set (or clear) a client's discovery-mode override. `Some("full"|"lazy"|"grouped")`
-    /// pins that mode for the client; `None`, an empty/whitespace value, `"inherit"`, or any
-    /// unrecognized value clears the entry so the client inherits the global mode.
+    /// Set (or clear) a client's discovery-mode override.
+    /// `Some("full"|"lazy"|"grouped"|"code-mode")` pins that mode for the client;
+    /// `None`, an empty/whitespace value, `"inherit"`, or any unrecognized value clears
+    /// the entry so the client inherits the global mode.
     pub fn set_client_discovery(&mut self, client_id: &str, mode: Option<&str>) {
-        let valid = mode
-            .map(|m| m.trim().to_ascii_lowercase())
-            .filter(|m| matches!(m.as_str(), "full" | "lazy" | "grouped"));
+        let valid = mode.and_then(crate::clients::chosen_discovery_mode);
         match valid {
             Some(m) => {
-                self.client_discovery.insert(client_id.to_string(), m);
+                self.client_discovery
+                    .insert(client_id.to_string(), m.to_string());
             }
             None => {
                 self.client_discovery.remove(client_id);
@@ -3579,16 +3670,10 @@ fn next_backup_sequence(path: &Path) -> u128 {
     now.max(latest.saturating_add(1))
 }
 
-fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
+fn write_backup_generation(path: &Path, content: &str, sequence: u128) {
     // Publish a complete snapshot without replacing any occupied name. Unlike
     // atomic_write, journal publication must never follow a destination symlink.
-    let temp_sequence = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
-        "{}.{}.{}.conduit-tmp",
-        path.display(),
-        std::process::id(),
-        temp_sequence
-    ));
+    let tmp = temp_sibling(path);
     let mut cleanup = TempFileCleanup::new(tmp.clone());
     let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
@@ -3606,6 +3691,23 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
         return;
     }
     drop(file);
+    publish_backup_generation(path, &tmp, sequence);
+}
+
+/// Publish the `.bak` that [`write_registry_document`] just wrote (and synced) as
+/// journal generation `sequence` by hard-linking it, instead of writing and
+/// syncing the same bytes a second time. `.bak` is only ever replaced by rename,
+/// never rewritten in place, so the generation keeps these bytes after the next
+/// save. Returns false when it could not link, for the caller to write a copy;
+/// a `.bak` that is not a regular file (a user's symlink) is never linked.
+fn link_backup_generation(path: &Path, bak: &Path, sequence: u128) -> bool {
+    std::fs::symlink_metadata(bak).is_ok_and(|meta| meta.file_type().is_file())
+        && publish_backup_generation(path, bak, sequence)
+}
+
+/// Hard-link the complete file `source` to the first free `.bak.<n>` from
+/// `sequence`, sync the directory and prune the journal. True once published.
+fn publish_backup_generation(path: &Path, source: &Path, mut sequence: u128) -> bool {
     // A concurrent writer may claim the sequence after allocation. Bound retries
     // and fail closed on inspection or publication errors other than occupancy.
     for _ in 0..32 {
@@ -3615,7 +3717,7 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
         match std::fs::symlink_metadata(&dest) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::hard_link(&tmp, &dest) {
+                match std::fs::hard_link(source, &dest) {
                     Ok(()) => {
                         if let Some(dir) = path.parent() {
                             if let Ok(dir) = std::fs::File::open(dir) {
@@ -3626,19 +3728,20 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
                         while gens.len() > BACKUP_GENERATIONS {
                             let _ = std::fs::remove_file(gens.remove(0));
                         }
-                        return;
+                        return true;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
         let Some(next) = sequence.checked_add(1) else {
-            return;
+            return false;
         };
         sequence = next;
     }
+    false
 }
 
 /// How many pre-migration snapshots to keep beside the registry. The registry
@@ -3891,12 +3994,56 @@ enum ReadOutcome {
 /// .bak - the exact mechanism that destroyed a real user registry (manual
 /// servers added over three days lost to a self-heal from a stale backup).
 /// Retry briefly before falling back, and never substitute defaults for a read error.
+///
+/// A not-found with no trace of an earlier registry beside it (see
+/// [`registry_left_traces`]) is a first run, not a rename window, and returns at
+/// once: the CLI paths that load a missing registry otherwise paid three 75 ms
+/// sleeps on every invocation.
 fn read_registry_file(path: &Path) -> ReadOutcome {
-    read_registry_file_with(|| std::fs::read_to_string(path), std::thread::sleep)
+    read_registry_file_with(
+        || std::fs::read_to_string(path),
+        || registry_left_traces(path),
+        std::thread::sleep,
+    )
+}
+
+/// Whether anything beside `path` shows a registry existed or is being written:
+/// its `.bak`, a backup or migration generation, a quarantine copy, the backup
+/// sequence or an in-flight atomic-write temp file. Every replace of an existing
+/// registry writes `.bak` (or a quarantine copy) first, and a first write publishes
+/// from a temp sibling, so a rename window always leaves one of these.
+///
+/// The `.lock` sibling does not count: every locked reader creates it before reading.
+/// An unlistable directory counts as evidence, so doubt keeps the retries.
+fn registry_left_traces(path: &Path) -> bool {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mut prefix = base.to_os_string();
+    prefix.push(".");
+    let prefix = prefix.as_encoded_bytes().to_vec();
+    let mut lock = base.to_os_string();
+    lock.push(".lock");
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        if name != lock && name.as_encoded_bytes().starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_registry_file_with(
     mut read: impl FnMut() -> std::io::Result<String>,
+    mut may_exist: impl FnMut() -> bool,
     mut backoff: impl FnMut(std::time::Duration),
 ) -> ReadOutcome {
     const ATTEMPTS: u32 = 4;
@@ -3913,6 +4060,10 @@ fn read_registry_file_with(
             // Empty, missing, locked (sharing violation), or any other error:
             // all indistinguishable from a rename in flight. Wait and re-look.
             Err(e) => last_error = Some(e.kind()),
+        }
+        // Nothing has ever been here: a first run, with no rename to wait out.
+        if attempt == 0 && last_error == Some(std::io::ErrorKind::NotFound) && !may_exist() {
+            return ReadOutcome::Absent;
         }
         if attempt + 1 < ATTEMPTS {
             backoff(std::time::Duration::from_millis(BACKOFF_MS));
@@ -4613,16 +4764,18 @@ fn write_registry_document(
             path.display()
         )),
     };
+    // Parsed once for the version guard, the no-op guard and the backup check.
+    let on_disk = existing
+        .as_deref()
+        .and_then(|cur| serde_json::from_str::<serde_json::Value>(cur).ok());
     // An older binary must never overwrite a registry a newer build wrote: this
     // is the write half of the mixed-version guard (the read half is in
     // `load_from_inner_with`). Check BEFORE the no-op comparison and before any
     // backup/quarantine work, so the newer file is left byte-for-byte as it was.
-    if let Some(cur) = existing.as_deref() {
-        if let Ok(on_disk) = serde_json::from_str::<serde_json::Value>(cur) {
-            let found = document_version(&on_disk);
-            if found > REGISTRY_VERSION {
-                return Err(newer_version_error(found, REGISTRY_VERSION));
-            }
+    if let Some(on_disk) = &on_disk {
+        let found = document_version(on_disk);
+        if found > REGISTRY_VERSION {
+            return Err(newer_version_error(found, REGISTRY_VERSION));
         }
     }
     // No-op guard: if the on-disk registry is already semantically identical to what we
@@ -4633,12 +4786,8 @@ fn write_registry_document(
     // mtime and made every gateway respawn every server; the orphaned npx/node children
     // piled up until the machine ran out of RAM. Compare as PARSED JSON, not raw bytes, so
     // HashMap key-order jitter across a load->save round-trip can't masquerade as a change.
-    if let Some(cur) = existing.as_deref() {
-        if let Ok(cur_val) = serde_json::from_str::<serde_json::Value>(cur) {
-            if *value == cur_val {
-                return Ok(());
-            }
-        }
+    if on_disk.as_ref() == Some(value) {
+        return Ok(());
     }
     // Snapshot the current on-disk registry to a `.bak` sibling before overwriting,
     // but only if it still parses, so a bad write or an accidental deletion of
@@ -4648,10 +4797,15 @@ fn write_registry_document(
     // and this save (from an older binary) must not be the thing that destroys it.
     if let Some(existing) = existing {
         if !existing.trim().is_empty() {
-            if serde_json::from_str::<Registry>(&existing).is_ok() {
+            let valid = on_disk
+                .as_ref()
+                .is_some_and(|value| Registry::deserialize(value).is_ok());
+            if valid {
                 // Single last-known-good (compat + the load_from fast path)...
                 let sequence = next_backup_sequence(path);
-                if atomic_write(&backup_path(path), &existing).is_ok() {
+                let bak = backup_path(path);
+                let bak_written = atomic_write(&bak, &existing).is_ok();
+                if bak_written {
                     let sequence_path = backup_sequence_path(path);
                     if atomic_write(&sequence_path, &sequence.to_string()).is_err() {
                         // Never leave older metadata attached to newer `.bak`
@@ -4661,8 +4815,11 @@ fn write_registry_document(
                 }
                 // ...plus a rolling journal generation, so recovery can fall back
                 // to the immediately-previous state and a few before it, not just
-                // whatever the one .bak happens to hold.
-                write_backup_generation(path, &existing, sequence);
+                // whatever the one .bak happens to hold. Saves run under the
+                // registry lock, so the `.bak` just written still holds `existing`.
+                if !(bak_written && link_backup_generation(path, &bak, sequence)) {
+                    write_backup_generation(path, &existing, sequence);
+                }
             } else {
                 quarantine_unreadable(path, &existing)?;
             }
@@ -4677,6 +4834,41 @@ pub fn load() -> Result<Registry, String> {
     let mut registry = load_resolved()?;
     crate::personal_sync::attach_status(&mut registry);
     Ok(registry)
+}
+
+/// Load the registry for a desktop app launch (Tauri or GTK), applying the
+/// one-time 2.x Code mode default-on upgrade to existing desktop registries
+/// that inherited 2.0-2.4.3's off default. Headless/gateway loads never call
+/// this, so an operator's explicit `"codeMode": false` is never altered.
+pub fn load_for_desktop_startup() -> Result<Registry, String> {
+    let (mut registry, source) = load_resolved_with_source()?;
+    if source == LoadSource::File && !registry.code_mode_default_migrated && !registry.code_mode {
+        match apply_desktop_code_mode_default_upgrade_on_disk() {
+            Ok(Some(updated)) => registry = updated,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("toolport: could not save Code mode default upgrade: {error}");
+            }
+        }
+    }
+    crate::personal_sync::attach_status(&mut registry);
+    Ok(registry)
+}
+
+fn apply_desktop_code_mode_default_upgrade_on_disk() -> Result<Option<Registry>, String> {
+    let path = resolved_path().ok_or("Could not resolve registry path")?;
+    let lock = lock_for(&path, registry_lock_timeout())?;
+    let (mut reg, source) = load_from_locked_with_source(&path, &lock)?;
+    if source != LoadSource::File {
+        return Ok(None);
+    }
+    let before = reg.clone();
+    if !reg.apply_desktop_code_mode_default_upgrade() {
+        return Ok(None);
+    }
+    crate::personal_sync::record(&before, &mut reg)?;
+    save_to(&path, &reg)?;
+    Ok(Some(reg))
 }
 
 pub fn save(registry: &Registry) -> Result<(), String> {
@@ -4699,13 +4891,33 @@ impl Drop for FileLock {
     }
 }
 
+/// `path` with `suffix` appended to its last component.
+///
+/// Appended to the `OsString`: `display()` replaces every byte that is not
+/// UTF-8, which names a file in a folder that does not exist.
+pub(crate) fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A fresh temp file name beside `dest`, for a write that is renamed into place.
+pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
+    path_with_suffix(
+        dest,
+        &format!(
+            ".{}.{}.conduit-tmp",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ),
+    )
+}
+
 /// The sibling lock file for the registry at `path` (`<registry>.lock`). A dedicated file,
 /// not registry.json itself, so locking never races the atomic temp+rename that swaps the
 /// registry inode on every save.
 fn lock_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".lock");
-    PathBuf::from(s)
+    path_with_suffix(path, ".lock")
 }
 
 /// Acquire the exclusive registry lock, retrying briefly under contention. Registry writes
@@ -4726,9 +4938,37 @@ const DEFAULT_REGISTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::
 /// An env override rather than `cfg!(test)` because the rate-limit repro spawns real child
 /// processes, which are not test builds and inherit only the environment.
 fn registry_lock_timeout() -> std::time::Duration {
-    parse_lock_timeout(
+    let timeout = parse_lock_timeout(
         crate::brand::env_var("TOOLPORT_LOCK_TIMEOUT_MS", "CONDUIT_LOCK_TIMEOUT_MS").as_deref(),
-    )
+    );
+    match LOCK_TIMEOUT_CAP.get() {
+        Some(cap) => timeout.min(cap),
+        None => timeout,
+    }
+}
+
+thread_local! {
+    static LOCK_TIMEOUT_CAP: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every store-lock wait on this thread capped at `cap`.
+///
+/// For callers that must answer quickly and already treat a registry error as
+/// "nothing to report", such as `toolport hook check` at agent session start: a
+/// desktop or gateway save holding the lock must not stall it for the full
+/// production deadline against the agent's own hook timeout.
+pub(crate) fn with_lock_timeout_cap<T>(cap: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCK_TIMEOUT_CAP.set(self.0);
+        }
+    }
+    let previous = LOCK_TIMEOUT_CAP.get();
+    let _restore = Restore(previous);
+    LOCK_TIMEOUT_CAP.set(Some(previous.map_or(cap, |outer| outer.min(cap))));
+    f()
 }
 
 /// Parse a `TOOLPORT_LOCK_TIMEOUT_MS` value. Missing, blank, non-numeric and zero
@@ -4798,19 +5038,23 @@ impl Drop for LockTimeoutOverride {
     }
 }
 
-fn lock_for(path: &Path, timeout: std::time::Duration) -> Result<FileLock, String> {
+fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     let lock_error = |error| {
         format!("Could not open the registry lock at {}: {error}. Toolport requires a writable data directory to load safely. Check directory permissions or choose a writable TOOLPORT_DATA_DIR, then try again.", lock_path(path).display())
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(lock_error)?;
     }
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(lock_path(path))
-        .map_err(lock_error)?;
+        .map_err(lock_error)
+}
+
+fn lock_for(path: &Path, timeout: std::time::Duration) -> Result<FileLock, String> {
+    let file = open_lock_file(path)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match file.try_lock_exclusive() {
@@ -4876,7 +5120,85 @@ pub fn update_authoritative<T>(
 /// agent toggle (which interleaves audit + early returns), and the integrity pins/quarantine
 /// stores (SOU-165). Hold the returned guard across the entire read-decide-write.
 pub fn lock_at(path: &Path) -> Result<FileLock, String> {
+    if TRIES_LOCKS_ONCE.get() {
+        return try_lock_once(path);
+    }
     lock_for(path, registry_lock_timeout())
+}
+
+thread_local! {
+    static TRIES_LOCKS_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make [`lock_at`] on the calling thread try each lock once instead of waiting
+/// up to the store deadline. Only the telemetry writer sets this. A holder that
+/// rotates a log fsyncs the rewrite under the lock, which on slow storage (macOS
+/// `F_FULLFSYNC` on a busy disk) can outlast any fixed deadline. Giving up there
+/// dropped the batch, and waiting there stalled every other log behind it. The
+/// writer instead keeps a busy log's batch for a later pass, checking
+/// [`take_lock_busy`] to tell contention apart from a failed write.
+pub(crate) fn try_locks_once_on_this_thread() {
+    TRIES_LOCKS_ONCE.set(true);
+}
+
+/// Whether the last [`lock_at`] on this thread found its lock held elsewhere,
+/// clearing the flag. Meaningful only after [`try_locks_once_on_this_thread`].
+pub(crate) fn take_lock_busy() -> bool {
+    LOCK_BUSY.replace(false)
+}
+
+/// [`lock_at`] tried once, without waiting: for a writer that must never stall
+/// behind another holder (the stderr relay rotating `daemon.log`) and tries
+/// again later instead.
+pub(crate) fn lock_once_at(path: &Path) -> Result<FileLock, String> {
+    try_lock_once(path)
+}
+
+fn try_lock_once(path: &Path) -> Result<FileLock, String> {
+    let file = open_lock_file(path)?;
+    #[cfg(test)]
+    let result = match injected_lock_error(path) {
+        Some(error) => Err(error),
+        None => file.try_lock_exclusive(),
+    };
+    #[cfg(not(test))]
+    let result = file.try_lock_exclusive();
+    result.map_err(|error| {
+        // Only contention is worth a retry. Any other failure (ENOLCK on a
+        // network share, for one) is a failed write and is counted as one.
+        let busy = error.raw_os_error().is_some()
+            && error.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+        LOCK_BUSY.set(busy);
+        format!(
+            "Could not take the lock at {}: {error}",
+            lock_path(path).display()
+        )
+    })?;
+    Ok(FileLock(file))
+}
+
+/// Lock paths whose next try-once attempts fail with the given OS error.
+#[cfg(test)]
+static INJECTED_LOCK_ERRORS: std::sync::Mutex<Vec<(PathBuf, i32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn inject_lock_error_for_test(path: &Path, raw_os_error: i32) {
+    INJECTED_LOCK_ERRORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((path.to_path_buf(), raw_os_error));
+}
+
+#[cfg(test)]
+fn injected_lock_error(path: &Path) -> Option<std::io::Error> {
+    INJECTED_LOCK_ERRORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(injected, _)| injected == path)
+        .map(|(_, code)| std::io::Error::from_raw_os_error(*code))
 }
 
 /// Acquire an explicit-path lock with a caller-appropriate contention deadline.
@@ -4899,6 +5221,105 @@ pub fn update_at<T>(
     crate::personal_sync::record(&before, &mut reg)?;
     save_to(path, &reg)?;
     Ok((reg, out))
+}
+
+/// `Registry::tool_change_reviews_enabled` for the registry on disk. Reviews stop
+/// only when the primary registry file itself was read: a load failure, a backup
+/// or a first-run default keeps them on, so an older saved Off never hides one.
+pub fn tool_change_reviews_now() -> bool {
+    tool_change_reviews_state().0
+}
+
+/// `(reviews, confirmed)` from one load. `reviews` is [`tool_change_reviews_now`];
+/// `confirmed` is true only when an authoritative read (the file, or a genuine
+/// first run) found reviews on, so Activity may say protection is active.
+pub fn tool_change_reviews_state() -> (bool, bool) {
+    match load_resolved_with_source() {
+        Ok((registry, LoadSource::File)) => {
+            let reviews = registry.tool_change_reviews_enabled();
+            (reviews, reviews)
+        }
+        Ok((registry, LoadSource::FirstRun)) => (true, registry.tool_change_reviews_enabled()),
+        _ => (true, false),
+    }
+}
+
+/// Largest registry read whole for change detection; a bigger file contributes
+/// its length plus its first and last chunks.
+const REGISTRY_STAMP_CAP: u64 = 4 * 1024 * 1024;
+const REGISTRY_STAMP_CHUNK: usize = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes [`registry_content_stamp`] read on this thread, for the size cap test.
+    pub(crate) static REGISTRY_STAMP_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A digest of the resolved registry's content for Activity change detection.
+/// A Safety change can keep the file's length and land in one timestamp tick, so
+/// metadata alone can miss it. Never blocks (non-blocking open, regular files only)
+/// and never reads more than the cap. A missing registry is stable; anything that
+/// cannot be read safely returns a fresh value, so caches re-read instead of
+/// trusting stale state.
+pub fn registry_content_stamp() -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::io::{Read, Seek, SeekFrom};
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    let changed = || {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        ("unreadable", CHANGED.fetch_add(1, Ordering::Relaxed)).hash(&mut hash);
+        hash.finish()
+    };
+    let Some(path) = resolved_path() else {
+        return 0;
+    };
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO or device at the registry path must not block Activity.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(_) => return changed(),
+    };
+    // Check the opened handle, not the path, so a swap cannot slip in a FIFO.
+    let Ok(metadata) = file.metadata() else {
+        return changed();
+    };
+    if !metadata.is_file() {
+        return changed();
+    }
+    let len = metadata.len();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut hash);
+    let capped = len > REGISTRY_STAMP_CAP;
+    if capped {
+        metadata.modified().ok().hash(&mut hash);
+    }
+    let mut read = |file: &mut std::fs::File, limit: u64| -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        #[cfg(test)]
+        REGISTRY_STAMP_READ.with(|read| read.set(read.get() + bytes.len() as u64));
+        bytes.hash(&mut hash);
+        Ok(())
+    };
+    let chunk = REGISTRY_STAMP_CHUNK as u64;
+    let result = if !capped {
+        read(&mut file, REGISTRY_STAMP_CAP)
+    } else {
+        read(&mut file, chunk)
+            .and_then(|()| file.seek(SeekFrom::End(-(chunk as i64))).map(|_| ()))
+            .and_then(|()| read(&mut file, chunk))
+    };
+    match result {
+        Ok(()) => hash.finish(),
+        Err(_) => changed(),
+    }
 }
 
 /// The path the registry actually resolves to, honoring `TOOLPORT_REGISTRY`
@@ -5043,13 +5464,26 @@ fn looks_secret(arg: &str, bare: BareNeedles) -> bool {
         }
     }
     // A connection URI with embedded userinfo: scheme://user:pass@host/...
-    if let Some((_, rest)) = arg.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if authority.contains('@') {
-            return true;
+    url_authorities(arg).any(|authority| arg[authority].contains('@'))
+}
+
+/// The authority of every URL in `text`: what follows each `://`, up to the
+/// first `/`, `?` or `#`. A value can hold more than one URL (a list, a JSON
+/// body logged on one line), and the credentials may be in any of them.
+fn url_authorities(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + text[from..].find("://")? + 3;
+        let tail = &text[start..];
+        let mut end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        // `a.example,https://b.example`: the slash found belongs to the next URL.
+        // Stop before its `://` so that URL is seen too.
+        if tail[..end].ends_with(':') && tail[end..].starts_with("//") {
+            end -= 1;
         }
-    }
-    false
+        from = start + end;
+        Some(start..start + end)
+    })
 }
 
 /// True when `arg` is a flag whose value is a credential (`--header`, `-H`,
@@ -5309,15 +5743,17 @@ fn looks_like_a_credential(run: &str) -> bool {
 /// string surgery (no URL-crate dependency): only the span between `://` and the
 /// first `/?#` is touched, and ANY `@` there is treated as a userinfo separator.
 pub(crate) fn redact_url_userinfo(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(auth_end);
-    match authority.rsplit_once('@') {
-        Some((_userinfo, host)) => format!("{scheme}://<redacted>@{host}{tail}"),
-        None => url.to_string(),
+    let mut out = String::with_capacity(url.len());
+    let mut copied = 0;
+    for authority in url_authorities(url) {
+        if let Some((userinfo, _host)) = url[authority.clone()].rsplit_once('@') {
+            out.push_str(&url[copied..authority.start]);
+            out.push_str("<redacted>");
+            copied = authority.start + userinfo.len();
+        }
     }
+    out.push_str(&url[copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -5419,6 +5855,51 @@ pub(crate) mod tests {
         assert!(save_to(&path, &reg).is_err());
         assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn url_userinfo_is_redacted_in_every_url_of_a_value() {
+        assert_eq!(
+            redact_url_userinfo("https://a.example/x,https://user:s3cr3t@b.example/y"),
+            "https://a.example/x,https://<redacted>@b.example/y"
+        );
+        // No path on the first URL: its authority runs up to the next scheme.
+        assert_eq!(
+            redact_url_userinfo("https://a.example,https://user:s3cr3t@b.example"),
+            "https://a.example,https://<redacted>@b.example"
+        );
+        assert_eq!(
+            redact_url_userinfo(
+                r#"{"a":"https://u1:p1@a.example/","b":"postgres://u2:p2@db.example/x"}"#
+            ),
+            r#"{"a":"https://<redacted>@a.example/","b":"postgres://<redacted>@db.example/x"}"#
+        );
+        assert_eq!(
+            redact_url_userinfo("https://a.example/x https://b.example/y?to=u@v"),
+            "https://a.example/x https://b.example/y?to=u@v"
+        );
+        // An empty authority, as in a file URL, has nothing to redact.
+        assert_eq!(
+            redact_url_userinfo("file:///srv/u@v https://u:p@a.example"),
+            "file:///srv/u@v https://<redacted>@a.example"
+        );
+        // Only a `://` ends an authority early, not any doubled slash.
+        assert_eq!(
+            redact_url_userinfo("https://user:s3cr3t@//x"),
+            "https://<redacted>@//x"
+        );
+        assert!(arg_looks_secret(
+            "https://a.example/x,https://user:s3cr3t@b.example/y"
+        ));
+        assert!(arg_looks_secret(
+            "https://a.example,https://user:s3cr3t@b.example"
+        ));
+        assert!(!arg_looks_secret(
+            "https://a.example/x,https://b.example/y?to=u@v"
+        ));
+        let logged =
+            redact_secret_text("tried https://a.example/x,https://user:s3cr3t@b.example/y");
+        assert!(!logged.contains("s3cr3t"), "{logged}");
     }
 
     /// SBS-890: an error body is the downstream server's own words. It has been
@@ -5594,6 +6075,7 @@ pub(crate) mod tests {
             source: Some("manual".to_string()),
             disabled_tools: vec![],
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -6239,6 +6721,7 @@ pub(crate) mod tests {
             url: None,
             updated_at: 42,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         };
         r.set_client_managed_entry("claude-desktop", entry.clone());
@@ -6444,6 +6927,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn code_mode_discovery_is_stored_under_one_name() {
+        let mut r = Registry::default();
+        r.set_discovery_mode("full");
+        for spelling in ["code-mode", "CodeMode", "code_mode", " code "] {
+            r.set_discovery_mode(spelling);
+            assert_eq!(r.discovery_mode.as_deref(), Some("code-mode"));
+            // An older gateway reading only the bool shows the nearest floor.
+            assert!(r.lazy_discovery);
+            r.set_client_discovery("codex", Some(spelling));
+            assert_eq!(r.client_discovery_mode("codex"), Some("code-mode"));
+        }
+        // It round-trips through the file like the other modes.
+        let back: Registry = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.discovery_mode.as_deref(), Some("code-mode"));
+        assert_eq!(back.client_discovery_mode("codex"), Some("code-mode"));
+        r.set_client_discovery("codex", Some("nonsense"));
+        assert_eq!(r.client_discovery_mode("codex"), None);
+    }
+
+    #[test]
     fn discovery_mode_setter_and_backcompat() {
         let mut r = Registry::default();
         // Absent by default (and every pre-existing registry).
@@ -6582,6 +7085,28 @@ pub(crate) mod tests {
         assert!(json.contains("\"inheritEnv\":true"), "{json}");
         let back: ServerEntry = serde_json::from_str(&json).unwrap();
         assert!(back.inherit_env);
+        assert_eq!(back, on);
+    }
+
+    /// `preferModern` (#1438) is additive: an older entry loads legacy-first and
+    /// saves without the key, and an opted-in entry keeps the `true` as a real
+    /// field, never in `unknown_fields`.
+    #[test]
+    fn prefer_modern_is_additive_and_round_trips() {
+        let server = sample_server("dual-era");
+        assert!(!server.prefer_modern);
+        let json = serde_json::to_string(&server).unwrap();
+        assert!(!json.contains("preferModern"), "{json}");
+        let loaded: ServerEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, server);
+
+        let mut on = server;
+        on.prefer_modern = true;
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains("\"preferModern\":true"), "{json}");
+        let back: ServerEntry = serde_json::from_str(&json).unwrap();
+        assert!(back.prefer_modern);
+        assert!(!back.unknown_fields.contains_key("preferModern"));
         assert_eq!(back, on);
     }
 
@@ -7187,6 +7712,47 @@ pub(crate) mod tests {
         );
     }
 
+    // Linux only: macOS and Windows refuse a file name that is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_under_a_folder_name_that_is_not_utf8_stay_beside_their_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!(
+            "toolport-registry-bytes-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("registry.json");
+        assert_eq!(temp_sibling(&path).parent(), Some(dir.as_path()));
+        assert_eq!(
+            path_with_suffix(&path, ".lock").file_name().unwrap(),
+            "registry.json.lock"
+        );
+
+        atomic_write(&path, "first").unwrap();
+        atomic_write(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+
+        write_backup_generation(&path, "earlier registry", 7);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("registry.json.bak.7")).unwrap(),
+            "earlier registry"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["registry.json", "registry.json.bak.7"],
+            "temp files remain"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// SBS-886: rename(2) over a symlink dest replaces the link inode and leaves
     /// the target bytes unchanged. Connect then "succeeds" while the file in the
     /// dotfiles repo still has the old content.
@@ -7578,6 +8144,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lock_timeout_cap_bounds_a_load_behind_a_held_lock() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-lock-cap");
+        let path = dir.join("registry.json");
+        save_to(&path, &Registry::default()).unwrap();
+        let held = lock_for(&path, registry_lock_timeout()).unwrap();
+        let cap = std::time::Duration::from_millis(250);
+        let started = std::time::Instant::now();
+        let error = with_lock_timeout_cap(cap, || load_from(&path)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.contains("locked"), "{error}");
+        // Well under the 5 s production deadline, with room for a loaded runner.
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(LOCK_TIMEOUT_CAP.get(), None, "the cap is restored");
+        drop(held);
+        assert!(with_lock_timeout_cap(cap, || load_from(&path)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_registry_without_traces_skips_the_rename_backoff() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-read-first-run");
+        let path = dir.join("registry.json");
+        let read = |delays: &mut Vec<std::time::Duration>| {
+            read_registry_file_with(
+                || std::fs::read_to_string(&path),
+                || registry_left_traces(&path),
+                |delay| delays.push(delay),
+            )
+        };
+        // Nothing beside it, then only the lock every reader creates: a first run.
+        for lock in [false, true] {
+            if lock {
+                std::fs::write(lock_path(&path), "").unwrap();
+            }
+            let mut delays = Vec::new();
+            assert!(matches!(read(&mut delays), ReadOutcome::Absent));
+            assert!(delays.is_empty(), "lock={lock}: {delays:?}");
+        }
+        // A `.bak` (or any other trace) means a registry existed: an in-flight
+        // rename must still be waited out before recovery reads the backup.
+        for trace in ["registry.json.bak", "registry.json.7.3.conduit-tmp"] {
+            std::fs::write(dir.join(trace), "{}").unwrap();
+            let mut delays = Vec::new();
+            assert!(matches!(read(&mut delays), ReadOutcome::Absent));
+            assert_eq!(
+                delays,
+                vec![std::time::Duration::from_millis(75); 3],
+                "{trace}"
+            );
+            std::fs::remove_file(dir.join(trace)).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn transient_unreadable_registry_retries_before_using_backup() {
         let _data = data_dir_test_lock();
         let (dir, _override) = scratch_data_dir("reg-read-retry");
@@ -7599,6 +8222,7 @@ pub(crate) mod tests {
                     std::fs::read_to_string(&path)
                 }
             },
+            || true,
             |delay| delays.push(delay),
         );
         assert_eq!(attempts, 3);
@@ -7631,6 +8255,7 @@ pub(crate) mod tests {
                 attempts += 1;
                 std::fs::read_to_string(&path)
             },
+            || true,
             |delay| delays.push(delay),
         );
         assert_eq!(attempts, 4);
@@ -7826,6 +8451,7 @@ pub(crate) mod tests {
             source: None,
             disabled_tools: vec![],
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -7894,6 +8520,76 @@ pub(crate) mod tests {
             std::fs::read_to_string(backup_path(&path)).unwrap(),
             good_bytes
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_content_stamp_never_blocks_and_caps_its_read() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-content-stamp");
+        let path = dir.join("registry.json");
+        assert_eq!(resolved_path().as_deref(), Some(path.as_path()));
+        // Missing is stable; content changes of the same length count.
+        assert_eq!(registry_content_stamp(), registry_content_stamp());
+        std::fs::write(&path, r#"{"safetyLevel":"ask"}"#).unwrap();
+        let ask = registry_content_stamp();
+        assert_eq!(registry_content_stamp(), ask);
+        std::fs::write(&path, r#"{"safetyLevel":"off"}"#).unwrap();
+        assert_ne!(registry_content_stamp(), ask);
+        // A FIFO at the registry path returns at once, as "changed" each time.
+        std::fs::remove_file(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done, finished) = std::sync::mpsc::channel();
+        // The override is process-global, so the worker sees the scratch dir.
+        std::thread::spawn(move || {
+            let _ = done.send((registry_content_stamp(), registry_content_stamp()));
+        });
+        let (first, second) = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO registry must not block the stamp");
+        assert_ne!(first, second);
+        std::fs::remove_file(&path).unwrap();
+        // An oversized file reads only its first and last chunks.
+        let big = std::fs::File::create(&path).unwrap();
+        big.set_len(REGISTRY_STAMP_CAP + 1024 * 1024).unwrap();
+        drop(big);
+        REGISTRY_STAMP_READ.with(|read| read.set(0));
+        let stamp = registry_content_stamp();
+        assert_eq!(
+            REGISTRY_STAMP_READ.with(std::cell::Cell::get),
+            2 * REGISTRY_STAMP_CHUNK as u64
+        );
+        assert_eq!(registry_content_stamp(), stamp);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tool_change_reviews_stay_on_unless_the_primary_registry_was_read() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-reviews-source");
+        let path = dir.join("registry.json");
+        assert_eq!(resolved_path().as_deref(), Some(path.as_path()));
+        let mut reg = Registry::default();
+        reg.set_safety_level(SafetyLevel::Off);
+        save_to(&path, &reg).unwrap();
+        assert!(
+            !tool_change_reviews_now(),
+            "a read Off primary stops reviews"
+        );
+        reg.set_safety_level(SafetyLevel::Ask);
+        save_to(&path, &reg).unwrap();
+        assert!(tool_change_reviews_now());
+        // The backup now holds the earlier Off. An unreadable Ask primary (here a
+        // directory, so the read fails without root bypassing it) must not let
+        // that backup turn reviews off.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (backup, source) = load_resolved_with_source().unwrap();
+        assert_eq!(source, LoadSource::Backup);
+        assert!(!backup.tool_change_reviews_enabled());
+        assert!(tool_change_reviews_now(), "a backup read keeps reviews on");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8189,6 +8885,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn save_links_the_new_bak_as_the_journal_generation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("journal-linked");
+        let path = dir.join("registry.json");
+        let mut registry = Registry::default();
+        save_to(&path, &registry).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        registry.add_server(sample_server("second"));
+        save_to(&path, &registry).unwrap();
+        let gens = backup_generations(&path);
+        assert_eq!(gens.len(), 1);
+        assert_eq!(std::fs::read_to_string(&gens[0]).unwrap(), first);
+        let bak = std::fs::metadata(backup_path(&path)).unwrap();
+        assert_eq!(std::fs::metadata(&gens[0]).unwrap().ino(), bak.ino());
+        assert_eq!(bak.mode() & 0o777, 0o600);
+
+        // The next save replaces `.bak` by rename: the generation keeps its bytes.
+        let second = std::fs::read_to_string(&path).unwrap();
+        registry.add_server(sample_server("third"));
+        save_to(&path, &registry).unwrap();
+        let gens = backup_generations(&path);
+        assert_eq!(gens.len(), 2);
+        assert_eq!(std::fs::read_to_string(&gens[0]).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&gens[1]).unwrap(), second);
+
+        // A `.bak` that is a symlink is never linked into the journal: the
+        // generation is a regular file holding a copy.
+        let target = dir.join("user-bak.json");
+        std::fs::write(&target, "user copy").unwrap();
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        std::os::unix::fs::symlink(&target, backup_path(&path)).unwrap();
+        let third = std::fs::read_to_string(&path).unwrap();
+        assert!(!link_backup_generation(
+            &path,
+            &backup_path(&path),
+            now_ms()
+        ));
+        registry.add_server(sample_server("fourth"));
+        save_to(&path, &registry).unwrap();
+        let newest = backup_generations(&path).pop().unwrap();
+        assert!(std::fs::symlink_metadata(&newest).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&newest).unwrap(), third);
+    }
+
+    #[test]
     fn journal_allocation_preserves_occupied_names() {
         let _data = data_dir_test_lock();
         let (dir, _override) = scratch_data_dir("journal-occupied-names");
@@ -8444,6 +9188,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn normalize_preserves_current_builtin_client_scopes_only() {
+        let mut registry = Registry {
+            default_access_context_id: Some("current".into()),
+            ..Registry::default()
+        };
+        let all_access = registry.all_access_id();
+        let default_access = registry.default_access_id();
+        registry.set_client_scope("windsurf", Some(ALL_ENABLED_ACCESS));
+        registry.set_client_scope("devin-cli", Some(&default_access));
+        registry.set_client_scope("zed", Some("@all-enabled:stale"));
+        registry.normalize_profile_references();
+        assert_eq!(registry.client_scopes["windsurf"], all_access);
+        assert_eq!(registry.client_scopes["devin-cli"], default_access);
+        assert!(registry.client_scopes["zed"].starts_with(INVALID_PROFILE_REF_PREFIX));
+    }
+
+    #[test]
     fn normalize_clears_a_stale_active_profile_for_first_profile_fallback() {
         let mut registry = Registry {
             active_profile_id: Some("deleted-profile".into()),
@@ -8635,6 +9396,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trimmed_tail_within_drops_long_lines_below_the_cap() {
+        let content = "aaaa\nbbbb\ncccc\ndddd\n";
+        // The line window alone fits: unchanged.
+        assert_eq!(trimmed_tail_within(content, 3, 15), "bbbb\ncccc\ndddd\n");
+        // Three lines (15 bytes) exceed a 14-byte cap: trim to 10 (75%).
+        assert_eq!(trimmed_tail_within(content, 3, 14), "cccc\ndddd\n");
+        // A newest line larger than the cap is still kept.
+        assert_eq!(trimmed_tail_within(content, 3, 2), "dddd\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn append_line_locked_trims_long_lines_so_the_next_append_does_not_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-append-bytes-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("search-trace-v2.jsonl");
+        // 100 lines of ~1 KB against a 32 KB cap and a 100-line window: the line
+        // window alone never brings the file under the cap.
+        let max_bytes = 32 * 1024;
+        let line = |i: usize| format!("{{\"i\":{i},\"pad\":\"{}\"}}", "x".repeat(1000));
+        let mut seeded = String::new();
+        for i in 0..100 {
+            seeded.push_str(&line(i));
+            seeded.push('\n');
+        }
+        std::fs::write(&path, &seeded).unwrap();
+
+        append_line_locked(&path, &line(100), max_bytes, 100, None).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size <= max_bytes / 4 * 3, "trimmed to {size} bytes");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.ends_with(&format!("{}\n", line(100))));
+
+        // The next append lands under the cap, so it is a plain append.
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        append_line_locked(&path, &line(101), max_bytes, 100, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{content}{}\n", line(101))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn append_line_locked_creates_parent_and_terminates_the_line() {
         let dir = std::env::temp_dir().join(format!(
             "toolport-append-line-{}-{}",
@@ -8676,8 +9488,9 @@ pub(crate) mod tests {
             "test premise: this file is not readable as UTF-8"
         );
 
-        // A 1-byte cap makes this append cross it, so rotation must run.
-        append_line_locked(&path, "{\"i\":2}", 1, 2, None).unwrap();
+        // 24 seeded bytes plus this 8-byte line cross a 28-byte cap, so rotation
+        // must run, and the two kept lines (26 bytes after the lossy repair) fit.
+        append_line_locked(&path, "{\"i\":2}", 28, 2, None).unwrap();
 
         let after = std::fs::read(&path).unwrap();
         assert!(
@@ -8710,18 +9523,20 @@ pub(crate) mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("log.jsonl");
-        std::fs::write(&path, "one\n").unwrap();
+        std::fs::write(&path, "").unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
 
-        for line in ["two", "three"] {
-            append_line_locked(&path, line, 1, 4, None).unwrap();
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().ino(),
-                inode,
-                "a no-op trim must not replace and fsync the log"
-            );
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        // One line larger than the cap is the whole tail: kept, not rewritten.
+        append_line_locked(&path, "one line past the cap", 4, 4, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "a no-op trim must not replace and fsync the log"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one line past the cap\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8734,10 +9549,10 @@ pub(crate) mod tests {
         ));
         let path = dir.join("log.jsonl");
 
-        // A 1-byte cap makes every append cross it, so the keep_lines window is
-        // what bounds the file.
+        // Each line is 8 bytes, so the three kept lines fill a 24-byte cap exactly
+        // and every later append crosses it: the keep_lines window bounds the file.
         for i in 0..10 {
-            append_line_locked(&path, &format!("{{\"i\":{i}}}"), 1, 3, None).unwrap();
+            append_line_locked(&path, &format!("{{\"i\":{i}}}"), 24, 3, None).unwrap();
         }
 
         let content = std::fs::read_to_string(&path).unwrap();
@@ -8785,6 +9600,7 @@ mod registry_version_tests {
             source: Some("manual".to_string()),
             disabled_tools: vec![],
             hide_prompts: false,
+            prefer_modern: false,
             cwd: None,
             client_credentials: None,
             request_timeout_ms: None,
@@ -9240,6 +10056,60 @@ mod safety_level_tests {
     }
 
     #[test]
+    fn tool_change_reviews_stop_only_when_nothing_can_block() {
+        let off = || {
+            let mut r = Registry::default();
+            r.set_safety_level(SafetyLevel::Off);
+            r
+        };
+        assert!(!off().tool_change_reviews_enabled());
+        for level in [SafetyLevel::Ask, SafetyLevel::Strict] {
+            let mut r = Registry::default();
+            r.set_safety_level(level);
+            assert!(r.tool_change_reviews_enabled(), "{level:?}");
+        }
+        for floor in [SafetyLevel::Ask, SafetyLevel::Strict] {
+            let mut r = off();
+            r.team_min_safety_level = floor;
+            assert!(r.tool_change_reviews_enabled(), "team floor {floor:?}");
+        }
+        let mut r = off();
+        r.team_forced_human_approval = true;
+        assert!(r.tool_change_reviews_enabled());
+        let mut r = off();
+        r.team_forced_quarantine_on_drift = true;
+        assert!(r.tool_change_reviews_enabled());
+        let mut r = off();
+        r.team_forced_block_on_injection = true;
+        assert!(r.tool_change_reviews_enabled());
+        for kept in [
+            KeptV1Safety {
+                quarantine_on_drift: true,
+                ..Default::default()
+            },
+            KeptV1Safety {
+                block_on_injection: true,
+                ..Default::default()
+            },
+        ] {
+            let mut r = off();
+            r.kept_v1_safety = Some(kept);
+            assert!(r.tool_change_reviews_enabled(), "{kept:?}");
+        }
+        // A 1.x registry that has not migrated: approval off, quarantine on.
+        let mut v1 = Registry {
+            version: 1,
+            safety_level: None,
+            human_approval: false,
+            confirm_destructive: false,
+            ..Registry::default()
+        };
+        assert!(!v1.tool_change_reviews_enabled());
+        v1.quarantine_on_drift = true;
+        assert!(v1.tool_change_reviews_enabled());
+    }
+
+    #[test]
     fn independent_team_protections_never_raise_the_safety_level() {
         for member in [SafetyLevel::Off, SafetyLevel::Ask, SafetyLevel::Strict] {
             for quarantine in [false, true] {
@@ -9392,5 +10262,117 @@ mod safety_level_tests {
         let registry: Registry =
             serde_json::from_value(serde_json::json!({"servers": [], "profiles": []})).unwrap();
         assert_eq!(registry.safety_level_effective(), SafetyLevel::Off);
+    }
+
+    #[test]
+    fn desktop_startup_upgrades_2x_default_off_code_mode_once_and_respects_opt_outs() {
+        let _lock = data_dir_test_lock();
+        let _env_lock = REGISTRY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-code-mode-desktop-upgrade-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _override = DataDirOverride::set(&dir);
+        let path = dir.join("registry.json");
+
+        // 1. FirstRun leaves disk untouched and starts on + already marked migrated.
+        let first = load_for_desktop_startup().unwrap();
+        assert!(first.code_mode);
+        assert!(first.code_mode_default_migrated);
+        assert!(!path.exists());
+
+        // 2. Existing 2.0-2.4.3 desktop install (version 3, codeMode: false, no v1
+        //    markers): headless load keeps false, desktop startup flips to true once.
+        let legacy_2x = serde_json::json!({
+            "version": 3,
+            "servers": [],
+            "profiles": [],
+            "codeMode": false
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy_2x).unwrap()).unwrap();
+        let (headless, src) = load_resolved_with_source().unwrap();
+        assert_eq!(src, LoadSource::File);
+        assert!(!headless.code_mode);
+        assert!(!headless.code_mode_default_migrated);
+
+        let upgraded = load_for_desktop_startup().unwrap();
+        assert!(upgraded.code_mode);
+        assert!(upgraded.code_mode_default_migrated);
+        let on_disk = load_from(&path).unwrap();
+        assert!(on_disk.code_mode);
+        assert!(on_disk.code_mode_default_migrated);
+
+        // 3. After an explicit opt-out in Settings, later desktop launches keep it off.
+        update(|reg| {
+            reg.set_code_mode(false);
+            Ok(())
+        })
+        .unwrap();
+        let opted_out = load_for_desktop_startup().unwrap();
+        assert!(!opted_out.code_mode);
+        assert!(opted_out.code_mode_default_migrated);
+
+        // 4. A 1.x-upgraded install with codeMode: false kept an explicit 1.x opt-out;
+        //    desktop startup preserves false and marks it migrated for every 1.x marker,
+        //    including accessUpgradeNoticePending after other markers are cleared.
+        for (label, extra_key, extra_val) in [
+            (
+                "defaultAccessLegacyPolicy",
+                "defaultAccessLegacyPolicy",
+                serde_json::json!(true),
+            ),
+            (
+                "legacyLazyDiscovery",
+                "legacyLazyDiscovery",
+                serde_json::json!(true),
+            ),
+            (
+                "keptV1Safety",
+                "keptV1Safety",
+                serde_json::json!({"denyDestructive": true}),
+            ),
+            (
+                "removedFeaturesNotice",
+                "removedFeaturesNotice",
+                serde_json::json!({"features": ["routines"]}),
+            ),
+            (
+                "accessUpgradeNoticePending",
+                "accessUpgradeNoticePending",
+                serde_json::json!(true),
+            ),
+            (
+                "accessUpgradeNoticeDismissed",
+                "accessUpgradeNoticeDismissed",
+                serde_json::json!(true),
+            ),
+        ] {
+            let mut from_v1 = serde_json::json!({
+                "version": 3,
+                "servers": [],
+                "profiles": [],
+                "codeMode": false
+            });
+            from_v1[extra_key] = extra_val;
+            std::fs::write(&path, serde_json::to_string_pretty(&from_v1).unwrap()).unwrap();
+            let kept_off = load_for_desktop_startup().unwrap();
+            assert!(!kept_off.code_mode, "{label} should preserve 1.x opt-out");
+            assert!(kept_off.code_mode_default_migrated, "{label}");
+        }
+
+        // 5. Corrupt primary recovered from backup must not flip codeMode or stamp migrated.
+        let backup = dir.join("registry.json.bak");
+        std::fs::write(&backup, serde_json::to_string_pretty(&legacy_2x).unwrap()).unwrap();
+        std::fs::write(&path, "{corrupt").unwrap();
+        let recovered = load_for_desktop_startup().unwrap();
+        assert!(!recovered.code_mode);
+        assert!(!recovered.code_mode_default_migrated);
+        let on_disk = load_from(&path).unwrap();
+        assert!(!on_disk.code_mode);
+        assert!(!on_disk.code_mode_default_migrated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

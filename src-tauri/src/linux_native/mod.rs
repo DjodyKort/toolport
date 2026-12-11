@@ -17,6 +17,8 @@ mod onboarding;
 mod package_updates;
 mod page_header;
 mod pairing;
+#[cfg(test)]
+mod parity;
 mod quiet_tooltips;
 mod settings;
 mod setup;
@@ -45,6 +47,26 @@ const APP_ID: &str = "com.tsout.Toolport";
 /// The identity the preview shipped under. Kept only so [`migrate_preview_identity`]
 /// can clean up what it left in the user's home directory.
 const LEGACY_PREVIEW_APP_ID: &str = "com.tsout.Toolport.NativePreview";
+
+/// The CLI as the desktop shell runs it: `/usr/bin/toolport scan` and the other
+/// commands (see [`crate::cli::is_cli_invocation`]) run here without starting GTK.
+pub fn cli_host() -> crate::cli::Host {
+    crate::cli::Host {
+        binary: "toolport-gtk",
+        version_detail: Some(single_instance::build_stamp_text()),
+        help_footer: Some(desktop_help),
+        update_advice: Some(package_updates::update_advice),
+    }
+}
+
+fn desktop_help(style: &crate::cli::format::Style) -> String {
+    format!(
+        "{}\n  {}  open Toolport\n  {}  start it in the tray\n",
+        style.bold("Desktop app:"),
+        style.cyan("toolport-gtk [toolport://URL]"),
+        style.cyan("toolport-gtk --hidden        "),
+    )
+}
 
 pub fn run() {
     let _ = crate::i18n::initialize();
@@ -256,7 +278,7 @@ struct NativeStartup {
 fn load_native_startup(
     app: gtk::glib::SendWeakRef<adw::Application>,
 ) -> Result<NativeStartup, String> {
-    let registry = crate::registry::load()?;
+    let registry = crate::registry::load_for_desktop_startup()?;
     if !registry.live_inspect {
         crate::inspect::clear();
     }
@@ -510,17 +532,23 @@ fn build_window(
         activity_page.attach(&window);
     }
     {
-        // Ctrl+F searches the Skills page when it is open, and the servers list elsewhere;
+        // Ctrl+F searches the Skills page when it is open, and the servers list elsewhere
+        // (switching to it first, as React does);
         // Ctrl+R scans skills again, as in the React app, rechecks servers on
         // the Servers page, as its refresh button's tooltip says, and runs the
         // explicit Clients scan (including saved recovery values) on Clients.
         let find = gtk::gio::SimpleAction::new("find", None);
         let (stack_ref, skills, app_ref) = (stack.clone(), skills_page.clone(), app.clone());
         find.connect_activate(move |_, _| {
-            if stack_ref.visible_child_name().as_deref() == Some("skills") {
-                skills.focus_search();
-            } else {
-                app_ref.activate_action("search-servers", None);
+            match find_target(stack_ref.visible_child_name().as_deref()) {
+                FindTarget::Skills => skills.focus_search(),
+                FindTarget::Servers => {
+                    // The search box is on the servers list. Go there first,
+                    // closing an open server, so the shortcut is never a
+                    // silent no-op from another page.
+                    app_ref.activate_action("show-servers", None);
+                    app_ref.activate_action("search-servers", None);
+                }
             }
         });
         app.add_action(&find);
@@ -907,6 +935,18 @@ fn restart_advice_line(clients: &[crate::gateway_publish::ClientNeedingRestart])
 }
 
 fn run_startup_maintenance() {
+    // As in the desktop app: a data folder override is a separate Toolport, and the
+    // client configs and agent hooks in the user's home belong to their usual one.
+    if crate::brand::env_var_os("TOOLPORT_DATA_DIR", "CONDUIT_DATA_DIR").is_some() {
+        return;
+    }
+    repoint_clients_on_start();
+    crate::hooks::cleanup_on_startup();
+    // One-time removal of the retired agent guard hook entries (see `guard_cleanup`).
+    crate::guard_cleanup::run_once();
+}
+
+fn repoint_clients_on_start() {
     if let Some(migrated) = crate::registry::migrate_legacy_data_dir() {
         eprintln!(
             "toolport: migrated data directory to {}",
@@ -932,9 +972,6 @@ fn run_startup_maintenance() {
             repoint.failed.len()
         );
     }
-    crate::hooks::cleanup_on_startup();
-    // One-time removal of the retired agent guard hook entries (see `guard_cleanup`).
-    crate::guard_cleanup::run_once();
 }
 
 fn show_registry_startup_failure(app: &adw::Application, error: &str) {
@@ -1043,9 +1080,10 @@ const NAV_SECTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Number-key order for the fixed sidebar rows. Team is click-only, matching the
-/// React shell's four shortcuts.
-const NAV_SHORTCUTS: &[&str] = &["servers", "clients", "activity", "settings"];
+/// Number-key order for the fixed sidebar rows: the first five of
+/// [`NAV_SECTIONS`], so Ctrl+3 opens the third row. Sync is click-only, matching
+/// the React shell's five shortcuts.
+const NAV_SHORTCUTS: &[&str] = &["servers", "clients", "skills", "activity", "settings"];
 
 /// Whether `target` is drawn as a sidebar row. Team is hidden on an unpaired
 /// install; the dropped top-level views stay reachable by action only.
@@ -1353,6 +1391,12 @@ fn install_sidebar_footer(root: &gtk::Box, nav: &gtk::Box, page: &ServerPage) {
                             return;
                         };
                         l10n::bind_label_with(&label, move || sidebar_savings_text(tokens));
+                        // Green only for a real saving; extra tokens read neutral.
+                        if tokens < 0 {
+                            button.add_css_class("cost");
+                        } else {
+                            button.remove_css_class("cost");
+                        }
                         button.set_visible(loads > 0);
                     }
                     _ => button.set_visible(false),
@@ -1510,6 +1554,11 @@ fn install_star_prompt(container: &gtk::Box) {
     container.append(&card);
     let card_for_timer = card.clone();
     gtk::glib::timeout_add_seconds_local_once(8, move || {
+        // A window hidden in the tray or covered by a dialog cannot show the
+        // card, so do not read the registry and Activity log for it.
+        if !star_card_on_screen(&card_for_timer) {
+            return;
+        }
         gtk::glib::spawn_future_local(async move {
             let eligible = gtk::gio::spawn_blocking(|| {
                 crate::registry::load()
@@ -1523,32 +1572,45 @@ fn install_star_prompt(container: &gtk::Box) {
                             })
                             .count()
                     })
-                    .map(|enabled| {
-                        star_value_reached(enabled, &crate::audit::read_all().unwrap_or_default())
-                    })
+                    .map(|enabled| enabled >= 3 && star_days_reached(read_audit_lines()))
                     .unwrap_or(false)
             })
             .await
             .unwrap_or(false);
-            // The card itself is hidden (thus unmapped); "on screen" means its
-            // sidebar parent is mapped, i.e. the window is actually shown.
-            let sidebar_on_screen = card_for_timer
-                .parent()
-                .is_some_and(|parent| parent.is_mapped());
-            let window = card_for_timer.root().and_downcast::<gtk::Window>();
-            let unobstructed = window.as_ref().is_some_and(|window| window.is_active())
-                && !gtk::Window::list_toplevels().iter().any(|widget| {
-                    widget
-                        .downcast_ref::<gtk::Window>()
-                        .is_some_and(|window| window.is_modal() && window.is_visible())
-                });
-            if star_should_show(eligible, sidebar_on_screen, unobstructed)
+            if star_should_show(eligible, true, star_card_on_screen(&card_for_timer))
                 && marker().is_some_and(|marker| spend_star_prompt(&marker))
             {
                 card_for_timer.set_visible(true);
             }
         });
     });
+}
+
+/// The card itself is hidden (thus unmapped); "on screen" means its sidebar
+/// parent is mapped, i.e. the window is actually shown, and nothing covers it.
+fn star_card_on_screen(card: &gtk::Box) -> bool {
+    let sidebar_on_screen = card.parent().is_some_and(|parent| parent.is_mapped());
+    let window = card.root().and_downcast::<gtk::Window>();
+    let unobstructed = window.as_ref().is_some_and(|window| window.is_active())
+        && !gtk::Window::list_toplevels().iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Window>()
+                .is_some_and(|window| window.is_modal() && window.is_visible())
+        });
+    sidebar_on_screen && unobstructed
+}
+
+/// Activity rows one at a time, so the star check can stop early instead of
+/// holding a large log in memory.
+fn read_audit_lines() -> impl Iterator<Item = serde_json::Value> {
+    use std::io::BufRead;
+    crate::telemetry::flush();
+    crate::audit::audit_path()
+        .and_then(|path| std::fs::File::open(path).ok())
+        .map(std::io::BufReader::new)
+        .into_iter()
+        .flat_map(|reader| reader.lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
 }
 
 fn spend_star_prompt(marker: &std::path::Path) -> bool {
@@ -1559,18 +1621,38 @@ fn spend_star_prompt(marker: &std::path::Path) -> bool {
         .is_ok()
 }
 
+#[cfg(test)]
 fn star_value_reached(enabled: usize, entries: &[serde_json::Value]) -> bool {
-    let days: std::collections::HashSet<_> = entries
-        .iter()
-        .filter(|entry| {
-            crate::audit::tool_call_ok(entry) == Some(true)
-                && entry.get("held").and_then(serde_json::Value::as_bool) != Some(true)
-        })
-        .filter_map(|entry| entry.get("ts").and_then(serde_json::Value::as_u64))
-        .filter(|ts| *ts > 0)
-        .map(|ts| ts / 86_400_000)
-        .collect();
-    enabled >= 3 && days.len() >= 2
+    enabled >= 3 && star_days_reached(entries)
+}
+
+/// Successful tool calls on two different days. Stops reading at the second day.
+fn star_days_reached<E: std::borrow::Borrow<serde_json::Value>>(
+    entries: impl IntoIterator<Item = E>,
+) -> bool {
+    let mut first_day = None;
+    for entry in entries {
+        let entry = entry.borrow();
+        if crate::audit::tool_call_ok(entry) != Some(true)
+            || entry.get("held").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(day) = entry
+            .get("ts")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|ts| *ts > 0)
+            .map(|ts| ts / 86_400_000)
+        else {
+            continue;
+        };
+        match first_day {
+            None => first_day = Some(day),
+            Some(first) if first != day => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 fn star_should_show(eligible: bool, mapped: bool, unobstructed: bool) -> bool {
     eligible && mapped && unobstructed
@@ -1773,12 +1855,35 @@ fn security_event_covered_by_quarantine(
         Some("pins_load_failed") => quarantined.iter().any(|record| {
             record.get("change").and_then(serde_json::Value::as_str) == Some("tamper")
         }),
+        // Every store the event was recorded in (persisted `profiles`, or a legacy
+        // scalar `profile`) needs a hold for the same tool and fingerprint. When
+        // the fields cannot establish that, alert.
         Some("tool_drift" | "tool_poison_flag") => {
             let tool = event.get("tool").and_then(serde_json::Value::as_str);
+            let new_fp = event["new_fp"].as_str();
+            let stores: Vec<&str> = match event["profiles"].as_array() {
+                Some(profiles) => profiles
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect(),
+                None => event["profile"].as_str().into_iter().collect(),
+            };
             tool.is_some_and(|tool| {
-                quarantined.iter().any(|record| {
-                    record.get("tool").and_then(serde_json::Value::as_str) == Some(tool)
-                })
+                new_fp.is_some()
+                    && !stores.is_empty()
+                    && stores.iter().all(|store| {
+                        quarantined.iter().any(|record| {
+                            let held = record["pending_pin"]["fp"]
+                                .as_str()
+                                .or_else(|| record["definition_fp"].as_str());
+                            record.get("tool").and_then(serde_json::Value::as_str) == Some(tool)
+                                && held == new_fp
+                                && crate::integrity::same_integrity_store(
+                                    store,
+                                    record["profile"].as_str().unwrap_or(""),
+                                )
+                        })
+                    })
             })
         }
         _ => false,
@@ -1822,6 +1927,7 @@ fn newly_observed_security_events(
     previous: Option<&std::collections::HashSet<String>>,
     events: &[serde_json::Value],
     quarantined: &[serde_json::Value],
+    tool_change_reviews: bool,
 ) -> (std::collections::HashSet<String>, Vec<serde_json::Value>) {
     let current = events
         .iter()
@@ -1834,6 +1940,10 @@ fn newly_observed_security_events(
         .iter()
         .filter(|event| !previous.contains(&security_event_instance_key(event)))
         .filter(|event| security_event_needs_attention(event))
+        .filter(|event| {
+            event["type"] != "tool_drift"
+                || crate::integrity::tool_change_asks_review(event, tool_change_reviews)
+        })
         .filter(|event| !security_event_covered_by_quarantine(event, quarantined))
         .cloned()
         .collect::<Vec<_>>();
@@ -1843,9 +1953,11 @@ fn newly_observed_security_events(
 /// A damaged quarantine store makes duplicate suppression uncertain, but it
 /// must not stop the independent security-event feed. The quarantine badge
 /// reports its own read failure as unknown.
+/// The flag is `Registry::tool_change_reviews_enabled`, true when unreadable.
 type SecurityWatchSnapshot = (
     Vec<serde_json::Value>,
     Result<Vec<serde_json::Value>, String>,
+    bool,
 );
 
 fn read_security_watch_snapshot() -> Result<SecurityWatchSnapshot, String> {
@@ -1858,7 +1970,17 @@ fn read_security_watch_snapshot() -> Result<SecurityWatchSnapshot, String> {
     // Keep the error distinct from a known-empty quarantine. The badge displays
     // unknown, while this watcher still announces new security findings.
     let quarantined = crate::integrity::all_quarantined_summaries();
-    Ok((events, quarantined))
+    let tool_change_reviews = crate::registry::tool_change_reviews_now();
+    // Raw records carry no block status. Off stays quiet only for changes the
+    // quarantine store verifies as unblocked; an unreadable store keeps alerts.
+    let mut events = events;
+    if !tool_change_reviews {
+        crate::integrity::annotate_review_status(
+            &mut events,
+            &crate::integrity::review_quarantines(),
+        );
+    }
+    Ok((events, quarantined, tool_change_reviews))
 }
 
 fn security_attention_incidents(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
@@ -1901,7 +2023,7 @@ fn start_security_event_watch(
     let seen: std::rc::Rc<std::cell::RefCell<Option<std::collections::HashSet<String>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let reader = io::SnapshotReader::new(read_security_watch_snapshot, move |result| {
-        let Ok((events, quarantined)) = result else {
+        let Ok((events, quarantined, tool_change_reviews)) = result else {
             return;
         };
         let mut guard = seen.borrow_mut();
@@ -1909,6 +2031,7 @@ fn start_security_event_watch(
             guard.as_ref(),
             &events,
             quarantined.as_deref().unwrap_or_default(),
+            tool_change_reviews,
         );
         *guard = Some(current);
         if newcomers.is_empty() {
@@ -2057,6 +2180,99 @@ fn install_server_tools_action(app: &adw::Application, server_page: &ServerPage)
     app.add_action(&tools_action);
 }
 
+/// Where Ctrl+F puts the cursor.
+#[derive(Debug, PartialEq, Eq)]
+enum FindTarget {
+    /// The Skills page's own search.
+    Skills,
+    /// The servers list's search, after switching to that list.
+    Servers,
+}
+
+/// Ctrl+F from the page named `visible`. Only Skills has a search of its own;
+/// every other page, Servers included, uses the servers list's.
+fn find_target(visible: Option<&str>) -> FindTarget {
+    if visible == Some("skills") {
+        FindTarget::Skills
+    } else {
+        FindTarget::Servers
+    }
+}
+
+/// More servers on than this and "Disable all" asks first, as in React.
+const BULK_DISABLE_CONFIRM_MIN: usize = 3;
+
+/// What the bulk Enable all and Disable all entries may do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BulkToggle {
+    /// Servers on in the active access set.
+    enabled: usize,
+    total: usize,
+    /// Team servers that stay off until reviewed in Teams.
+    pending_review: usize,
+    /// The search box hides part of the list.
+    searching: bool,
+}
+
+impl BulkToggle {
+    fn of(servers: &[state::ServerView], query: &str) -> Self {
+        Self {
+            enabled: servers.iter().filter(|server| server.enabled).count(),
+            total: servers.len(),
+            pending_review: servers
+                .iter()
+                .filter(|server| server.requires_review)
+                .count(),
+            searching: !query.trim().is_empty(),
+        }
+    }
+
+    /// A bulk change reaches rows a search has hidden, so neither is offered
+    /// while one is typed; nor is a change that would change nothing.
+    fn can_enable(&self) -> bool {
+        !self.searching && self.enabled < self.total
+    }
+
+    fn can_disable(&self) -> bool {
+        !self.searching && self.enabled > 0
+    }
+
+    fn disable_asks_first(&self) -> bool {
+        self.enabled > BULK_DISABLE_CONFIRM_MIN
+    }
+
+    /// Every server still off is a team server awaiting review, so Enable all
+    /// would turn nothing on.
+    fn only_review_left(&self) -> bool {
+        self.pending_review > 0 && self.pending_review == self.total - self.enabled
+    }
+
+    /// Why Enable all did nothing, when [`Self::only_review_left`].
+    fn review_left_message(&self) -> String {
+        if self.pending_review == 1 {
+            crate::i18n::tr("That team server still needs review in Teams.")
+        } else {
+            crate::i18n::trf(
+                "{value1} team servers still need review in Teams.",
+                &[("value1", &self.pending_review.to_string())],
+            )
+        }
+    }
+
+    /// What to say once the bulk change is saved.
+    fn done_message(&self, enable: bool) -> String {
+        match (enable, self.pending_review) {
+            (false, _) => crate::i18n::tr("Disabled all servers"),
+            (true, 0) => crate::i18n::tr("Enabled all servers"),
+            (true, 1) => crate::i18n::tr("Enabled servers. 1 team server still needs review."),
+            (true, pending) => crate::i18n::trf(
+                "Enabled servers. {value1} team servers still need review.",
+                &[("value1", &pending.to_string())],
+            ),
+        }
+    }
+}
+
 // Keep the native navigation widgets and their shared page state together.
 #[allow(clippy::too_many_arguments)]
 fn show_native_page(
@@ -2085,7 +2301,7 @@ fn show_native_page(
     if target == "servers" {
         server_page.reprobe_if_stale();
     } else if target == "clients" {
-        client_page.refresh();
+        client_page.refresh_quietly();
     } else if target == "activity" {
         activity_page.refresh_quietly();
     } else if target == "catalog" {
@@ -2138,7 +2354,7 @@ fn watch_t3_code_settings(page: &ClientPage) {
                     .borrow_mut()
                     .observe(crate::clients::t3_code_revision())
             {
-                page.refresh();
+                page.refresh_quietly();
             }
             watch.borrow().polls()
         })
@@ -2298,17 +2514,19 @@ impl ServerPage {
                 }
             }
             state::RegistryState::FirstRun => {
+                // A new user who skipped setup has no registry file yet: the
+                // same empty list as an empty registry, as React shows.
                 self.clear_server_list();
                 *self.last_snapshot.borrow_mut() = None;
                 self.reset_summary();
-                l10n::bind_text(&self.section_title, "Servers");
-                self.list.append(&self.empty_servers(crate::i18n::msg("Toolport is ready for setup"), crate::i18n::msg("Use Add server for a custom endpoint or open Catalog for a curated starting point. Valid servers turn on. Missing setup inputs stay off.")));
+                self.show_no_servers();
             }
             state::RegistryState::Unavailable(cause) => {
                 self.clear_server_list();
                 *self.last_snapshot.borrow_mut() = None;
                 self.server_count.set_visible(false);
-                self.posture.set_visible(false);
+                self.show_posture(None);
+                self.section_title.set_visible(true);
                 l10n::bind_text(&self.section_title, "Servers unavailable");
                 let page = self.clone();
                 self.list.append(&registry_error_callout(&cause, move || {
@@ -2319,7 +2537,8 @@ impl ServerPage {
                 self.clear_server_list();
                 *self.last_snapshot.borrow_mut() = None;
                 self.server_count.set_visible(false);
-                self.posture.set_visible(false);
+                self.show_posture(None);
+                self.section_title.set_visible(true);
                 self.section_title
                     .set_label(&crate::i18n::tr("Servers unavailable"));
                 self.list.append(&state_card_formatted(
@@ -2331,6 +2550,20 @@ impl ServerPage {
                 ));
             }
         }
+    }
+
+    /// The empty list, with or without a registry file yet. The empty state is
+    /// the whole list, as in React: no group heading.
+    fn show_no_servers(&self) {
+        self.server_count.set_visible(false);
+        self.show_posture(None);
+        self.section_title.set_visible(false);
+        self.list.append(&self.empty_servers(
+            crate::i18n::msg("No servers yet"),
+            crate::i18n::msg(
+                "Connect a local command or a remote endpoint once; every client gets it.",
+            ),
+        ));
     }
 
     fn empty_servers(&self, title: &'static str, body: &'static str) -> gtk::Box {
@@ -2412,17 +2645,11 @@ impl ServerPage {
         self.off_heading.borrow_mut().take();
         l10n::bind_text(&self.section_title, "Servers");
         if snapshot.servers.is_empty() {
-            self.server_count.set_visible(false);
             self.clear_server_list();
-            self.posture.set_visible(false);
-            self.list.append(&self.empty_servers(
-                crate::i18n::msg("No servers yet"),
-                crate::i18n::msg(
-                    "Use Add server to connect your first local command or remote endpoint.",
-                ),
-            ));
+            self.show_no_servers();
             return;
         }
+        self.section_title.set_visible(true);
 
         // Turned-off servers get their own group below the running ones, so a
         // disabled server never reads as one that is merely still loading.
@@ -2568,13 +2795,45 @@ impl ServerPage {
             .borrow()
             .as_ref()
             .is_some_and(|card| card.is_visible());
-        if enabled.is_empty() || filtered_out {
-            self.posture.set_visible(false);
+        let all = snapshot
+            .iter()
+            .flat_map(|snapshot| snapshot.servers.iter())
+            .count();
+        if all == 0 || filtered_out {
+            self.show_posture(None);
             return;
         }
-        let tally = self.health.borrow().tally(enabled.iter().copied());
-        self.posture.set_visible(true);
-        self.posture.set_label(&posture_line(tally, enabled.len()));
+        let health = self.health.borrow();
+        let servers = snapshot
+            .iter()
+            .flat_map(|snapshot| snapshot.servers.iter())
+            .filter(|server| server.enabled)
+            .map(|server| PostureServer {
+                name: &server.name,
+                result: health.result(&server.id),
+                checking: health.checking(&server.id),
+            })
+            .collect::<Vec<_>>();
+        self.show_posture(Some(server_posture_copy(&servers, all - enabled.len())));
+    }
+
+    /// The summary card above the list; `None` hides it. Pages built in tests
+    /// keep a bare label, which gets the title only.
+    fn show_posture(&self, copy: Option<PostureCopy>) {
+        let card = StatusCard::from_title(&self.posture);
+        let root = card
+            .as_ref()
+            .map(|card| card.root.clone().upcast::<gtk::Widget>())
+            .unwrap_or_else(|| self.posture.clone().upcast());
+        let Some(copy) = copy else {
+            root.set_visible(false);
+            return;
+        };
+        match card {
+            Some(card) => card.show_with_icon(copy.tone, copy.icon, &copy.title, &copy.detail),
+            None => self.posture.set_label(&copy.title),
+        }
+        root.set_visible(true);
     }
 
     /// Probe the enabled servers the health cache says need it, in the
@@ -2700,19 +2959,45 @@ impl ServerPage {
             if !page.health.borrow_mut().keep_polling() {
                 return gtk::glib::ControlFlow::Break;
             }
-            if !checking.replace(true) {
-                let page = page.clone();
-                let checking = checking.clone();
-                gtk::glib::spawn_future_local(async move {
-                    let open =
-                        gtk::gio::spawn_blocking(|| !crate::secrets::store_would_prompt()).await;
-                    checking.set(false);
-                    if open.unwrap_or(false) {
-                        page.probe_servers(health::ProbeReason::Unlocked);
-                    }
-                });
+            // Hidden in the tray or on another page: no row shows the lock, so
+            // stop asking the Secret Service and check once when it shows again.
+            if !page.list.is_mapped() {
+                page.resume_keyring_watch_on_map();
+                return gtk::glib::ControlFlow::Break;
             }
+            page.check_keyring(&checking);
             gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    fn resume_keyring_watch_on_map(&self) {
+        let handler = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let page = self.clone();
+        let own = handler.clone();
+        *handler.borrow_mut() = Some(self.list.connect_map(move |list| {
+            if let Some(id) = own.borrow_mut().take() {
+                list.disconnect(id);
+            }
+            page.health.borrow_mut().end_keyring_poll();
+            if page.health.borrow().has_locked() {
+                page.check_keyring(&std::rc::Rc::new(std::cell::Cell::new(false)));
+                page.watch_keyring();
+            }
+        }));
+    }
+
+    fn check_keyring(&self, checking: &std::rc::Rc<std::cell::Cell<bool>>) {
+        if checking.replace(true) {
+            return;
+        }
+        let page = self.clone();
+        let checking = checking.clone();
+        gtk::glib::spawn_future_local(async move {
+            let open = gtk::gio::spawn_blocking(|| !crate::secrets::store_would_prompt()).await;
+            checking.set(false);
+            if open.unwrap_or(false) {
+                page.probe_servers(health::ProbeReason::Unlocked);
+            }
         });
     }
 
@@ -2780,7 +3065,6 @@ impl ServerPage {
         *self.feedback_timer.borrow_mut() = Some(timer);
     }
 
-    #[cfg(test)]
     fn hide_feedback(&self) {
         self.cancel_feedback_timer();
         self.feedback.set_visible(false);
@@ -2809,10 +3093,19 @@ impl ServerPage {
 struct ClientPage {
     details: details::DetailHost,
     detail_clients: std::rc::Rc<std::cell::RefCell<Vec<state::ClientView>>>,
-    detail_notice: std::rc::Rc<std::cell::RefCell<Option<(String, String)>>>,
+    /// A client's notice on its detail page: client id, title, text (React's
+    /// `restartNotice`).
+    detail_notice: std::rc::Rc<std::cell::RefCell<Option<(String, String, String)>>>,
+    /// The restart reminder on the list after a row's Connect, as React shows it on the
+    /// client it connected.
+    list_notice: gtk::Box,
+    /// The notice `list_notice` shows (client id, title, text), so a dismiss or a later
+    /// notice for that client clears only that reminder.
+    list_notice_of: std::rc::Rc<std::cell::RefCell<Option<(String, String, String)>>>,
     /// The client whose refused Connect or Disconnect the error line shows.
     error_client: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     recoveries: std::rc::Rc<std::cell::RefCell<Vec<crate::clients::recovery::ClientRecovery>>>,
+    recovery_generation: std::rc::Rc<std::cell::Cell<u64>>,
     recovery_feedback: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
     recovery_busy: std::rc::Rc<std::cell::Cell<bool>>,
     /// The record whose action is running; it shows the working status.
@@ -2852,6 +3145,12 @@ struct ClientPage {
     /// The page's wrapping notice that stays until dismissed, and its text.
     lasting: gtk::Box,
     lasting_card: StatusCard,
+    /// Set while a scan started only to keep the page current (showing the page,
+    /// a settings watcher). Any other refresh clears it, so its render rebuilds.
+    quiet_scan: std::rc::Rc<std::cell::Cell<bool>>,
+    /// What the list last showed. A quiet scan that reads the same keeps the
+    /// rows, their scroll position and focus instead of rebuilding them.
+    rendered: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
 
 impl ClientPage {
@@ -2904,6 +3203,9 @@ impl ClientPage {
         dismiss.add_css_class("flat");
         lasting_card.actions.append(&dismiss);
         page.append(&lasting);
+        let list_notice = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list_notice.set_visible(false);
+        page.append(&list_notice);
 
         // Full width, like every other list page; the row groups line up with Servers.
         let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -2929,8 +3231,11 @@ impl ClientPage {
             details,
             detail_clients: Default::default(),
             detail_notice: Default::default(),
+            list_notice,
+            list_notice_of: Default::default(),
             error_client: Default::default(),
             recoveries: Default::default(),
+            recovery_generation: Default::default(),
             recovery_feedback: Default::default(),
             recovery_busy: Default::default(),
             recovery_active: Default::default(),
@@ -2958,6 +3263,8 @@ impl ClientPage {
             ended_batch: Default::default(),
             lasting,
             lasting_card,
+            quiet_scan: Default::default(),
+            rendered: Default::default(),
         };
         watch_t3_code_settings(&client_page);
         let page_for_add = client_page.clone();
@@ -3119,6 +3426,8 @@ impl ClientPage {
         &self,
         candidates: Vec<crate::registry_controller::ClientImportCandidate>,
     ) {
+        // Cancel in the review must not leave the scan line up (D111).
+        self.hide_progress();
         let Some(parent) = self.root.root().and_downcast::<gtk::Window>() else {
             return;
         };
@@ -3137,9 +3446,11 @@ impl ClientPage {
                     .map(|env| env.key.clone())
                     .collect(),
                 credentials: candidate.credentials,
+                skipped_env: candidate.skipped_env,
                 unsupported: candidate.unsupported,
                 updates: Vec::new(),
                 is_new: true,
+                source_name: candidate.source_name,
             })
             .collect();
         let page = self.clone();
@@ -3157,6 +3468,11 @@ impl ClientPage {
 
     fn refresh(&self) {
         self.refresh_with(false);
+    }
+
+    /// Rescan to keep the page current. When nothing changed, the rows stay.
+    fn refresh_quietly(&self) {
+        self.scan_clients(false, true);
     }
 
     /// Connect all ended: read the clients again and show its summary from what that
@@ -3182,9 +3498,18 @@ impl ClientPage {
     }
 
     fn refresh_with(&self, probe: bool) {
+        self.scan_clients(probe, false);
+    }
+
+    fn scan_clients(&self, probe: bool, quiet: bool) {
+        if !quiet {
+            // A running scan may have started quietly; its result must now be shown.
+            self.quiet_scan.set(false);
+        }
         if self.scanning.replace(true) {
             return;
         }
+        self.quiet_scan.set(quiet);
         // This scan starts after the batch ended, so its render shows the summary.
         if let Some(outcome) = self.ended_batch.borrow_mut().take() {
             *self.pending_batch.borrow_mut() = Some(outcome);
@@ -3211,6 +3536,7 @@ impl ClientPage {
                 .append(&skeleton_rows(crate::i18n::msg("Loading AI clients")));
         }
         let page = self.clone();
+        let recovery_gen = self.recovery_generation.get();
         gtk::glib::spawn_future_local(async move {
             let status = if probe {
                 gtk::gio::spawn_blocking(crate::clients::recovery::refresh_status)
@@ -3219,13 +3545,21 @@ impl ClientPage {
             } else {
                 Ok(())
             };
-            let result = gtk::gio::spawn_blocking(state::detect_client_views).await;
+            // Recovery files are read with the scan, off the main thread.
+            let result = gtk::gio::spawn_blocking(|| {
+                state::detect_client_views().map(|snapshot| {
+                    let recoveries = crate::clients::recovery::list();
+                    let fingerprint = client_scan_fingerprint(&snapshot, &recoveries);
+                    (snapshot, recoveries, fingerprint)
+                })
+            })
+            .await;
             page.scanning.set(false);
             page.refresh_button.set_sensitive(true);
             page.import_button.set_sensitive(true);
             match result {
-                Ok(Ok(snapshot)) => {
-                    page.render(snapshot);
+                Ok(Ok((snapshot, recoveries, fingerprint))) => {
+                    page.render_scan(snapshot, recoveries, Some(fingerprint), Some(recovery_gen));
                     if let Err(error) = status {
                         page.show_error(&error);
                     }
@@ -3249,11 +3583,66 @@ impl ClientPage {
         });
     }
 
+    #[cfg(test)]
     fn render(&self, snapshot: state::ClientSnapshot) {
+        self.render_scan(snapshot, crate::clients::recovery::list(), None, None);
+    }
+
+    /// Show a scan. `fingerprint` (from [`client_scan_fingerprint`]) lets a quiet
+    /// scan that found nothing new keep the rows; `None` always rebuilds.
+    fn render_scan(
+        &self,
+        snapshot: state::ClientSnapshot,
+        recoveries: Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+        fingerprint: Option<u64>,
+        recovery_gen: Option<u64>,
+    ) {
+        let quiet = self.quiet_scan.replace(false);
         self.loaded.set(true);
-        // Listing reads only the recovery files, so it is safe here, and a
-        // fresh list can never be overwritten by an older scan's copy.
-        self.reload_recoveries();
+        let recoveries_stale =
+            recovery_gen.is_some_and(|gen| gen != self.recovery_generation.get());
+        // Relative times and the language are part of what the rows show.
+        let fingerprint = if recoveries_stale {
+            None
+        } else {
+            fingerprint.map(|fingerprint| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                fingerprint.hash(&mut hasher);
+                crate::i18n::language().hash(&mut hasher);
+                for session in &snapshot.sessions {
+                    client_activity_detail(session).hash(&mut hasher);
+                }
+                for client in &snapshot.clients {
+                    client
+                        .claude_profile
+                        .as_ref()
+                        .and_then(|profile| profile.last_used_ms)
+                        .map(client_rows::ago)
+                        .hash(&mut hasher);
+                }
+                hasher.finish()
+            })
+        };
+        let unchanged = quiet
+            && fingerprint.is_some()
+            && self.rendered.get() == fingerprint
+            && self.pending_batch.borrow().is_none()
+            && self.pending_confirmation.borrow().is_none();
+        self.rendered.set(fingerprint);
+        if unchanged {
+            if let Err(error) = &recoveries {
+                self.show_error(error);
+            }
+            self.cancel_feedback_timer();
+            self.feedback.set_visible(false);
+            return;
+        }
+        // A fresh recovery reload while this scan was in flight must not be
+        // overwritten by the worker's older recovery snapshot.
+        if !recoveries_stale {
+            self.apply_recoveries(recoveries);
+        }
         *self.profiles.borrow_mut() = snapshot.profiles;
         let sessions = snapshot.sessions;
         let clients = snapshot.clients;
@@ -3545,6 +3934,7 @@ impl ClientPage {
     /// `error` titles the first-load callout; `cause` goes in the rescan toast.
     fn show_scan_error(&self, error: &str, cause: &str) {
         self.details.back();
+        self.rendered.set(None);
         if self.loaded.get() {
             // A failed rescan must not blow away a working list, matching React.
             let message = crate::i18n::trf("Couldn't refresh: {value1}", &[("value1", cause)]);
@@ -3574,7 +3964,7 @@ impl ClientPage {
         self.show_error_line(error);
         // Keyed by the client the action was for, not whichever client is
         // open now: the user may have selected another one meanwhile.
-        *self.detail_notice.borrow_mut() = Some((client_id.to_string(), error.into()));
+        self.set_detail_notice((client_id.to_string(), error.into(), String::new()));
         *self.error_client.borrow_mut() = Some(client_id.to_string());
         if self.details.selected.borrow().as_deref() == Some(client_id) {
             self.refresh_open_detail();
@@ -3593,7 +3983,7 @@ impl ClientPage {
             .detail_notice
             .borrow()
             .as_ref()
-            .is_some_and(|(id, _)| id == client_id);
+            .is_some_and(|(id, _, _)| id == client_id);
         if stale {
             self.detail_notice.borrow_mut().take();
             if self.details.selected.borrow().as_deref() == Some(client_id) {
@@ -3605,7 +3995,7 @@ impl ClientPage {
     fn show_error(&self, error: &str) {
         let selected = self.details.selected.borrow().clone();
         if let Some(id) = selected {
-            *self.detail_notice.borrow_mut() = Some((id, error.into()));
+            self.set_detail_notice((id, error.into(), String::new()));
             self.refresh_open_detail();
         }
         self.show_error_line(error);
@@ -3630,10 +4020,15 @@ impl ClientPage {
         self.feedback.set_visible(true);
     }
 
+    fn hide_progress(&self) {
+        self.cancel_feedback_timer();
+        self.feedback.set_visible(false);
+    }
+
     fn show_confirmation(&self, message: &str) {
         let selected = self.details.selected.borrow().clone();
         if let Some(id) = selected {
-            *self.detail_notice.borrow_mut() = Some((id, message.into()));
+            self.set_detail_notice((id, message.into(), String::new()));
             self.refresh_open_detail();
         }
         self.cancel_feedback_timer();
@@ -3646,10 +4041,119 @@ impl ClientPage {
     fn refresh_with_confirmation(&self, message: String) {
         self.recovery_success.borrow_mut().take();
         if let Some(id) = self.details.selected.borrow().clone() {
-            *self.detail_notice.borrow_mut() = Some((id, message.clone()));
+            self.set_detail_notice((id, message.clone(), String::new()));
         }
         *self.pending_confirmation.borrow_mut() = Some(message);
         self.refresh();
+    }
+
+    /// After a disconnect: React's "Still connected until restart" notice on the client's
+    /// details, with the restart line, what was put back and any other warning. The list
+    /// shows nothing, as in React.
+    fn refresh_with_removal_notice(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        done: String,
+        warnings: Vec<String>,
+    ) {
+        self.recovery_success.borrow_mut().take();
+        self.pending_confirmation.borrow_mut().take();
+        self.cancel_feedback_timer();
+        self.feedback.set_visible(false);
+        let (title, text) = removal_notice(client_name, done, warnings);
+        self.set_detail_notice((client_id.to_string(), title, text));
+        self.refresh();
+    }
+
+    /// After a connect: React's "Not live yet" reminder, naming the client, on its detail
+    /// page and on the list. It stays until dismissed or replaced.
+    fn refresh_with_restart_notice(&self, client_id: &str, client_name: &str) {
+        self.recovery_success.borrow_mut().take();
+        let title = crate::i18n::tr("Not live yet");
+        let text = crate::i18n::trf(
+            "Restart {client} so it loads Toolport.",
+            &[("client", client_name)],
+        );
+        self.set_detail_notice((client_id.to_string(), title.clone(), text.clone()));
+        self.show_list_notice(client_id, &title, &text);
+        self.refresh();
+    }
+
+    /// Sets the detail notice. A different notice for the client the list reminder
+    /// names (an error, a disconnect) replaces that reminder too, so the list never
+    /// keeps advice the client's own page no longer gives.
+    fn set_detail_notice(&self, notice: (String, String, String)) {
+        let replaces_reminder = self
+            .list_notice_of
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| shown.0 == notice.0 && shown != &notice);
+        if replaces_reminder {
+            self.clear_list_notice();
+        }
+        *self.detail_notice.borrow_mut() = Some(notice);
+    }
+
+    fn show_list_notice(&self, client_id: &str, title: &str, text: &str) {
+        self.clear_list_notice();
+        let shown = (client_id.to_string(), title.to_string(), text.to_string());
+        *self.list_notice_of.borrow_mut() = Some(shown);
+        let holder = self.list_notice.clone();
+        let detail = self.detail_notice.clone();
+        let of = self.list_notice_of.clone();
+        self.list_notice
+            .append(&restart_notice(title, text, move || {
+                holder.set_visible(false);
+                // Only the same reminder on the detail page goes with it; another
+                // client's error or confirmation stays.
+                let dismissed = of.borrow_mut().take();
+                if dismissed.is_some() && *detail.borrow() == dismissed {
+                    detail.borrow_mut().take();
+                }
+            }));
+        self.list_notice.set_visible(true);
+    }
+
+    fn clear_list_notice(&self) {
+        self.list_notice_of.borrow_mut().take();
+        while let Some(child) = self.list_notice.first_child() {
+            self.list_notice.remove(&child);
+        }
+        self.list_notice.set_visible(false);
+    }
+
+    /// The notice a client's details show: its own feedback first, else the connect
+    /// reminder the list still shows for it, so other feedback that later replaced the
+    /// detail notice never hides that reminder from the client's page.
+    pub(super) fn notice_for(&self, client_id: &str) -> Option<(String, String, String)> {
+        let matching = |notice: &Option<(String, String, String)>| {
+            notice.clone().filter(|notice| notice.0 == client_id)
+        };
+        matching(&self.detail_notice.borrow()).or_else(|| matching(&self.list_notice_of.borrow()))
+    }
+
+    /// Dismissing a notice shown on a client's details: it goes from wherever it is
+    /// shown, the details, the list or both.
+    pub(super) fn dismiss_notice(&self, notice: &(String, String, String)) {
+        if self.detail_notice.borrow().as_ref() == Some(notice) {
+            self.detail_notice.borrow_mut().take();
+        }
+        if self.list_notice_of.borrow().as_ref() == Some(notice) {
+            self.clear_list_notice();
+        }
+    }
+
+    /// The client's connection changed, so a list reminder about it is stale.
+    fn clear_list_notice_for(&self, client_id: &str) {
+        let stale = self
+            .list_notice_of
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| shown.0 == client_id);
+        if stale {
+            self.clear_list_notice();
+        }
     }
 
     fn cancel_feedback_timer(&self) {
@@ -3657,6 +4161,123 @@ impl ClientPage {
             timer.remove();
         }
     }
+}
+
+/// React's client notice (`ClientDetail`'s restart reminder): a spec §10 info card, with a
+/// muted 32px tile holding the refresh icon, a 14/600 title, optional detail, and a flat
+/// Dismiss. Info has no status bar. Below 560px Dismiss moves under the detail.
+pub(super) fn restart_notice(title: &str, text: &str, on_dismiss: impl Fn() + 'static) -> gtk::Box {
+    let notice = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build();
+    notice.set_widget_name("toolport-restart-notice");
+    notice.add_css_class("toolport-status-card");
+    notice.add_css_class("info");
+    notice.update_property(&[
+        gtk::accessible::Property::Label(title),
+        gtk::accessible::Property::Description(text),
+    ]);
+    let layout = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let icon = gtk::Image::from_icon_name("view-refresh-symbolic");
+    icon.set_pixel_size(16);
+    icon.set_size_request(32, 32);
+    icon.set_valign(gtk::Align::Start);
+    icon.add_css_class("toolport-status-tile");
+    layout.append(&icon);
+    let copy = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    copy.set_hexpand(true);
+    let heading = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .build();
+    heading.add_css_class("toolport-status-title");
+    copy.append(&heading);
+    if !text.is_empty() {
+        let body = gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .build();
+        body.add_css_class("toolport-muted");
+        body.add_css_class("toolport-status-detail");
+        copy.append(&body);
+    }
+    layout.append(&copy);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_valign(gtk::Align::Start);
+    let dismiss = l10n::button("Dismiss");
+    dismiss.add_css_class("flat");
+    let weak = notice.downgrade();
+    dismiss.connect_clicked(move |_| {
+        if let Some(notice) = weak.upgrade() {
+            notice.set_visible(false);
+        }
+        on_dismiss();
+    });
+    actions.append(&dismiss);
+    layout.append(&actions);
+    let bin = adw::BreakpointBin::builder()
+        .width_request(280)
+        .height_request(1)
+        .build();
+    bin.set_child(Some(&layout));
+    let breakpoint =
+        adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 560px").unwrap());
+    let (wide, narrow, buttons) = (layout.clone(), copy.clone(), actions.clone());
+    breakpoint.connect_apply(move |_| {
+        wide.remove(&buttons);
+        buttons.set_margin_top(8);
+        narrow.append(&buttons);
+    });
+    let (wide, narrow, buttons) = (layout.clone(), copy.clone(), actions.clone());
+    breakpoint.connect_unapply(move |_| {
+        narrow.remove(&buttons);
+        buttons.set_margin_top(0);
+        wide.append(&buttons);
+    });
+    bin.add_breakpoint(breakpoint);
+    let frame = skills::IssueFrame::new(&bin, &layout);
+    notice.append(&frame);
+    notice
+}
+
+/// A hash of everything a client scan shows, computed on the scan's worker.
+/// Detected configs are hashed whole (they are never printed or kept).
+fn client_scan_fingerprint(
+    snapshot: &state::ClientSnapshot,
+    recoveries: &Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for client in &snapshot.clients {
+        format!("{client:?}").hash(&mut hasher);
+        if let Some(detected) = &client.detected {
+            serde_json::to_vec(&(&detected.0, &detected.1, &detected.2))
+                .unwrap_or_default()
+                .hash(&mut hasher);
+        }
+    }
+    format!("{:?}", snapshot.profiles).hash(&mut hasher);
+    serde_json::to_vec(&snapshot.sessions)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    snapshot.sessions_error.hash(&mut hasher);
+    serde_json::to_vec(&snapshot.t3_others)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    match recoveries {
+        Ok(records) => serde_json::to_vec(records)
+            .unwrap_or_default()
+            .hash(&mut hasher),
+        Err(error) => error.hash(&mut hasher),
+    }
+    hasher.finish()
 }
 
 fn client_activity_detail(client: &serde_json::Value) -> String {
@@ -3987,7 +4608,8 @@ fn confirm_client_migrate(client: &state::ClientView, page: ClientPage) {
         client.gateway_state == state::ClientGatewayState::Customized,
         {
             let page = page.clone();
-            move || page.refresh_with_confirmation(crate::i18n::tr("Restart the client afterward."))
+            let (id, name) = (client.id.clone(), client.name.clone());
+            move || page.refresh_with_restart_notice(&id, &name)
         },
         Some(page.credential_page.clone()),
     );
@@ -4035,17 +4657,24 @@ fn append_client_discovery_actions(
             Some("grouped"),
             crate::i18n::msg("Browse a server, then call tools. Client per-tool permission rules need Full mode."),
         ),
+        (
+            crate::i18n::msg("Code mode"),
+            Some("code-mode"),
+            crate::i18n::msg("Search and run scripts. Client per-tool permission rules need Full mode."),
+        ),
     ] {
-        let selected = match (client.discovery_mode.as_deref(), mode) {
-            (None, None) => true,
-            (Some(stored), Some(mode)) => stored.trim().eq_ignore_ascii_case(mode),
-            _ => false,
-        };
+        let selected = client
+            .discovery_mode
+            .as_deref()
+            .and_then(crate::clients::chosen_discovery_mode)
+            == mode;
         let button = toolport_menu_choice_button(label, selected);
+        button.set_sensitive(!client.shared().is_some_and(|shared| shared.joined));
         let tooltip = match mode {
             Some("full") => crate::i18n::tr("Full tool list. Client per-tool permission rules need Full mode."),
             Some("grouped") => crate::i18n::tr("Browse a server, then call tools. Client per-tool permission rules need Full mode."),
             Some("lazy") => crate::i18n::tr("Search, then call tools. Client per-tool permission rules need Full mode."),
+            Some("code-mode") => crate::i18n::tr("Search and run scripts. Client per-tool permission rules need Full mode."),
             _ => auto_hint.clone(),
         };
         button.set_tooltip_text(Some(&tooltip));
@@ -4136,12 +4765,13 @@ fn connected_client_actions_menu(client: state::ClientView, page: ClientPage) ->
     menu
 }
 
-/// A client row's access menu label: one line, ending in "…" (the tooltip and
-/// the details page show all of it). It keeps the width it asked for when it
-/// wrapped, its widest line at 24 characters, because the row moves its
-/// controls under the name once they do not fit beside it: any wider and they
-/// move down at wider windows. Wrapping put "Default access (from" /
-/// "Settings)" on two lines.
+/// A client row's access menu label: one line, ending in "…" only when there
+/// is no room for all of it (the tooltip and the details page show all of it).
+/// It asks for the width it had when it wrapped, its widest line at 24
+/// characters, because the row moves its controls under the name once they do
+/// not fit beside it: any wider and they would move down at wider windows.
+/// The row then gives it the room left on its line (`ActionFlow::set_grow`).
+/// Wrapping put "Default access (from" / "Settings)" on two lines.
 fn client_access_menu_label(label: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(label)
@@ -4211,7 +4841,7 @@ fn client_scope_menu(client: state::ClientView, page: ClientPage) -> gtk::MenuBu
 }
 
 fn client_needs_reset_action(client: &state::ClientView) -> bool {
-    !client.legacy_bearer_argv
+    !client.legacy_bearer_argv && !client.shared().is_some_and(|shared| shared.joined)
 }
 
 fn client_reset_scope(client: &state::ClientView) -> Option<String> {
@@ -4300,7 +4930,19 @@ fn confirm_client_disconnect(client: &state::ClientView, button: gtk::Button, pa
         Some(&crate::i18n::lookup(body)),
     );
     l10n::bind_formatted_dialog_heading(&dialog, heading, &values);
-    l10n::bind_dialog_body(&dialog, body);
+    // The other clients on a shared entry keep it (section 6.4).
+    match client.shared() {
+        Some(shared) => l10n::bind_formatted_dialog_body(
+            &dialog,
+            if shared.joined {
+                crate::i18n::msg("This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.")
+            } else {
+                crate::i18n::msg("{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.")
+            },
+            &[("member", &shared.with), ("client", &client.name)],
+        ),
+        None => l10n::bind_dialog_body(&dialog, body),
+    }
     dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
     l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
     dialog.add_response("disconnect", &crate::i18n::tr("Disconnect"));
@@ -4316,6 +4958,21 @@ fn confirm_client_disconnect(client: &state::ClientView, button: gtk::Button, pa
         dialog.close();
     });
     dialog.present();
+}
+
+/// React's notice after a disconnect (`noteRestartNeeded("removed", ...)`): the title,
+/// then the restart line, what the disconnect did and any other warning.
+fn removal_notice(client_name: &str, done: String, warnings: Vec<String>) -> (String, String) {
+    let title = crate::i18n::tr("Still connected until restart");
+    let text = std::iter::once(crate::i18n::trf(
+        "Restart {client} so it stops loading Toolport.",
+        &[("client", client_name)],
+    ))
+    .chain(std::iter::once(done))
+    .chain(warnings)
+    .collect::<Vec<_>>()
+    .join(" ");
+    (title, text)
 }
 
 /// Disconnect warnings minus the ones a recovery card already shows (they
@@ -4346,7 +5003,7 @@ fn run_client_mutation(
         crate::i18n::msg("Disconnecting client…")
     }));
     let client_id = client.id.clone();
-    let client_id_for_error = client.id.clone();
+    let mutated_id = client.id.clone();
     let client_name = client.name.clone();
     let button = button.clone();
     gtk::glib::spawn_future_local(async move {
@@ -4365,9 +5022,12 @@ fn run_client_mutation(
         button.set_sensitive(true);
         match result {
             Ok(Ok(result)) => {
+                page.clear_list_notice_for(&mutated_id);
                 // The config write is not live until the client restarts; saying
                 // only "Connected" would misstate what the running client does.
                 let restored = result.outcome.restored.len();
+                // React's wording: a connect says to restart to apply it; a disconnect is
+                // "Still connected until restart" with what it put back.
                 let message = if connect {
                     crate::i18n::trf(
                         "Connected {value0} to Toolport. Restart {value1} to apply it.",
@@ -4377,25 +5037,23 @@ fn run_client_mutation(
                         ],
                     )
                 } else if restored > 0 {
-                    crate::i18n::trf(
-                        if restored == 1 {
-                            crate::i18n::msg("Disconnected {value0} from Toolport and put back {value1} server it had moved. Restart {value3} to apply it.")
-                        } else {
-                            crate::i18n::msg("Disconnected {value0} from Toolport and put back {value1} servers it had moved. Restart {value3} to apply it.")
-                        },
-                        &[
-                            ("value0", &client_name.to_string()),
-                            ("value1", &format!("{}", restored)),
-                            ("value3", &client_name.to_string()),
-                        ],
-                    )
+                    let count = crate::i18n::group_digits(restored);
+                    let values = [("client", client_name.as_str()), ("count", count.as_str())];
+                    if restored == 1 {
+                        crate::i18n::trf(
+                            "Disconnected Toolport from {client} and put back {count} server.",
+                            &values,
+                        )
+                    } else {
+                        crate::i18n::trf(
+                            "Disconnected Toolport from {client} and put back {count} servers.",
+                            &values,
+                        )
+                    }
                 } else {
                     crate::i18n::trf(
-                        "Disconnected {value0} from Toolport. Restart {value1} to apply it.",
-                        &[
-                            ("value0", &client_name.to_string()),
-                            ("value1", &client_name.to_string()),
-                        ],
+                        "Disconnected Toolport from {value0}.",
+                        &[("value0", &client_name.to_string())],
                     )
                 };
                 // A recovery card owns its own notice, so its text is not repeated
@@ -4416,17 +5074,19 @@ fn run_client_mutation(
                     page.pending_confirmation.borrow_mut().take();
                     page.feedback.set_visible(false);
                     page.refresh();
-                } else {
+                } else if connect {
                     page.refresh_with_confirmation(
                         std::iter::once(message)
                             .chain(warnings)
                             .collect::<Vec<_>>()
                             .join(" "),
                     );
+                } else {
+                    page.refresh_with_removal_notice(&mutated_id, &client_name, message, warnings);
                 }
             }
             Ok(Err(error)) => {
-                page.show_client_error(&client_id_for_error, &format!("{client_name}: {error}"))
+                page.show_client_error(&mutated_id, &format!("{client_name}: {error}"))
             }
             Err(_) => page.show_error(&crate::i18n::trf(
                 "{value0}: the operation stopped",
@@ -4474,31 +5134,48 @@ fn reconcile_rows<T: Clone + PartialEq>(
     }
 }
 
-const RECENT_CALL_PREVIEW_LIMIT: usize = 10;
-
+/// The Activity page, laid out like React's `ActivityView`: notices, protection,
+/// savings and the reference panels (Discovery, Tool identities, Live inspector)
+/// first, then the audit log's state, the stats and the Recent calls disclosure.
 #[derive(Clone)]
 struct ActivityPage {
     app: adw::Application,
     root: gtk::Box,
     scroller: gtk::ScrolledWindow,
+    /// The call rows, inside the Recent calls disclosure.
     list: gtk::Box,
-    security_status: gtk::Button,
-    security_status_icon: gtk::Image,
-    security_status_title: gtk::Label,
-    security_status_detail: gtk::Label,
+    /// The audit log's loading, error, stale and empty states.
+    audit_state: gtk::Box,
+    /// Protection: tool changes, security notices, the resting card or a load notice.
     security_list: gtk::Box,
-    security_expander: gtk::Expander,
-    diagnostics_expander: gtk::Expander,
-    stats_list: gtk::Box,
-    identity_list: gtk::Box,
+    discovery_plain: gtk::Box,
+    discovery_plain_text: gtk::Label,
+    discovery_expander: gtk::Expander,
+    discovery_count: gtk::Label,
     search_list: gtk::Box,
+    discovery_error: gtk::Box,
+    identity_expander: gtk::Expander,
+    identity_count: gtk::Label,
+    identity_list: gtk::Box,
+    identity_error: gtk::Box,
+    inspect_expander: gtk::Expander,
+    inspect_count: gtk::Label,
     inspect_list: gtk::Box,
     feedback: gtk::Label,
     telemetry_feedback: gtk::Label,
+    revision_notice: gtk::Label,
+    stats_box: gtk::Box,
     call_count: gtk::Label,
-    success_rate: gtk::Label,
-    average_latency: gtk::Label,
-    tokens_saved: gtk::Label,
+    error_count: gtk::Label,
+    error_caption: gtk::Label,
+    server_count: gtk::Label,
+    stats_server_count: gtk::Label,
+    stats_error_badge: gtk::Label,
+    stats_list: gtk::Box,
+    recent_box: gtk::Box,
+    recent_expander: gtk::Expander,
+    recent_latest: gtk::Label,
+    recent_summary: gtk::Label,
     refresh_button: gtk::Button,
     clear_button: gtk::Button,
     loading: std::rc::Rc<std::cell::Cell<bool>>,
@@ -4518,8 +5195,7 @@ struct ActivityPage {
     filter_server_options: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     errors_only: gtk::ToggleButton,
     filter_count: gtk::Label,
-    show_more_calls: gtk::Button,
-    show_all_recent: std::rc::Rc<std::cell::Cell<bool>>,
+    filtered_label: gtk::Label,
     identity_search: gtk::SearchEntry,
     updating_filters: std::rc::Rc<std::cell::Cell<bool>>,
     savings_banner: gtk::Box,
@@ -4549,7 +5225,10 @@ impl ActivityPage {
         );
         let clear_button = header_button("user-trash-symbolic", crate::i18n::msg("Clear"));
         clear_button.add_css_class("toolport-destructive");
-        l10n::bind_tooltip(&clear_button, "Clear retained activity");
+        l10n::bind_tooltip(
+            &clear_button,
+            "Delete all retained activity kept on this device",
+        );
         let refresh_button = header_icon_button("view-refresh-symbolic");
         l10n::bind_tooltip(&refresh_button, "Refresh activity");
         let export_button = gtk::MenuButton::builder()
@@ -4557,9 +5236,20 @@ impl ActivityPage {
             .valign(gtk::Align::Center)
             .css_classes(["toolport-secondary-action"])
             .build();
-        let export_label = l10n::label("Export");
-        export_button.set_child(Some(&export_label));
-        l10n::bind_tooltip(&export_button, "Export activity");
+        // Icon and label, as the other header actions and React's Export.
+        let export_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        export_content.append(
+            &gtk::Image::builder()
+                .icon_name("document-save-symbolic")
+                .pixel_size(16)
+                .build(),
+        );
+        export_content.append(&l10n::label("Export"));
+        export_button.set_child(Some(&export_content));
+        l10n::bind_tooltip(
+            &export_button,
+            "Export the full activity log to a file (CSV or JSON)",
+        );
         let export_menu = toolport_menu_popover();
         let export_actions = gtk::Box::new(gtk::Orientation::Vertical, 4);
         export_actions.set_margin_top(6);
@@ -4583,13 +5273,14 @@ impl ActivityPage {
             .vexpand(true)
             .build();
         let page = page_body(14);
+        // Export, clear and share results; hidden until one of them reports.
         let feedback = gtk::Label::builder()
             .halign(gtk::Align::Fill)
             .xalign(0.0)
             .wrap(true)
+            .visible(false)
             .css_classes(["toolport-feedback"])
             .build();
-        l10n::bind_text(&feedback, "Loading retained activity…");
         page.append(&feedback);
         let telemetry_feedback = gtk::Label::builder()
             .halign(gtk::Align::Start)
@@ -4599,89 +5290,64 @@ impl ActivityPage {
             .css_classes(["toolport-feedback"])
             .build();
         page.append(&telemetry_feedback);
+        let revision_notice = gtk::Label::builder()
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .css_classes(["toolport-feedback", "error"])
+            .build();
+        l10n::bind_label(
+            &revision_notice,
+            "Activity change checks are unavailable. Displayed activity may be stale.",
+        );
+        page.append(&revision_notice);
 
-        let summary = gtk::FlowBox::new();
-        summary.add_css_class("toolport-summary");
-        summary.set_column_spacing(10);
-        summary.set_row_spacing(10);
-        summary.set_min_children_per_line(1);
-        summary.set_max_children_per_line(4);
-        summary.set_homogeneous(true);
-        summary.set_selection_mode(gtk::SelectionMode::None);
-        let mut values = Vec::new();
-        for (value, label) in [
-            ("…", crate::i18n::msg("Calls recorded")),
-            ("…", crate::i18n::msg("Success rate")),
-            ("…", crate::i18n::msg("Average latency")),
-            ("…", crate::i18n::msg("Tokens saved")),
-        ] {
-            let (item, value) = summary_item(value, label);
-            values.push(value);
-            summary.insert(&item, -1);
-        }
-        page.append(&summary);
+        // Protection, as React's security lane: tool changes, notices, then the
+        // resting card when nothing needs review.
+        let security_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        security_list.set_focusable(true);
+        page.append(&security_list);
 
-        let security_status = gtk::Button::new();
-        security_status.add_css_class("toolport-security-status");
-        l10n::bind_tooltip(&security_status, "Review tool changes");
-        let security_status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let security_status_icon = gtk::Image::from_icon_name("security-high-symbolic");
-        security_status_icon.add_css_class("toolport-security-status-icon");
-        security_status_row.append(&security_status_icon);
-        let security_status_copy = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        security_status_copy.set_hexpand(true);
-        let security_status_title = {
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Checking protection…"))
-                .halign(gtk::Align::Start)
-                .xalign(0.0)
-                .css_classes(["heading"])
-                .build();
-            l10n::bind_label(&widget, "Checking protection…");
-            widget
-        };
-        security_status_copy.append(&security_status_title);
-        let security_status_detail = {
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Loading saved review state."))
-                .halign(gtk::Align::Start)
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["toolport-muted", "caption"])
-                .build();
-            l10n::bind_label(&widget, "Loading saved review state.");
-            widget
-        };
-        security_status_copy.append(&security_status_detail);
-        security_status_row.append(&security_status_copy);
-        security_status_row.append(&gtk::Image::from_icon_name("go-next-symbolic"));
-        security_status.set_child(Some(&security_status_row));
-        page.append(&security_status);
-
-        let performance = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        performance.set_margin_top(10);
+        // Savings, when React shows them: a card with a green leading bar, its
+        // number in green, then Share and how it is measured, as React's banner.
         let savings_banner = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        savings_banner.add_css_class("toolport-card");
+        savings_banner.add_css_class("toolport-savings-card");
         savings_banner.set_visible(false);
-        let savings_header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let savings_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let savings_icon = gtk::Image::from_icon_name("starred-symbolic");
+        savings_icon.add_css_class("success");
+        savings_header.append(&savings_icon);
         let savings_title = gtk::Label::builder()
             .halign(gtk::Align::Start)
             .hexpand(true)
-            .css_classes(["heading"])
+            .css_classes(["toolport-savings-title"])
             .build();
         savings_header.append(&savings_title);
-        let savings_share = l10n::button("Share");
+        let savings_share = {
+            let button = gtk::Button::new();
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(
+                &gtk::Image::builder()
+                    .icon_name("emblem-shared-symbolic")
+                    .pixel_size(14)
+                    .build(),
+            );
+            content.append(&l10n::label("Share"));
+            button.set_child(Some(&content));
+            button
+        };
         savings_share.add_css_class("toolport-secondary-action");
-        savings_share.set_valign(gtk::Align::Center);
+        savings_share.add_css_class("toolport-savings-share");
+        savings_share.set_halign(gtk::Align::Start);
         savings_share.set_tooltip_text(Some(&crate::i18n::tr(
             "Copy a shareable savings line to the clipboard",
         )));
-        savings_header.append(&savings_share);
         savings_banner.append(&savings_header);
         let savings_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let savings_value = gtk::Label::builder()
             .halign(gtk::Align::Start)
-            .css_classes(["title-2"])
+            .css_classes(["toolport-savings-value"])
             .build();
         savings_row.append(&savings_value);
         let savings_unit = {
@@ -4690,6 +5356,7 @@ impl ActivityPage {
                     "tokens of tool definitions kept out of agent context",
                 ))
                 .halign(gtk::Align::Fill)
+                .hexpand(true)
                 .xalign(0.0)
                 .valign(gtk::Align::End)
                 .wrap(true)
@@ -4721,6 +5388,7 @@ impl ActivityPage {
             .css_classes(["toolport-muted", "caption"])
             .build();
         savings_banner.append(&savings_old_estimate);
+        savings_banner.append(&savings_share);
         let savings_counting = {
             let widget = gtk::Expander::builder()
                 .expanded(false)
@@ -4730,29 +5398,158 @@ impl ActivityPage {
             widget
         };
         savings_banner.append(&savings_counting);
-        performance.append(&savings_banner);
+        page.append(&savings_banner);
 
-        performance.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Per-server performance"))
-                .halign(gtk::Align::Start)
-                .css_classes(["heading"])
+        // Discovery: a plain card while nothing detailed was recorded, else a
+        // collapsed list of searches.
+        let discovery_plain = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        discovery_plain.add_css_class("toolport-card");
+        discovery_plain.add_css_class("toolport-activity-panel");
+        discovery_plain.set_visible(false);
+        discovery_plain.append(&activity_panel_title(
+            "edit-find-symbolic",
+            crate::i18n::msg("Discovery"),
+            None,
+        ));
+        let discovery_plain_text = gtk::Label::builder()
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["toolport-muted"])
+            .build();
+        discovery_plain.append(&discovery_plain_text);
+        page.append(&discovery_plain);
+        let discovery_count = gtk::Label::new(None);
+        let search_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let discovery_expander = activity_panel(
+            "edit-find-symbolic",
+            crate::i18n::msg("Discovery"),
+            &discovery_count,
+            crate::i18n::msg("What the model searched for and what Toolport handed back. Each search returns matching tool schemas. Match counts and returned text bytes are exact at Toolport's MCP boundary; token figures are estimates. Local and bounded: tool names only, never arguments or results."),
+            &search_list,
+        );
+        page.append(&discovery_expander);
+        let discovery_error = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.append(&discovery_error);
+
+        // Tool identities: hidden until the gateway pinned a baseline.
+        let identity_count = gtk::Label::new(None);
+        let identity_panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let identity_search = {
+            let widget = gtk::SearchEntry::builder()
+                .placeholder_text(crate::i18n::tr("Filter by server or tool name…"))
+                .css_classes(["toolport-search"])
                 .build();
-            l10n::bind_label(&widget, "Per-server performance");
+            l10n::bind_placeholder(&widget, "Filter by server or tool name…");
             widget
-        });
-        let stats_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        performance.append(&stats_list);
-        page.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Recent calls and approvals"))
-                .halign(gtk::Align::Start)
-                .css_classes(["heading"])
-                .build();
-            l10n::bind_label(&widget, "Recent calls and approvals");
-            widget
-        });
-        let filter_row = wrapping_actions();
+        };
+        identity_panel.append(&identity_search);
+        let identity_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        identity_panel.append(&identity_list);
+        let identity_expander = activity_panel(
+            "auth-fingerprint-symbolic",
+            crate::i18n::msg("Tool identities"),
+            &identity_count,
+            crate::i18n::msg("What each model-visible tool name actually maps to: its source server and profiles, the pinned definition fingerprint drift detection checks against, and when it was first seen or last changed. Prefixing helps the model pick a tool; this helps you verify what crossed the boundary."),
+            &identity_panel,
+        );
+        page.append(&identity_expander);
+        let identity_error = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.append(&identity_error);
+
+        // Live inspector: only while live inspection is on, open by default.
+        let inspect_count = gtk::Label::new(None);
+        let inspect_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let inspect_expander = activity_panel(
+            "utilities-system-monitor-symbolic",
+            crate::i18n::msg("Live inspector"),
+            &inspect_count,
+            crate::i18n::msg("Ephemeral, local, opt-in. While live inspection is on, Toolport keeps the last 50 tool calls' arguments and results here so you can inspect them. This buffer is separate from the audit log, never leaves your machine, and clears when you turn inspection off or restart the gateway."),
+            &inspect_list,
+        );
+        inspect_expander.set_expanded(true);
+        page.append(&inspect_expander);
+
+        // The audit log's own state: loading, unreadable, stale or empty.
+        let audit_state = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        page.append(&audit_state);
+
+        // Stats: three tiles and the per-server breakdown.
+        let stats_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        stats_box.set_visible(false);
+        let summary = gtk::FlowBox::new();
+        summary.add_css_class("toolport-summary");
+        summary.set_column_spacing(10);
+        summary.set_row_spacing(10);
+        summary.set_min_children_per_line(1);
+        summary.set_max_children_per_line(3);
+        summary.set_homogeneous(true);
+        summary.set_selection_mode(gtk::SelectionMode::None);
+        let (calls_item, call_count) = summary_item("", crate::i18n::msg("calls recorded"));
+        summary.insert(&calls_item, -1);
+        let (errors_item, error_count) = summary_item("", crate::i18n::msg("calls recorded"));
+        let error_caption = errors_item
+            .last_child()
+            .and_downcast::<gtk::Label>()
+            .expect("a summary caption");
+        summary.insert(&errors_item, -1);
+        let (servers_item, server_count) = summary_item("", crate::i18n::msg("servers used"));
+        summary.insert(&servers_item, -1);
+        stats_box.append(&summary);
+        let stats_title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let stats_heading = l10n::label("Per-server breakdown");
+        stats_heading.add_css_class("heading");
+        stats_title.append(&stats_heading);
+        let stats_server_count = gtk::Label::builder()
+            .css_classes(["toolport-muted", "caption"])
+            .build();
+        stats_title.append(&stats_server_count);
+        let stats_error_badge = gtk::Label::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["toolport-badge", "error"])
+            .visible(false)
+            .build();
+        stats_title.append(&stats_error_badge);
+        let stats_table = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stats_table.set_margin_top(8);
+        let table = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        table.add_css_class("toolport-row-group");
+        table.set_overflow(gtk::Overflow::Hidden);
+        table.append(&server_stat_header());
+        let stats_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        table.append(&stats_list);
+        stats_table.append(&table);
+        let stats_hint = l10n::label("Click a server to see its per-tool breakdown.");
+        stats_hint.set_xalign(0.0);
+        stats_hint.set_wrap(true);
+        stats_hint.set_margin_top(8);
+        stats_hint.add_css_class("toolport-muted");
+        stats_hint.add_css_class("caption");
+        stats_table.append(&stats_hint);
+        let stats_expander = gtk::Expander::new(None);
+        stats_expander.set_expanded(true);
+        stats_expander.set_label_widget(Some(&stats_title));
+        stats_expander.set_child(Some(&stats_table));
+        stats_box.append(&stats_expander);
+        page.append(&stats_box);
+
+        // Recent calls and approvals: open, with its count line shown either way.
+        let recent_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        recent_box.set_visible(false);
+        let recent_title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let recent_heading = l10n::label("Recent calls and approvals");
+        recent_heading.add_css_class("heading");
+        recent_title.append(&recent_heading);
+        let recent_latest = gtk::Label::builder()
+            .css_classes(["toolport-muted", "caption"])
+            .build();
+        recent_title.append(&recent_latest);
+        let recent_content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        recent_content.set_margin_top(8);
+        let filter_count = activity_count_label();
+        recent_content.append(&filter_count);
+        // A plain row, as React's: the filters, then Filtered at the right end.
+        let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let filter_server = gtk::DropDown::from_strings(&[&crate::i18n::tr("All servers")]);
         quiet_tooltips::guard_dropdown(&filter_server);
         filter_server.add_css_class("toolport-input");
@@ -4786,144 +5583,35 @@ impl ActivityPage {
         });
         filter_server.set_factory(Some(&factory));
         filter_server.set_list_factory(Some(&details::checked_list_factory()));
-        filter_row.insert(&filter_server, -1);
+        filter_row.append(&filter_server);
         let errors_only = gtk::ToggleButton::new();
         l10n::bind_button(errors_only.upcast_ref(), "Errors only");
         errors_only.add_css_class("toolport-secondary-action");
         errors_only.add_css_class("toolport-activity-filter");
         errors_only.set_valign(gtk::Align::Center);
-        filter_row.insert(&errors_only, -1);
-        let filter_count = gtk::Label::builder()
-            .halign(gtk::Align::Fill)
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["toolport-muted", "caption"])
-            .build();
-        page.append(&filter_row);
-        page.append(&filter_count);
+        filter_row.append(&errors_only);
+        let filtered_label = l10n::label("Filtered");
+        filtered_label.set_hexpand(true);
+        filtered_label.set_halign(gtk::Align::End);
+        filtered_label.set_visible(false);
+        filtered_label.add_css_class("toolport-muted");
+        filtered_label.add_css_class("caption");
+        filter_row.append(&filtered_label);
+        recent_content.append(&filter_row);
         // Holds the call rows as one row group, or a single state card.
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list.set_overflow(gtk::Overflow::Hidden);
-        page.append(&list);
-        let show_more_calls = l10n::button("Show more events");
-        show_more_calls.add_css_class("toolport-secondary-action");
-        show_more_calls.set_halign(gtk::Align::Center);
-        show_more_calls.set_visible(false);
-        page.append(&show_more_calls);
+        recent_content.append(&list);
+        let recent_expander = gtk::Expander::new(None);
+        recent_expander.set_expanded(true);
+        recent_expander.set_label_widget(Some(&recent_title));
+        recent_expander.set_child(Some(&recent_content));
+        recent_box.append(&recent_expander);
+        // React keeps the count line under the heading while the list is closed.
+        let recent_summary = activity_count_label();
+        recent_box.append(&recent_summary);
+        page.append(&recent_box);
 
-        let performance_expander = {
-            let widget = gtk::Expander::new(None);
-            widget.set_label_widget(Some(&l10n::label("Performance and savings")));
-            widget
-        };
-        performance_expander.add_css_class("toolport-details-expander");
-        performance_expander.set_child(Some(&performance));
-        page.append(&performance_expander);
-
-        let diagnostics = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        diagnostics.set_margin_top(10);
-        diagnostics.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr(
-                    "Review protection history or inspect the gateway's technical records.",
-                ))
-                .halign(gtk::Align::Fill)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["toolport-muted"])
-                .build();
-            l10n::bind_label(
-                &widget,
-                "Review protection history or inspect the gateway's technical records.",
-            );
-            widget
-        });
-        let security = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        security.set_margin_top(8);
-        security.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr(
-                    "Review changes to your servers and their tools.",
-                ))
-                .halign(gtk::Align::Fill)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["toolport-muted", "caption"])
-                .build();
-            l10n::bind_label(&widget, "Review changes to your servers and their tools.");
-            widget
-        });
-        let security_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        security.append(&security_list);
-        let security_expander = {
-            let widget = gtk::Expander::new(None);
-            widget.set_label_widget(Some(&l10n::label("Protection history")));
-            widget
-        };
-        security_expander.add_css_class("toolport-card");
-        security_expander.set_child(Some(&security));
-        diagnostics.append(&security_expander);
-
-        let technical = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        technical.set_margin_top(8);
-        technical.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Tool identities"))
-                .halign(gtk::Align::Start)
-                .css_classes(["heading"])
-                .build();
-            l10n::bind_label(&widget, "Tool identities");
-            widget
-        });
-        let identity_search = {
-            let widget = gtk::SearchEntry::builder()
-                .placeholder_text(crate::i18n::tr("Filter tools or servers"))
-                .css_classes(["toolport-search"])
-                .build();
-            l10n::bind_placeholder(&widget, "Filter tools or servers");
-            widget
-        };
-        technical.append(&identity_search);
-        let identity_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        technical.append(&identity_list);
-        technical.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Discovery traces"))
-                .halign(gtk::Align::Start)
-                .css_classes(["heading"])
-                .build();
-            l10n::bind_label(&widget, "Discovery traces");
-            widget
-        });
-        let search_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        technical.append(&search_list);
-        technical.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr("Live inspector"))
-                .halign(gtk::Align::Start)
-                .css_classes(["heading"])
-                .build();
-            l10n::bind_label(&widget, "Live inspector");
-            widget
-        });
-        let inspect_list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        technical.append(&inspect_list);
-        let technical_expander = {
-            let widget = gtk::Expander::new(None);
-            widget.set_label_widget(Some(&l10n::label("Technical records")));
-            widget
-        };
-        technical_expander.add_css_class("toolport-card");
-        technical_expander.set_child(Some(&technical));
-        diagnostics.append(&technical_expander);
-        let diagnostics_expander = {
-            let widget = gtk::Expander::new(None);
-            widget.set_label_widget(Some(&l10n::label("Security and diagnostics")));
-            widget
-        };
-        diagnostics_expander.add_css_class("toolport-details-expander");
-        diagnostics_expander.set_child(Some(&diagnostics));
-        page.append(&diagnostics_expander);
         scroller.set_child(Some(&page));
         root.append(&scroller);
 
@@ -4932,23 +5620,36 @@ impl ActivityPage {
             root,
             scroller,
             list,
-            security_status,
-            security_status_icon,
-            security_status_title,
-            security_status_detail,
-            stats_list,
+            audit_state,
             security_list,
-            security_expander,
-            diagnostics_expander,
-            identity_list,
+            discovery_plain,
+            discovery_plain_text,
+            discovery_expander,
+            discovery_count,
             search_list,
+            discovery_error,
+            identity_expander,
+            identity_count,
+            identity_list,
+            identity_error,
+            inspect_expander,
+            inspect_count,
             inspect_list,
             feedback,
             telemetry_feedback,
-            call_count: values.remove(0),
-            success_rate: values.remove(0),
-            average_latency: values.remove(0),
-            tokens_saved: values.remove(0),
+            revision_notice,
+            stats_box,
+            call_count,
+            error_count,
+            error_caption,
+            server_count,
+            stats_server_count,
+            stats_error_badge,
+            stats_list,
+            recent_box,
+            recent_expander,
+            recent_latest,
+            recent_summary,
             refresh_button,
             clear_button,
             loading: std::rc::Rc::new(std::cell::Cell::new(false)),
@@ -4967,8 +5668,7 @@ impl ActivityPage {
             ])),
             errors_only,
             filter_count,
-            show_more_calls,
-            show_all_recent: std::rc::Rc::new(std::cell::Cell::new(false)),
+            filtered_label,
             identity_search,
             updating_filters: std::rc::Rc::new(std::cell::Cell::new(false)),
             savings_banner,
@@ -4990,6 +5690,7 @@ impl ActivityPage {
                 std::cell::RefCell::new(load_security_dismissed()),
             ),
         };
+        activity_page.show_loading();
         let page_for_share = activity_page.clone();
         savings_share.connect_clicked(move |_| {
             let (tokens, loads, searches, bytes) = page_for_share
@@ -5014,6 +5715,7 @@ impl ActivityPage {
                     .set_label(&crate::i18n::tr("Savings copied, paste them anywhere."));
                 page_for_share.feedback.remove_css_class("error");
                 page_for_share.feedback.add_css_class("success");
+                page_for_share.feedback.set_visible(true);
             }
         });
         let page_for_refresh = activity_page.clone();
@@ -5034,21 +5736,14 @@ impl ActivityPage {
                 page_for_errors.render_recent();
             }
         });
-        let page_for_more = activity_page.clone();
-        activity_page.show_more_calls.connect_clicked(move |_| {
-            page_for_more
-                .show_all_recent
-                .set(!page_for_more.show_all_recent.get());
-            page_for_more.render_recent();
-        });
+        let page_for_recent = activity_page.clone();
+        activity_page
+            .recent_expander
+            .connect_expanded_notify(move |_| page_for_recent.render_recent_summary());
         let page_for_identity_search = activity_page.clone();
         activity_page
             .identity_search
             .connect_search_changed(move |_| page_for_identity_search.render_identities());
-        let page_for_security = activity_page.clone();
-        activity_page
-            .security_status
-            .connect_clicked(move |_| page_for_security.reveal_security());
         let page_for_clear = activity_page.clone();
         activity_page
             .clear_button
@@ -5064,11 +5759,19 @@ impl ActivityPage {
         let Some(parent) = self.app.active_window() else {
             return;
         };
+        // One format per menu item, so the save dialog offers only that format.
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(&format.to_uppercase()));
+        filter.add_suffix(format);
+        let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
         let dialog = gtk::FileDialog::builder()
-            .title(crate::i18n::tr("Export activity"))
+            .title(crate::i18n::tr("Export activity log"))
             .modal(true)
             .accept_label(crate::i18n::tr("Export"))
             .initial_name(format!("toolport-activity.{format}"))
+            .filters(&filters)
+            .default_filter(&filter)
             .build();
         set_file_dialog_folder(&dialog);
         let page = self.clone();
@@ -5077,13 +5780,14 @@ impl ActivityPage {
                 return;
             };
             let Some(path) = file.path() else {
-                page.show_error(&crate::i18n::tr(
+                page.show_feedback_error(&crate::i18n::tr(
                     "the selected destination does not have a local path",
                 ));
                 return;
             };
             page.feedback
                 .set_label(&crate::i18n::tr("Exporting retained activity…"));
+            page.feedback.set_visible(true);
             let page = page.clone();
             gtk::glib::spawn_future_local(async move {
                 let result = gtk::gio::spawn_blocking(move || {
@@ -5099,9 +5803,14 @@ impl ActivityPage {
                         );
                         page.feedback.remove_css_class("error");
                         page.feedback.add_css_class("success");
+                        page.feedback.set_visible(true);
                     }
-                    Ok(Err(error)) => page.show_error(&error),
-                    Err(_) => page.show_error(&crate::i18n::tr("the export stopped unexpectedly")),
+                    Ok(Err(error)) => page.show_feedback_error(&crate::i18n::trf(
+                        "Couldn't export the log: {value1}",
+                        &[("value1", &error)],
+                    )),
+                    Err(_) => page
+                        .show_feedback_error(&crate::i18n::tr("the export stopped unexpectedly")),
                 }
             });
         });
@@ -5139,6 +5848,31 @@ impl ActivityPage {
         self.root.connect_unmap(move |_| page.release_rows());
     }
 
+    /// The first-load state, as React shows it before any read returns.
+    fn show_loading(&self) {
+        clear_box(&self.security_list);
+        self.security_list.append(
+            &activity_status_card(
+                StatusTone::Info,
+                crate::i18n::msg("Checking protection status…"),
+                "",
+            )
+            .root,
+        );
+        clear_box(&self.audit_state);
+        self.audit_state
+            .append(&skeleton_rows(crate::i18n::msg("Loading activity…")));
+        self.stats_box.set_visible(false);
+        self.recent_box.set_visible(false);
+        self.discovery_plain.set_visible(false);
+        self.discovery_expander.set_visible(false);
+        self.identity_expander.set_visible(false);
+        self.inspect_expander.set_visible(false);
+        clear_box(&self.discovery_error);
+        clear_box(&self.identity_error);
+        self.hide_empty_slots();
+    }
+
     fn release_rows(&self) {
         crate::observability_controller::release_activity_revision();
         self.revision.borrow_mut().take();
@@ -5157,30 +5891,15 @@ impl ActivityPage {
             &self.search_list,
             &self.inspect_list,
         ] {
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
+            clear_box(list);
         }
-        self.feedback
-            .set_label(&crate::i18n::tr("Loading retained activity…"));
-        self.feedback.set_visible(true);
-        self.security_status_title
-            .set_label(&crate::i18n::tr("Checking protection…"));
-        self.security_status_detail
-            .set_label(&crate::i18n::tr("Loading saved review state."));
-        self.security_status.remove_css_class("attention");
-        self.security_status.remove_css_class("review");
-        for value in [
-            &self.call_count,
-            &self.success_rate,
-            &self.average_latency,
-            &self.tokens_saved,
-        ] {
-            value.set_label("…");
-        }
+        self.feedback.set_label("");
+        self.feedback.set_visible(false);
         self.savings_banner.set_visible(false);
         self.telemetry_feedback.set_label("");
         self.telemetry_feedback.set_visible(false);
+        self.revision_notice.set_visible(false);
+        self.show_loading();
     }
 
     fn refresh_health(&self) {
@@ -5264,15 +5983,12 @@ impl ActivityPage {
     }
 
     fn render_activity_notices(&self, health: &[String]) {
-        let mut notices = health.to_vec();
-        if let Some(error) = self.revision_error.borrow().as_ref() {
-            notices.push(crate::i18n::trf(
-                "Activity change checks are unavailable. Displayed activity may be stale. {value0}",
-                &[("value0", &error.to_string())],
-            ));
-        }
-        self.telemetry_feedback.set_label(&notices.join("\n"));
-        self.telemetry_feedback.set_visible(!notices.is_empty());
+        self.telemetry_feedback.set_label(&health.join("\n"));
+        self.telemetry_feedback.set_visible(!health.is_empty());
+        // React's sentence, with the cause one hover away.
+        let error = self.revision_error.borrow().clone();
+        self.revision_notice.set_tooltip_text(error.as_deref());
+        self.revision_notice.set_visible(error.is_some());
     }
 
     fn refresh_quietly(&self) {
@@ -5291,12 +6007,7 @@ impl ActivityPage {
             return;
         }
         if self.last_snapshot.borrow().is_none() {
-            self.list.remove_css_class("toolport-row-group");
-            while let Some(child) = self.list.first_child() {
-                self.list.remove(&child);
-            }
-            self.list
-                .append(&skeleton_rows(crate::i18n::msg("Loading activity…")));
+            self.show_loading();
         }
         if announce || self.last_snapshot.borrow().is_none() {
             self.refresh_button.set_sensitive(false);
@@ -5348,7 +6059,34 @@ impl ActivityPage {
         });
     }
 
-    fn render(&self, snapshot: state::ActivitySnapshot) {
+    /// Keep the last rows a panel read successfully when its newest read failed,
+    /// marked stale, as React does: a failed refresh is never an all-clear.
+    fn keep_last_known(&self, snapshot: &mut state::ActivitySnapshot) {
+        let previous = self.last_snapshot.borrow();
+        let Some(previous) = previous.as_ref() else {
+            return;
+        };
+        if snapshot.audit_error.is_some()
+            && (previous.audit_error.is_none() || previous.audit_stale)
+        {
+            snapshot.recent = previous.recent.clone();
+            snapshot.call_count = previous.call_count;
+            snapshot.error_count = previous.error_count;
+            snapshot.average_duration_ms = previous.average_duration_ms;
+            snapshot.server_stats = previous.server_stats.clone();
+            snapshot.audit_stale = true;
+        }
+        if snapshot.security_error.is_some()
+            && (previous.security_error.is_none() || previous.security_stale)
+        {
+            snapshot.security_events = previous.security_events.clone();
+            snapshot.security_stale = true;
+        }
+    }
+
+    fn render(&self, mut snapshot: state::ActivitySnapshot) {
+        self.keep_last_known(&mut snapshot);
+        let searches = |snapshot: &state::ActivitySnapshot| activity_search_count(&snapshot.recent);
         let (security_changed, identities_changed, traces_changed, inspect_changed) = {
             let previous = self.last_snapshot.borrow();
             let previous = previous.as_ref();
@@ -5356,7 +6094,19 @@ impl ActivityPage {
                 activity_section_changed(
                     previous.map(|snapshot| snapshot.security_events.as_slice()),
                     &snapshot.security_events,
-                ),
+                ) || previous.map(|snapshot| {
+                    (
+                        &snapshot.security_error,
+                        snapshot.security_stale,
+                        snapshot.tool_change_reviews,
+                        snapshot.blocks_nothing,
+                    )
+                }) != Some((
+                    &snapshot.security_error,
+                    snapshot.security_stale,
+                    snapshot.tool_change_reviews,
+                    snapshot.blocks_nothing,
+                )),
                 activity_section_changed(
                     previous.map(|snapshot| snapshot.tool_identities.as_slice()),
                     &snapshot.tool_identities,
@@ -5365,72 +6115,22 @@ impl ActivityPage {
                 activity_section_changed(
                     previous.map(|snapshot| snapshot.search_traces.as_slice()),
                     &snapshot.search_traces,
-                ) || previous.is_some_and(|previous| {
-                    previous
-                        .recent
-                        .iter()
-                        .any(|row| row.internal && row.tool == "search")
-                        != snapshot
-                            .recent
-                            .iter()
-                            .any(|row| row.internal && row.tool == "search")
-                }),
+                ) || previous.map(|snapshot| (&snapshot.search_traces_error, searches(snapshot)))
+                    != Some((&snapshot.search_traces_error, searches(&snapshot))),
                 activity_section_changed(
                     previous.map(|snapshot| snapshot.inspect_calls.as_slice()),
                     &snapshot.inspect_calls,
-                ),
+                ) || previous.map(|snapshot| (&snapshot.inspect_error, snapshot.live_inspect))
+                    != Some((&snapshot.inspect_error, snapshot.live_inspect)),
             )
         };
-        if traces_changed {
-            while let Some(child) = self.search_list.first_child() {
-                self.search_list.remove(&child);
-            }
-        }
-        if inspect_changed {
-            while let Some(child) = self.inspect_list.first_child() {
-                self.inspect_list.remove(&child);
-            }
-        }
-        self.call_count.set_label(&snapshot.call_count.to_string());
-        // Do not evaluate the numerator when there are no calls.
-        #[allow(clippy::manual_checked_ops)]
-        let success_rate = if snapshot.call_count == 0 {
-            "–".to_string()
-        } else {
-            format!(
-                "{}%",
-                (snapshot.call_count - snapshot.error_count) * 100 / snapshot.call_count
-            )
-        };
-        self.success_rate.set_label(&success_rate);
-        self.average_latency.set_label(
-            &snapshot
-                .average_duration_ms
-                .map(format_duration)
-                .unwrap_or_else(|| "–".to_string()),
-        );
-        self.tokens_saved
-            .set_label(&if snapshot.savings_tokenized_loads > 0 {
-                format_saved_tokens(snapshot.tokens_saved)
-            } else {
-                crate::i18n::tr("Not measured").to_string()
-            });
-        self.tokens_saved.set_tooltip_text(Some(
-            &crate::i18n::tr("One full catalog baseline per session minus all catalog and search responses, counted with cl100k_base. Unverifiable history excluded; not a billing figure."),
-        ));
         self.feedback.set_label("");
         self.feedback.remove_css_class("error");
         self.feedback.remove_css_class("success");
         self.feedback.set_visible(false);
         self.render_activity_notices(&snapshot.telemetry_notices);
-        self.clear_button.set_sensitive(
-            snapshot.call_count > 0
-                || snapshot.savings_list_loads > 0
-                || snapshot.savings_historical_loads > 0
-                || snapshot.savings_discovery_count > 0
-                || !snapshot.search_traces.is_empty()
-                || !snapshot.inspect_calls.is_empty(),
-        );
+        self.clear_button
+            .set_sensitive(activity_has_retained(&snapshot));
 
         // Rebuild the server filter's choices, keeping the current selection when
         // that server still exists in the data.
@@ -5455,82 +6155,32 @@ impl ActivityPage {
         }
 
         *self.last_snapshot.borrow_mut() = Some(snapshot);
-        self.render_recent();
-        if identities_changed {
-            self.render_identities();
-        }
-        self.render_savings();
         if security_changed {
             self.render_security();
         }
-        let snapshot = self
-            .last_snapshot
-            .borrow()
-            .clone()
-            .expect("the snapshot was stored above");
-
-        if snapshot.server_stats.is_empty() {
-            self.stat_rows.borrow_mut().clear();
-            while let Some(child) = self.stats_list.first_child() {
-                self.stats_list.remove(&child);
-            }
-            self.expanded_stat_servers.borrow_mut().clear();
-            self.server_stat_order.borrow_mut().clear();
-            self.stats_list
-                .append(&empty_activity_source_label(crate::i18n::msg(
-                    "Per-server statistics appear once calls are retained.",
-                )));
-        } else {
-            let mut stats = snapshot.server_stats.clone();
-            let current_servers = stats.iter().map(stat_server_name).collect::<Vec<_>>();
-            let positions = {
-                let mut order = self.server_stat_order.borrow_mut();
-                order.retain(|server| current_servers.contains(server));
-                for server in current_servers {
-                    if !order.contains(&server) {
-                        order.push(server);
-                    }
-                }
-                order
-                    .iter()
-                    .enumerate()
-                    .map(|(index, server)| (server.clone(), index))
-                    .collect::<std::collections::HashMap<_, _>>()
-            };
-            stats.sort_by_key(|stat| {
-                positions
-                    .get(&stat_server_name(stat))
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
-            reconcile_rows(&self.stats_list, &self.stat_rows, &stats, |stat| {
-                server_stat_row(stat, self.expanded_stat_servers.clone()).upcast()
-            });
-        }
+        self.render_savings();
         if traces_changed {
-            if snapshot.search_traces.is_empty() {
-                self.search_list.append(&empty_activity_source_label(if snapshot.recent.iter().any(|row| row.internal && row.tool == "search") { crate::i18n::msg("Recent activity includes tool searches; detailed search records are not available.") } else { crate::i18n::msg("Nothing searched yet.") }));
-            } else {
-                for trace in &snapshot.search_traces {
-                    self.search_list.append(&search_trace_card(
-                        trace,
-                        self.expanded_activity_rows.clone(),
-                    ));
-                }
-            }
+            self.render_discovery();
+        }
+        if identities_changed {
+            self.render_identities();
         }
         if inspect_changed {
-            if snapshot.inspect_calls.is_empty() {
-                self.inspect_list
-                    .append(&empty_activity_source_label(crate::i18n::msg(
-                        "Live inspection is off or has not captured a call.",
-                    )));
-            } else {
-                for capture in &snapshot.inspect_calls {
-                    self.inspect_list
-                        .append(&inspect_card(capture, self.expanded_activity_rows.clone()));
-                }
-            }
+            self.render_inspector();
+        }
+        self.render_audit();
+        self.hide_empty_slots();
+    }
+
+    /// Error and state slots take no room while empty: a visible empty box
+    /// still adds the page's spacing, a gap React does not have.
+    fn hide_empty_slots(&self) {
+        for slot in [
+            &self.audit_state,
+            &self.discovery_error,
+            &self.identity_error,
+        ] {
+            slot.set_visible(slot.first_child().is_some());
         }
     }
 
@@ -5539,18 +6189,33 @@ impl ActivityPage {
         let Some(snapshot) = borrowed.as_ref() else {
             return;
         };
-        while let Some(child) = self.security_list.first_child() {
-            self.security_list.remove(&child);
-        }
-        if snapshot.security_events.is_empty() {
-            self.set_security_status(&[]);
-            self.security_expander
-                .set_label(Some(&crate::i18n::tr("Protection history · Clear")));
-            self.security_list
-                .append(&empty_activity_source_label(crate::i18n::msg(
-                    "No tool changes or suspicious content to review.",
-                )));
-            return;
+        clear_box(&self.security_list);
+        if snapshot.security_error.is_some() {
+            // Unknown is never an all-clear: say so, keep any last-known findings.
+            let card = if snapshot.security_stale {
+                activity_status_card(
+                    StatusTone::Warning,
+                    crate::i18n::msg("Security status may be out of date."),
+                    crate::i18n::msg("Showing the last security events Toolport read successfully; the latest check failed."),
+                )
+            } else {
+                activity_status_card(
+                    StatusTone::Warning,
+                    crate::i18n::msg("Couldn't verify protection status."),
+                    crate::i18n::msg(
+                        "Toolport couldn't read security events, so this is not an all-clear.",
+                    ),
+                )
+            };
+            if let Some(error) = &snapshot.security_error {
+                card.detail.set_tooltip_text(Some(error));
+            }
+            let page = self.clone();
+            activity_card_action(&card, crate::i18n::msg("Retry"), move || page.refresh());
+            self.security_list.append(&card.root);
+            if !snapshot.security_stale {
+                return;
+            }
         }
         let live: Vec<serde_json::Value> = {
             let dismissed = self.security_dismissed.borrow();
@@ -5559,67 +6224,164 @@ impl ActivityPage {
                 .filter(|event| !security_event_is_dismissed(event, &dismissed))
                 .collect()
         };
-        if live.is_empty() {
-            self.set_security_status(&[]);
-            self.security_expander
-                .set_label(Some(&crate::i18n::tr("Protection history · Reviewed")));
-            // The calm "you're protected" state: a protection the user never
-            // sees builds no trust.
-            self.security_list.append(&empty_activity_source_label(crate::i18n::msg("Protection active. Toolport is watching tool definitions and results. Nothing needs your attention right now.")));
-            return;
-        }
+        // With nothing able to block, unblocked tool changes are plain history.
+        let (live, recorded): (Vec<_>, Vec<_>) = live.into_iter().partition(|event| {
+            event["type"] != "tool_drift"
+                || crate::integrity::tool_change_asks_review(event, snapshot.tool_change_reviews)
+        });
         let (older, live): (Vec<_>, Vec<_>) = live
             .into_iter()
             .partition(|event| event["historical"] == true);
-        self.set_security_status(&live);
         let groups = crate::integrity::group_tool_changes(&live);
-        self.security_expander
-            .set_label(Some(&if groups.is_empty() {
-                crate::i18n::tr("Protection history · Security notices").to_string()
-            } else {
-                crate::i18n::trf(
-                    if groups.len() == 1 {
-                        crate::i18n::msg("Protection history · {value0} server update")
-                    } else {
-                        crate::i18n::msg("Protection history · {value0} server updates")
-                    },
-                    &[("value0", &format!("{}", groups.len()))],
-                )
-            }));
-        for group in groups {
-            self.security_list
-                .append(&tool_change_group_card(&group, self.clone()));
+        let has_changes = !groups.is_empty();
+        let (high, info): (Vec<_>, Vec<_>) = live
+            .into_iter()
+            .filter(|event| event["type"] != "tool_drift")
+            .partition(security_event_needs_attention);
+        // Safety Off says what state you are in first, and only while nothing on
+        // this screen or in the stores is blocked or held. Notices block nothing
+        // at Off, so they follow the card.
+        if !snapshot.tool_change_reviews
+            && snapshot.blocks_nothing
+            && snapshot.security_error.is_none()
+            && !has_changes
+            && older.is_empty()
+        {
+            let card = activity_status_card(
+                StatusTone::Info,
+                crate::i18n::msg("Safety is Off."),
+                crate::i18n::msg("Toolport records tool changes but does not block them."),
+            );
+            // Spec §4: Off is `ban` in React and action-unavailable here.
+            card.tile.set_icon_name(Some("action-unavailable-symbolic"));
+            self.security_list.append(&card.root);
+        }
+        // The loud lane: tool changes to review, then findings that need a person,
+        // in one bordered "Tool changes" section as React draws it.
+        if has_changes {
+            let section = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            section.add_css_class("toolport-card");
+            section.add_css_class("toolport-activity-panel");
+            section.append(&activity_panel_title(
+                "security-high-symbolic",
+                crate::i18n::msg("Tool changes"),
+                None,
+            ));
+            for group in groups {
+                section.append(&tool_change_group_card(&group, self.clone(), false));
+            }
+            self.security_list.append(&section);
         }
         if !older.is_empty() {
-            let history = {
-                let widget = gtk::Expander::builder().build();
-                widget.set_label_widget(Some(&l10n::formatted_label(
-                    "{value0} older tool-change records. Open history to review them.",
-                    &[("value0", &format!("{}", older.len()))],
-                )));
-                widget
-            };
+            let history = tool_change_records_panel(l10n::formatted_label(
+                "{value0} older tool-change records. Open history to review them.",
+                &[("value0", &format!("{}", older.len()))],
+            ));
             let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
             let page = self.clone();
             let history_rows = rows.clone();
             history.connect_expanded_notify(move |history| {
                 if history.is_expanded() && history_rows.first_child().is_none() {
                     for group in crate::integrity::group_tool_changes(&older) {
-                        history_rows.append(&tool_change_group_card(&group, page.clone()));
+                        history_rows.append(&tool_change_group_card(&group, page.clone(), false));
                     }
                 }
             });
             history.set_child(Some(&rows));
             self.security_list.append(&history);
         }
-        for (event, count) in crate::integrity::collapse_security_by_identity(
-            &live
-                .into_iter()
-                .filter(|event| event["type"] != "tool_drift")
-                .collect::<Vec<_>>(),
-        ) {
-            self.security_list
-                .append(&security_notice_card(&event, count, self.clone()));
+        if !recorded.is_empty() {
+            let history = tool_change_records_panel(l10n::formatted_label(
+                "{value0} tool-change records",
+                &[("value0", &format!("{}", recorded.len()))],
+            ));
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let page = self.clone();
+            let history_rows = rows.clone();
+            history.connect_expanded_notify(move |history| {
+                if history.is_expanded() && history_rows.first_child().is_none() {
+                    for group in crate::integrity::group_tool_changes(&recorded) {
+                        history_rows.append(&tool_change_group_card(&group, page.clone(), true));
+                    }
+                }
+            });
+            history.set_child(Some(&rows));
+            self.security_list.append(&history);
+        }
+        if !high.is_empty() {
+            let collapsed = crate::integrity::collapse_security_by_identity(&high);
+            let count = gtk::Label::new(Some(&collapsed.len().to_string()));
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            for (event, count) in collapsed.into_iter().take(10) {
+                rows.append(&security_notice_card(&event, count, self.clone()));
+            }
+            let notices = activity_panel(
+                "security-low-symbolic",
+                crate::i18n::msg("Tool security notices"),
+                &count,
+                crate::i18n::msg("A tool changed after you approved it, a tool's definition contains instruction-like content, or a tool returned data that looks like injected instructions. Usually benign, but it's how rug pulls, tool poisoning, and agentjacking work, so Toolport flags it (and labels suspicious tool output as data). Dismiss the ones you've reviewed."),
+                &rows,
+            );
+            bind_activity_expander(
+                &notices,
+                "panel:security-notices".into(),
+                self.expanded_activity_rows.clone(),
+                !self
+                    .expanded_activity_rows
+                    .borrow()
+                    .contains("panel:security-notices-closed"),
+            );
+            let expanded_rows = self.expanded_activity_rows.clone();
+            notices.connect_expanded_notify(move |notices| {
+                remember_activity_expansion(
+                    &mut expanded_rows.borrow_mut(),
+                    "panel:security-notices-closed",
+                    !notices.is_expanded(),
+                );
+            });
+            self.security_list.append(&notices);
+        } else if snapshot.reviews_confirmed && snapshot.security_error.is_none() && !has_changes {
+            // A protection the user never sees builds no trust. Claim it only
+            // when the registry read confirmed reviews are on.
+            self.security_list.append(
+                &activity_status_card(
+                    StatusTone::Success,
+                    crate::i18n::msg("Protection active."),
+                    crate::i18n::msg("Toolport is watching tool definitions and results. Nothing needs your attention right now."),
+                )
+                .root,
+            );
+        }
+        if !info.is_empty() {
+            let count = gtk::Label::new(Some(&info.len().to_string()));
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            for event in info.iter().take(20) {
+                rows.append(&security_notice_card(event, 1, self.clone()));
+            }
+            let quiet = activity_panel(
+                "document-open-recent-symbolic",
+                crate::i18n::msg("New & changed tools"),
+                &count,
+                crate::i18n::msg("New tools first seen, and benign, non-destructive changes to tools you've already approved (vendors revise beta tools server-side). Kept for the record, not flagged as a risk, the approval and destructive-tool gates still guard every call. Dismiss any you've reviewed."),
+                &rows,
+            );
+            quiet.set_hexpand(true);
+            bind_activity_expander(
+                &quiet,
+                "panel:quiet-drift".into(),
+                self.expanded_activity_rows.clone(),
+                false,
+            );
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            line.append(&quiet);
+            let dismiss_all = l10n::button("Dismiss all");
+            dismiss_all.add_css_class("flat");
+            dismiss_all.set_valign(gtk::Align::Start);
+            let page = self.clone();
+            let keys = info.iter().map(security_dismissal_key).collect::<Vec<_>>();
+            dismiss_all.connect_clicked(move |_| page.dismiss_security(keys.clone()));
+            line.append(&dismiss_all);
+            self.security_list.append(&line);
         }
     }
 
@@ -5654,70 +6416,20 @@ impl ActivityPage {
                     page.dismiss_security(keys);
                     page.refresh();
                 }
-                Ok(Err(error)) => page.show_error(&crate::i18n::trf(
+                Ok(Err(error)) => page.show_feedback_error(&crate::i18n::trf(
                     "could not accept changes: {value0}",
                     &[("value0", &error.to_string())],
                 )),
-                Err(_) => {
-                    page.show_error(&crate::i18n::tr("accepting changes stopped unexpectedly"))
-                }
+                Err(_) => page.show_feedback_error(&crate::i18n::tr(
+                    "accepting changes stopped unexpectedly",
+                )),
             }
         });
     }
 
-    fn set_security_status(&self, important: &[serde_json::Value]) {
-        self.security_status.remove_css_class("attention");
-        self.security_status.remove_css_class("review");
-        self.security_status_icon.remove_css_class("review");
-        self.security_status_icon.remove_css_class("attention");
-        if important.is_empty() {
-            self.security_status_title
-                .set_label(&crate::i18n::tr("Protection active"));
-            self.security_status_detail
-                .set_label(&crate::i18n::tr("No changes need review."));
-            self.security_status.set_tooltip_text(Some(&crate::i18n::tr(
-                "Open security and diagnostic history",
-            )));
-            return;
-        }
-        if important
-            .iter()
-            .any(|event| event["blocked"] == true || event["type"] == "result_injection_blocked")
-        {
-            self.security_status.add_css_class("attention");
-            self.security_status_icon.add_css_class("attention");
-        } else {
-            self.security_status.add_css_class("review");
-            self.security_status_icon.add_css_class("review");
-        }
-        let groups = crate::integrity::group_tool_changes(important);
-        let incidents = security_attention_incidents(important);
-        let collapsed = crate::integrity::collapse_security_by_identity(&incidents);
-        let count = groups.len()
-            + collapsed
-                .iter()
-                .filter(|(event, _)| event["type"] != "tool_drift")
-                .count();
-        l10n::bind_formatted_label(
-            &self.security_status_title,
-            if count == 1 {
-                crate::i18n::msg("{value0} update to review")
-            } else {
-                crate::i18n::msg("{value0} updates to review")
-            },
-            &[("value0", &format!("{}", count))],
-        );
-        self.security_status_detail
-            .set_label(&crate::i18n::lookup(security_status_detail(important)));
-        self.security_status.set_tooltip_text(Some(&crate::i18n::tr(
-            "Review changes in Protection history",
-        )));
-    }
-
+    /// Bring the protection lane into view (the sidebar's security alert).
     fn reveal_security(&self) {
-        self.diagnostics_expander.set_expanded(true);
-        self.security_expander.set_expanded(true);
-        let target = self.security_expander.clone();
+        let target = self.security_list.clone();
         let scroller = self.scroller.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(180), move || {
             target.grab_focus();
@@ -5799,6 +6511,12 @@ impl ActivityPage {
             (crate::i18n::tr("Not measured yet").to_string(), "")
         };
         self.savings_share.set_visible(has_catalog);
+        // Green only for a real saving; a net cost reads neutral, as in React.
+        if has_catalog && snapshot.tokens_saved < 0 {
+            self.savings_banner.add_css_class("cost");
+        } else {
+            self.savings_banner.remove_css_class("cost");
+        }
         self.savings_value.set_label(&primary);
         l10n::bind_label(&self.savings_unit, unit);
         let old = savings_old_estimate_display(snapshot.savings_previous_tokens);
@@ -5855,6 +6573,232 @@ impl ActivityPage {
         self.savings_detail.set_label(&detail);
     }
 
+    fn render_discovery(&self) {
+        let borrowed = self.last_snapshot.borrow();
+        let Some(snapshot) = borrowed.as_ref() else {
+            return;
+        };
+        clear_box(&self.search_list);
+        clear_box(&self.discovery_error);
+        self.discovery_plain.set_visible(false);
+        self.discovery_expander.set_visible(false);
+        if snapshot.search_traces_error.is_some() {
+            let page = self.clone();
+            self.discovery_error.append(&activity_panel_error(
+                crate::i18n::msg("Discovery"),
+                move || page.refresh(),
+            ));
+            return;
+        }
+        if snapshot.search_traces.is_empty() {
+            let searches = activity_search_count(&snapshot.recent);
+            if searches > 0 {
+                l10n::bind_label_with(&self.discovery_plain_text, move || {
+                    crate::i18n::trf(
+                        "{count} searches in recent activity; detailed search records are not available.",
+                        &[("count", &crate::i18n::group_digits(searches))],
+                    )
+                    .to_string()
+                });
+            } else {
+                l10n::bind_label(&self.discovery_plain_text, "Nothing searched yet.");
+            }
+            self.discovery_plain.set_visible(true);
+            return;
+        }
+        bind_grouped_number(&self.discovery_count, snapshot.search_traces.len());
+        for trace in &snapshot.search_traces {
+            self.search_list.append(&search_trace_card(
+                trace,
+                self.expanded_activity_rows.clone(),
+            ));
+        }
+        self.discovery_expander.set_visible(true);
+    }
+
+    fn render_inspector(&self) {
+        let borrowed = self.last_snapshot.borrow();
+        let Some(snapshot) = borrowed.as_ref() else {
+            return;
+        };
+        clear_box(&self.inspect_list);
+        self.inspect_expander.set_visible(snapshot.live_inspect);
+        if !snapshot.live_inspect {
+            return;
+        }
+        bind_grouped_number(&self.inspect_count, snapshot.inspect_calls.len());
+        if snapshot.inspect_error.is_some() {
+            let page = self.clone();
+            self.inspect_list.append(&activity_panel_error(
+                crate::i18n::msg("Live inspector"),
+                move || page.refresh(),
+            ));
+        } else if snapshot.inspect_calls.is_empty() {
+            self.inspect_list
+                .append(&empty_activity_source_label(crate::i18n::msg(
+                    "No calls captured yet. Run a tool through Toolport and it'll show here.",
+                )));
+        } else {
+            for capture in &snapshot.inspect_calls {
+                self.inspect_list
+                    .append(&inspect_card(capture, self.expanded_activity_rows.clone()));
+            }
+        }
+    }
+
+    /// The audit log's part of the page: its error, stale or empty state, the
+    /// stats and the Recent calls disclosure.
+    fn render_audit(&self) {
+        let borrowed = self.last_snapshot.borrow();
+        let Some(snapshot) = borrowed.as_ref() else {
+            return;
+        };
+        clear_box(&self.audit_state);
+        let hide_log = || {
+            self.stats_box.set_visible(false);
+            self.recent_box.set_visible(false);
+            self.clear_recent_rows();
+        };
+        if let (Some(error), false) = (&snapshot.audit_error, snapshot.audit_stale) {
+            // Not an empty log: the real cause, with Retry and View log.
+            let page = self.clone();
+            self.audit_state.append(&error_callout(
+                crate::i18n::msg("Couldn't load activity"),
+                error,
+                move || page.refresh(),
+            ));
+            hide_log();
+            return;
+        }
+        if snapshot.audit_stale && snapshot.recent.is_empty() {
+            let card = activity_status_card(
+                StatusTone::Warning,
+                crate::i18n::msg("No current activity status"),
+                crate::i18n::msg("The last successful read found no calls, but the latest refresh failed, so Toolport can't verify that the log is still empty."),
+            );
+            let page = self.clone();
+            activity_card_action(&card, crate::i18n::msg("Retry"), move || page.refresh());
+            self.audit_state.append(&card.root);
+            hide_log();
+            return;
+        }
+        if snapshot.audit_stale {
+            let card = activity_status_card(
+                StatusTone::Warning,
+                crate::i18n::msg("Activity may be out of date."),
+                crate::i18n::msg(
+                    "Showing the last calls Toolport read successfully; the latest refresh failed.",
+                ),
+            );
+            let page = self.clone();
+            activity_card_action(&card, crate::i18n::msg("Retry"), move || page.refresh());
+            self.audit_state.append(&card.root);
+        }
+        if snapshot.recent.is_empty() {
+            let card = state_card(
+                "view-list-symbolic",
+                crate::i18n::msg("No activity yet"),
+                crate::i18n::msg("Calls and approval outcomes appear here. Call totals and error rates count tools that ran."),
+                false,
+            );
+            let page = self.clone();
+            state_action(&card, crate::i18n::msg("Refresh"), move || page.refresh());
+            self.audit_state.append(&card);
+            hide_log();
+            return;
+        }
+        drop(borrowed);
+        self.render_stats();
+        self.recent_box.set_visible(true);
+        self.render_recent();
+    }
+
+    fn render_stats(&self) {
+        let borrowed = self.last_snapshot.borrow();
+        let Some(snapshot) = borrowed.as_ref() else {
+            return;
+        };
+        // React reads stats with the log; a failed read leaves them out.
+        let shown = snapshot.call_count > 0 && !snapshot.audit_stale;
+        self.stats_box.set_visible(shown);
+        if !shown {
+            return;
+        }
+        bind_grouped_number(&self.call_count, snapshot.call_count);
+        bind_grouped_number(&self.error_count, snapshot.error_count);
+        // The errors tile turns red with its number, as in React.
+        let error_tile = self.error_count.parent();
+        if snapshot.error_count > 0 {
+            self.error_count.add_css_class("error");
+            if let Some(tile) = &error_tile {
+                tile.add_css_class("error");
+            }
+        } else {
+            self.error_count.remove_css_class("error");
+            if let Some(tile) = &error_tile {
+                tile.remove_css_class("error");
+            }
+        }
+        l10n::bind_formatted_label(
+            &self.error_caption,
+            "errors ({value1})",
+            &[(
+                "value1",
+                &format_percent(
+                    snapshot.error_count as f64 / snapshot.call_count as f64,
+                    snapshot.error_count > 0,
+                ),
+            )],
+        );
+        let servers = snapshot.server_stats.len();
+        bind_grouped_number(&self.server_count, servers);
+        l10n::bind_formatted_label(
+            &self.stats_server_count,
+            if servers == 1 {
+                crate::i18n::msg("{count} server")
+            } else {
+                crate::i18n::msg("{count} servers")
+            },
+            &[("count", &servers.to_string())],
+        );
+        let with_errors = snapshot
+            .server_stats
+            .iter()
+            .filter(|stat| stat["errors"].as_u64().unwrap_or(0) > 0)
+            .count();
+        self.stats_error_badge.set_visible(with_errors > 0);
+        l10n::bind_formatted_label(
+            &self.stats_error_badge,
+            "{value1} with errors",
+            &[("value1", &with_errors.to_string())],
+        );
+        let mut stats = snapshot.server_stats.clone();
+        let current_servers = stats.iter().map(stat_server_name).collect::<Vec<_>>();
+        let positions = {
+            let mut order = self.server_stat_order.borrow_mut();
+            order.retain(|server| current_servers.contains(server));
+            for server in current_servers {
+                if !order.contains(&server) {
+                    order.push(server);
+                }
+            }
+            order
+                .iter()
+                .enumerate()
+                .map(|(index, server)| (server.clone(), index))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        stats.sort_by_key(|stat| {
+            positions
+                .get(&stat_server_name(stat))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        reconcile_rows(&self.stats_list, &self.stat_rows, &stats, |stat| {
+            server_stat_row(stat, self.expanded_stat_servers.clone()).upcast()
+        });
+    }
+
     /// The server the filter dropdown currently points at, or `None` for all.
     fn selected_filter_server(&self) -> Option<String> {
         let selected = self.filter_server.selected();
@@ -5868,93 +6812,108 @@ impl ActivityPage {
             .map(|item| item.string().to_string())
     }
 
+    /// The count line under the Recent calls heading, in React's words, for the
+    /// disclosure's current state.
+    fn render_recent_summary(&self) {
+        let borrowed = self.last_snapshot.borrow();
+        let Some(snapshot) = borrowed.as_ref() else {
+            return;
+        };
+        let open = self.recent_expander.is_expanded();
+        let server = self.selected_filter_server();
+        let visible = filter_calls(
+            &snapshot.recent,
+            server.as_deref(),
+            self.errors_only.is_active(),
+        )
+        .len();
+        let total = (!snapshot.audit_stale).then_some(snapshot.call_count);
+        let recent = snapshot.recent.len();
+        let label = if open {
+            &self.filter_count
+        } else {
+            &self.recent_summary
+        };
+        l10n::bind_label_with(label, move || {
+            activity_count_summary(total, visible, recent, open)
+        });
+        self.filter_count.set_visible(open);
+        self.recent_summary.set_visible(!open);
+    }
+
     fn render_recent(&self) {
         let borrowed = self.last_snapshot.borrow();
         let Some(snapshot) = borrowed.as_ref() else {
             return;
         };
-        if snapshot.recent.is_empty() {
-            self.clear_recent_rows();
-            self.filter_count.set_label("");
-            self.show_more_calls.set_visible(false);
-            let card = state_card(
-                "view-list-symbolic",
-                crate::i18n::msg("No activity yet"),
-                crate::i18n::msg("Calls and approval outcomes will appear here with their timing."),
-                false,
-            );
-            let page = self.clone();
-            state_action(&card, crate::i18n::msg("Refresh"), move || page.refresh());
-            self.list.append(&card);
-            return;
-        }
+        l10n::bind_formatted_label(
+            &self.recent_latest,
+            "latest {count}",
+            &[("count", &snapshot.recent.len().to_string())],
+        );
         let server = self.selected_filter_server();
         let errors_only = self.errors_only.is_active();
+        self.filtered_label
+            .set_visible(server.is_some() || errors_only);
         let filtered = filter_calls(&snapshot.recent, server.as_deref(), errors_only);
+        let recent = snapshot.recent.len();
+        self.render_recent_summary();
         if filtered.is_empty() {
             self.clear_recent_rows();
-            self.filter_count.set_label(&activity_count_summary(
-                snapshot.call_count,
-                0,
-                snapshot.recent.len(),
-                true,
-            ));
-            self.show_more_calls.set_visible(false);
             let card = state_card(
                 "edit-find-symbolic",
-                crate::i18n::msg("No matching activity"),
-                crate::i18n::msg("Nothing saved matches the current filter."),
+                crate::i18n::msg("No calls match this filter."),
+                "",
                 false,
             );
+            if let Some(body) = card.last_child() {
+                body.set_visible(false);
+            }
+            if errors_only && server.is_none() {
+                if let Some(title) = card
+                    .first_child()
+                    .and_then(|icon| icon.next_sibling())
+                    .and_downcast::<gtk::Label>()
+                {
+                    if recent == 1 {
+                        l10n::bind_label(&title, "No errors in the latest entry.");
+                    } else {
+                        l10n::bind_label_with(&title, move || {
+                            crate::i18n::trf(
+                                "No errors in the latest {count} entries.",
+                                &[("count", &crate::i18n::group_digits(recent))],
+                            )
+                            .to_string()
+                        });
+                    }
+                }
+            }
             let page = self.clone();
             state_action(&card, crate::i18n::msg("Clear filter"), move || {
+                page.updating_filters.set(true);
                 page.filter_server.set_selected(0);
                 page.errors_only.set_active(false);
+                page.updating_filters.set(false);
                 page.render_recent();
             });
             self.list.append(&card);
             return;
         }
-        let match_count = filtered.len();
-        let visible_count = if self.show_all_recent.get() {
-            match_count
-        } else {
-            match_count.min(RECENT_CALL_PREVIEW_LIMIT)
-        };
-        self.filter_count.set_label(&activity_count_summary(
-            snapshot.call_count,
-            visible_count,
-            snapshot.recent.len(),
-            match_count != snapshot.recent.len(),
-        ));
-        self.show_more_calls
-            .set_visible(match_count > RECENT_CALL_PREVIEW_LIMIT);
-        let show_more_label = if self.show_all_recent.get() {
-            crate::i18n::tr("Show fewer").to_string()
-        } else {
-            crate::i18n::trf(
-                "Show all {value0} entries",
-                &[("value0", &format!("{}", match_count))],
-            )
-        };
-        self.show_more_calls.set_label(&show_more_label);
-        let visible = filtered
-            .into_iter()
-            .take(visible_count)
-            .cloned()
-            .collect::<Vec<_>>();
+        let visible = filtered.into_iter().cloned().collect::<Vec<_>>();
+        if self.recent_rows.borrow().is_empty() {
+            clear_box(&self.list);
+        }
         self.list.add_css_class("toolport-row-group");
+        let expanded = self.expanded_activity_rows.clone();
         reconcile_rows(&self.list, &self.recent_rows, &visible, |row| {
-            activity_card(row).upcast()
+            activity_card(row, expanded.clone()).upcast()
         });
     }
 
     fn clear_recent_rows(&self) {
         self.recent_rows.borrow_mut().clear();
         self.list.remove_css_class("toolport-row-group");
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
+        clear_box(&self.list);
     }
 
     fn render_identities(&self) {
@@ -5962,54 +6921,58 @@ impl ActivityPage {
         let Some(snapshot) = borrowed.as_ref() else {
             return;
         };
-        while let Some(child) = self.identity_list.first_child() {
-            self.identity_list.remove(&child);
-        }
-        if let Some(error) = &snapshot.tool_identities_error {
-            let message = empty_activity_label(&crate::i18n::trf(
-                "Tool identities are unavailable: {value0}",
-                &[("value0", &error.to_string())],
-            ));
-            message.remove_css_class("toolport-muted");
-            message.add_css_class("error");
-            self.identity_list.append(&message);
+        clear_box(&self.identity_list);
+        clear_box(&self.identity_error);
+        if snapshot.tool_identities_error.is_some() {
+            self.identity_expander.set_visible(false);
+            let page = self.clone();
+            let card =
+                activity_panel_error(crate::i18n::msg("Tool identities"), move || page.refresh());
+            if let Some(error) = &snapshot.tool_identities_error {
+                card.set_tooltip_text(Some(error));
+            }
+            self.identity_error.append(&card);
             return;
         }
+        // Hidden until the gateway has pinned a baseline, as in React.
+        self.identity_expander
+            .set_visible(!snapshot.tool_identities.is_empty());
         if snapshot.tool_identities.is_empty() {
-            self.identity_list.append(&empty_activity_source_label(crate::i18n::msg("No tool baselines pinned yet. Identities appear after a client lists tools through the gateway.")));
             return;
         }
-        let query = self.identity_search.text().to_lowercase();
+        bind_grouped_number(&self.identity_count, snapshot.tool_identities.len());
+        let query = self.identity_search.text().trim().to_lowercase();
         let filtered = filter_tool_identities(&snapshot.tool_identities, &query);
         if filtered.is_empty() {
-            self.identity_list
-                .append(&empty_activity_source_label(crate::i18n::msg(
-                    "No pinned tool matches the filter.",
-                )));
+            let message = empty_activity_label("");
+            let text = self.identity_search.text().to_string();
+            l10n::bind_formatted_label(
+                &message,
+                "No server or tool matches \"{value1}\".",
+                &[("value1", &text)],
+            );
+            message.set_justify(gtk::Justification::Center);
+            message.set_xalign(0.5);
+            self.identity_list.append(&message);
             return;
         }
         let groups = state::group_tool_identities(&filtered);
         if !query.is_empty() {
-            self.identity_list
-                .append(&empty_activity_label(&crate::i18n::trf(
-                    if filtered.len() == 1 {
-                        if groups.len() == 1 {
-                            crate::i18n::msg("{value0} tool in {value2} server")
-                        } else {
-                            crate::i18n::msg("{value0} tool in {value2} servers")
-                        }
-                    } else {
-                        if groups.len() == 1 {
-                            crate::i18n::msg("{value0} tools in {value2} server")
-                        } else {
-                            crate::i18n::msg("{value0} tools in {value2} servers")
-                        }
-                    },
-                    &[
-                        ("value0", &format!("{}", filtered.len())),
-                        ("value2", &format!("{}", groups.len())),
-                    ],
-                )));
+            let line = empty_activity_label("");
+            l10n::bind_formatted_label(
+                &line,
+                match (filtered.len() == 1, groups.len() == 1) {
+                    (true, true) => crate::i18n::msg("{value1} tool in {value3}  server"),
+                    (true, false) => crate::i18n::msg("{value1} tool in {value3}  servers"),
+                    (false, true) => crate::i18n::msg("{value1} tools in {value3}  server"),
+                    (false, false) => crate::i18n::msg("{value1} tools in {value3}  servers"),
+                },
+                &[
+                    ("value1", &filtered.len().to_string()),
+                    ("value3", &groups.len().to_string()),
+                ],
+            );
+            self.identity_list.append(&line);
         }
         for (server, identities) in groups {
             // A search forces matches open so they are visible without a click.
@@ -6022,24 +6985,31 @@ impl ActivityPage {
         }
     }
 
+    /// A refresh that failed as a whole (a damaged savings tally, a crashed
+    /// worker). With nothing loaded yet it takes the audit log's place; over
+    /// loaded rows it keeps them and says the refresh failed.
     fn show_error(&self, error: &str) {
         if self.last_snapshot.borrow().is_none() {
-            self.list.remove_css_class("toolport-row-group");
-            while let Some(child) = self.list.first_child() {
-                self.list.remove(&child);
-            }
+            clear_box(&self.audit_state);
             let page = self.clone();
-            self.list.append(&error_callout(
+            self.audit_state.append(&error_callout(
                 crate::i18n::msg("Couldn't load activity"),
                 error,
                 move || page.refresh(),
             ));
-            self.feedback.set_visible(false);
-            l10n::bind_label(&self.security_status_title, "Protection state unavailable");
-            l10n::bind_label(
-                &self.security_status_detail,
-                "Retry Activity to check saved reviews.",
+            clear_box(&self.security_list);
+            let card = activity_status_card(
+                StatusTone::Warning,
+                crate::i18n::msg("Couldn't verify protection status."),
+                crate::i18n::msg(
+                    "Toolport couldn't read security events, so this is not an all-clear.",
+                ),
             );
+            let page = self.clone();
+            activity_card_action(&card, crate::i18n::msg("Retry"), move || page.refresh());
+            self.security_list.append(&card.root);
+            self.feedback.set_visible(false);
+            self.hide_empty_slots();
             return;
         }
         // A failed refresh over real rows must never read as "all clear": keep
@@ -6050,14 +7020,26 @@ impl ActivityPage {
         self.feedback.set_visible(true);
     }
 
+    /// An action's failure (export, clear, accept), shown without touching the rows.
+    fn show_feedback_error(&self, error: &str) {
+        self.feedback.set_label(error);
+        self.feedback.remove_css_class("success");
+        self.feedback.add_css_class("error");
+        self.feedback.set_visible(true);
+    }
+
     fn confirm_clear(&self) {
         let Some(parent) = self.app.active_window() else {
             return;
         };
         #[allow(deprecated)]
-        let dialog = adw::MessageDialog::new(Some(&parent), Some(&crate::i18n::tr("Clear retained activity?")), Some(&crate::i18n::tr("This permanently removes the local call audit, discovery traces, live inspector captures, and savings tally. Security drift history remains available for review.")));
+        let dialog = adw::MessageDialog::new(
+            Some(&parent),
+            Some(&crate::i18n::tr("Clear retained activity?")),
+            Some(&crate::i18n::tr("Permanently deletes everything Toolport keeps on this device: the audit log, discovery search traces, live-inspection captures, and the savings tally (including its running total). Nothing is sent anywhere; each log starts fresh on the next event. This can't be undone.")),
+        );
         l10n::bind_dialog_heading(&dialog, "Clear retained activity?");
-        l10n::bind_dialog_body(&dialog, "This permanently removes the local call audit, discovery traces, live inspector captures, and savings tally. Security drift history remains available for review.");
+        l10n::bind_dialog_body(&dialog, "Permanently deletes everything Toolport keeps on this device: the audit log, discovery search traces, live-inspection captures, and the savings tally (including its running total). Nothing is sent anywhere; each log starts fresh on the next event. This can't be undone.");
         dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
         l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
         dialog.add_response("clear", &crate::i18n::tr("Clear activity"));
@@ -6079,23 +7061,215 @@ impl ActivityPage {
         self.clear_button.set_sensitive(false);
         self.feedback
             .set_label(&crate::i18n::tr("Clearing retained activity…"));
+        self.feedback.set_visible(true);
         let page = self.clone();
         gtk::glib::spawn_future_local(async move {
             let result =
                 gtk::gio::spawn_blocking(crate::observability_controller::clear_activity_logs)
                     .await;
             match result {
-                Ok(Ok(())) => page.refresh(),
-                Ok(Err(error)) => page.show_error(&crate::i18n::trf(
-                    "could not clear activity: {value0}",
-                    &[("value0", &error.to_string())],
-                )),
+                Ok(Ok(())) => {
+                    // A failed read right after a successful wipe must not bring the
+                    // deleted rows back as "last known".
+                    page.last_snapshot.borrow_mut().take();
+                    page.recent_rows.borrow_mut().clear();
+                    page.refresh();
+                }
+                Ok(Err(error)) => {
+                    page.restore_clear_button();
+                    page.show_feedback_error(&crate::i18n::trf(
+                        "Couldn't clear activity: {value1}",
+                        &[("value1", &error.to_string())],
+                    ))
+                }
                 Err(_) => {
-                    page.show_error(&crate::i18n::tr("the clear operation stopped unexpectedly"))
+                    page.restore_clear_button();
+                    page.show_feedback_error(&crate::i18n::tr(
+                        "the clear operation stopped unexpectedly",
+                    ))
                 }
             }
         });
     }
+
+    /// After a failed clear, Clear is offered again while there is something to clear.
+    fn restore_clear_button(&self) {
+        let retained = self
+            .last_snapshot
+            .borrow()
+            .as_ref()
+            .is_some_and(activity_has_retained);
+        self.clear_button.set_sensitive(retained);
+    }
+}
+
+/// Whether anything is kept that Clear would delete.
+fn activity_has_retained(snapshot: &state::ActivitySnapshot) -> bool {
+    snapshot.call_count > 0
+        || !snapshot.recent.is_empty()
+        || snapshot.savings_list_loads > 0
+        || snapshot.savings_historical_loads > 0
+        || snapshot.savings_discovery_count > 0
+        || !snapshot.search_traces.is_empty()
+        || !snapshot.inspect_calls.is_empty()
+}
+
+/// A count grouped the current language's way, regrouped when the language changes.
+fn bind_grouped_number(label: &gtk::Label, value: usize) {
+    l10n::bind_label_with(label, move || crate::i18n::group_digits(value));
+}
+
+fn clear_box(list: &gtk::Box) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+}
+
+/// Searches among the recent rows, which Discovery counts when it has no
+/// detailed records (React counts the same rows).
+fn activity_search_count(recent: &[state::ActivityView]) -> usize {
+    recent
+        .iter()
+        .filter(|row| row.internal && row.tool == "search")
+        .count()
+}
+
+fn activity_count_label() -> gtk::Label {
+    gtk::Label::builder()
+        .halign(gtk::Align::Fill)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["toolport-muted", "caption"])
+        .build()
+}
+
+/// A panel's heading line: icon, name and an optional count badge.
+fn activity_panel_title(icon: &str, source: &'static str, count: Option<&gtk::Label>) -> gtk::Box {
+    let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // Clear of an expander's arrow, which sits right before the title.
+    if count.is_some() {
+        title.set_margin_start(6);
+    }
+    let image = gtk::Image::from_icon_name(icon);
+    image.add_css_class("toolport-muted");
+    title.append(&image);
+    let label = l10n::label(source);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.add_css_class("heading");
+    title.append(&label);
+    if let Some(count) = count {
+        count.add_css_class("toolport-badge");
+        count.add_css_class("caption");
+        count.set_valign(gtk::Align::Center);
+        title.append(count);
+    }
+    title
+}
+
+/// A collapsible Activity panel like React's: heading with a count, then a
+/// description over `content` when open.
+fn activity_panel(
+    icon: &str,
+    source: &'static str,
+    count: &gtk::Label,
+    description: &'static str,
+    content: &impl IsA<gtk::Widget>,
+) -> gtk::Expander {
+    let expander = gtk::Expander::new(None);
+    expander.add_css_class("toolport-card");
+    // A bordered card, as React draws each Activity panel.
+    expander.add_css_class("toolport-activity-panel");
+    expander.set_label_widget(Some(&activity_panel_title(icon, source, Some(count))));
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.set_margin_top(8);
+    let text = empty_activity_source_label(description);
+    text.add_css_class("caption");
+    body.append(&text);
+    body.append(content);
+    expander.set_child(Some(&body));
+    expander
+}
+
+/// React's `PanelErrorNotice`: a panel that could not be read is not empty.
+fn activity_panel_error(label: &'static str, retry: impl Fn() + 'static) -> gtk::Box {
+    let card = error_callout(
+        crate::i18n::msg("Couldn't load {label}."),
+        &crate::i18n::tr("This isn't necessarily empty — Toolport couldn't check."),
+        retry,
+    );
+    let mut labels = Vec::new();
+    collect_labels(card.upcast_ref(), &mut labels);
+    if let Some(heading) = labels.first() {
+        l10n::bind_label_with(heading, move || {
+            crate::i18n::trf(
+                "Couldn't load {label}.",
+                &[("label", &crate::i18n::lookup(label).to_lowercase())],
+            )
+            .to_string()
+        });
+    }
+    if let Some(detail) = labels.get(1) {
+        l10n::bind_label(
+            detail,
+            "This isn't necessarily empty — Toolport couldn't check.",
+        );
+    }
+    // Announced with the panel's name, in the current language.
+    l10n::unbind(&card, "accessible-label");
+    l10n::bind_accessible_with(&card, move || {
+        (
+            crate::i18n::trf(
+                "Couldn't load {label}.",
+                &[("label", &crate::i18n::lookup(label).to_lowercase())],
+            )
+            .to_string(),
+            Some(crate::i18n::lookup(
+                "This isn't necessarily empty — Toolport couldn't check.",
+            )),
+        )
+    });
+    card
+}
+
+fn collect_labels(widget: &gtk::Widget, out: &mut Vec<gtk::Label>) {
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        out.push(label.clone());
+        return;
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        collect_labels(&next, out);
+        child = next.next_sibling();
+    }
+}
+
+/// React's `StatusCard` with a fixed title and detail that follow the language.
+fn activity_status_card(tone: StatusTone, title: &'static str, detail: &'static str) -> StatusCard {
+    let card = StatusCard::new();
+    card.show(
+        tone,
+        &crate::i18n::lookup(title),
+        &crate::i18n::lookup(detail),
+    );
+    l10n::bind_label(&card.title, title);
+    if !detail.is_empty() {
+        l10n::bind_label(&card.detail, detail);
+    }
+    l10n::bind_accessible_with(&card.root, move || {
+        (
+            crate::i18n::lookup(title),
+            (!detail.is_empty()).then(|| crate::i18n::lookup(detail)),
+        )
+    });
+    card
+}
+
+fn activity_card_action(card: &StatusCard, label: &'static str, action: impl Fn() + 'static) {
+    let button = l10n::button(label);
+    button.add_css_class("toolport-secondary-action");
+    button.connect_clicked(move |_| action());
+    card.actions.append(&button);
 }
 
 fn empty_activity_source_label(source: &'static str) -> gtk::Label {
@@ -6255,22 +7429,6 @@ fn remember_activity_expansion(
     }
 }
 
-fn security_status_detail(events: &[serde_json::Value]) -> &'static str {
-    let changes: Vec<_> = events
-        .iter()
-        .filter(|event| event["type"] == "tool_drift")
-        .collect();
-    if changes.is_empty() {
-        crate::i18n::msg("Security findings need review. Open Protection history for details.")
-    } else if changes.iter().any(|event| event["blocked"] == true) {
-        crate::i18n::msg("Some tools are blocked. Review the changes or accept them.")
-    } else if changes.iter().any(|event| event["blocked"].is_null()) {
-        crate::i18n::msg("Blocking status unavailable. Review in Settings > Quarantined tools.")
-    } else {
-        crate::i18n::msg("Not blocked. Review the changes or accept them.")
-    }
-}
-
 fn change_can_be_accepted(event: &serde_json::Value) -> bool {
     event["review_required"] != true
         && (event["blocked"] == false
@@ -6288,12 +7446,23 @@ fn group_can_be_accepted(group: &crate::integrity::ToolChangeGroup) -> bool {
         .all(|event| event.get("signatures").is_none() && change_can_be_accepted(event))
 }
 
+/// The collapsed tool-change records line, a bordered panel like React's.
+fn tool_change_records_panel(label: gtk::Label) -> gtk::Expander {
+    let panel = gtk::Expander::builder().build();
+    panel.add_css_class("toolport-card");
+    panel.add_css_class("toolport-activity-panel");
+    panel.set_label_widget(Some(&label));
+    panel
+}
+
+/// `history` renders a record only: no status, accept or review actions.
 fn tool_change_group_card(
     group: &crate::integrity::ToolChangeGroup,
     page: ActivityPage,
+    history: bool,
 ) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    card.add_css_class("toolport-card");
+    card.add_css_class("toolport-tool-change-group");
     let name = group
         .tools
         .first()
@@ -6307,20 +7476,28 @@ fn tool_change_group_card(
     heading_row.append(
         &gtk::Label::builder()
             .label(format!(
-                "{name}: {}, {}",
-                crate::integrity::tool_change_summary(&group.tools),
-                relative_activity_time(group.ts)
+                "{name}: {}",
+                crate::integrity::tool_change_summary(&group.tools)
             ))
             .xalign(0.0)
             .hexpand(true)
             .wrap(true)
-            .css_classes(["heading"])
+            .css_classes(["toolport-tool-change-title"])
+            .build(),
+    );
+    // The time sits at the end of the row, as React draws it.
+    heading_row.append(
+        &gtk::Label::builder()
+            .label(relative_activity_time(group.ts))
+            .css_classes(["toolport-muted", "caption"])
             .build(),
     );
     heading.set_child(Some(&heading_row));
     heading.add_css_class("flat");
     heading.set_halign(gtk::Align::Fill);
-    l10n::bind_tooltip(&heading, "Expand to review the changed tools");
+    if !history {
+        l10n::bind_tooltip(&heading, "Expand to review the changed tools");
+    }
     let tools = gtk::Box::new(gtk::Orientation::Vertical, 8);
     tools.set_margin_top(8);
     let reveal = gtk::Revealer::new();
@@ -6335,7 +7512,7 @@ fn tool_change_group_card(
     let detail_page = page.clone();
     if reveal.reveals_child() {
         for event in &detail_events {
-            tools.append(&security_notice_card(event, 1, detail_page.clone()));
+            tools.append(&tool_change_detail_card(event, &detail_page, history));
         }
     }
     arrow.set_icon_name(Some(if reveal.reveals_child() {
@@ -6348,7 +7525,7 @@ fn tool_change_group_card(
         let expanded = !reveal_for_toggle.reveals_child();
         if expanded && tools.first_child().is_none() {
             for event in &detail_events {
-                tools.append(&security_notice_card(event, 1, detail_page.clone()));
+                tools.append(&tool_change_detail_card(event, &detail_page, history));
             }
         }
         reveal_for_toggle.set_reveal_child(expanded);
@@ -6360,6 +7537,10 @@ fn tool_change_group_card(
         remember_activity_expansion(&mut expanded_rows.borrow_mut(), &expansion_key, expanded);
     });
     card.append(&heading);
+    if history {
+        card.append(&reveal);
+        return card;
+    }
     let blocked = group
         .tools
         .iter()
@@ -6370,8 +7551,24 @@ fn tool_change_group_card(
         .tools
         .iter()
         .any(|event| event["review_required"] == true);
-    let status = if review_required {
+    // Capture status belongs to each tool: any captured review keeps the Settings
+    // route; the group waits only when every review is still being captured.
+    let capturing = review_required
+        && group
+            .tools
+            .iter()
+            .all(|event| event["review_required"] != true || event["pending_capture"] == true);
+    let status = if capturing {
+        crate::i18n::tr(
+            "Toolport is capturing this tool's new definition. It stays blocked until then.",
+        )
+        .to_string()
+    } else if review_required {
         crate::i18n::tr("Review the captured definition in Settings before accepting it.")
+            .to_string()
+    } else if unknown {
+        // Unknown wins over blocked: the group cannot be accepted here.
+        crate::i18n::tr("Blocking status unavailable. Review in Settings > Quarantined tools.")
             .to_string()
     } else if blocked > 0 {
         crate::i18n::trf(
@@ -6382,43 +7579,152 @@ fn tool_change_group_card(
             },
             &[("value0", &format!("{}", blocked))],
         )
-    } else if unknown {
-        crate::i18n::tr("Blocking status unavailable. Review in Settings > Quarantined tools.")
-            .to_string()
     } else {
         crate::i18n::tr("Not blocked. Review the changes or accept them.").to_string()
     };
     let label = empty_activity_label(&status);
+    label.add_css_class("toolport-tool-change-status");
+    label.set_hexpand(false);
+    // Keep the line whole beside the buttons; it still wraps on a narrow window.
+    label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
     if blocked > 0 {
+        card.add_css_class("blocked");
         label.add_css_class("error");
     }
-    card.append(&label);
-    let accept = l10n::button("Accept all for this server");
-    accept.set_halign(gtk::Align::Start);
-    accept.set_sensitive(group_can_be_accepted(group));
+    // React's row: status, Review in Settings beside it, Accept all at the end,
+    // then any warning.
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.append(&label);
+    if review_required && !capturing {
+        let review = l10n::button("Review in Settings");
+        review.add_css_class("toolport-secondary-action");
+        review.set_valign(gtk::Align::Center);
+        review.set_action_name(Some("app.review-quarantine"));
+        actions.append(&review);
+    }
+    // Shown only when it can be used; the sentence beside it or the
+    // suspicious-content line says what to do otherwise.
+    if group_can_be_accepted(group) {
+        let accept = l10n::button("Accept all for this server");
+        accept.add_css_class("toolport-secondary-action");
+        accept.set_hexpand(true);
+        accept.set_halign(gtk::Align::End);
+        accept.set_valign(gtk::Align::Center);
+        let events = group.tools.clone();
+        accept.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            page.accept_security(events.clone());
+        });
+        actions.append(&accept);
+    }
+    card.append(&actions);
     if group
         .tools
         .iter()
         .any(|event| event.get("signatures").is_some())
     {
-        card.append(&empty_activity_source_label(crate::i18n::msg(
+        let warning = empty_activity_source_label(crate::i18n::msg(
             "Suspicious content found. Review and accept each tool separately.",
-        )));
-    }
-    let events = group.tools.clone();
-    accept.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        page.accept_security(events.clone());
-    });
-    card.append(&accept);
-    if review_required {
-        let review = l10n::button("Review in Settings");
-        review.set_halign(gtk::Align::Start);
-        review.set_action_name(Some("app.review-quarantine"));
-        card.append(&review);
+        ));
+        // Red, as React draws it.
+        warning.add_css_class("toolport-tool-change-status");
+        warning.add_css_class("error");
+        card.append(&warning);
     }
     card.append(&reveal);
     card
+}
+
+fn tool_change_detail_card(
+    event: &serde_json::Value,
+    page: &ActivityPage,
+    history: bool,
+) -> gtk::Expander {
+    if history {
+        tool_change_record_card(event, page)
+    } else {
+        security_notice_card(event, 1, page.clone())
+    }
+}
+
+/// One tool change kept as a record: what changed, without accept or review actions.
+fn tool_change_record_card(event: &serde_json::Value, page: &ActivityPage) -> gtk::Expander {
+    let card = gtk::Expander::new(None);
+    card.add_css_class("toolport-card");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.append(
+        &gtk::Label::builder()
+            .label(tool_change_subject(event))
+            .halign(gtk::Align::Fill)
+            .hexpand(true)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["heading"])
+            .build(),
+    );
+    row.append(
+        &gtk::Label::builder()
+            .label(relative_activity_time(
+                event
+                    .get("ts")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            ))
+            .css_classes(["toolport-muted", "caption"])
+            .build(),
+    );
+    card.set_label_widget(Some(&row));
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    details.set_margin_top(10);
+    for line in tool_change_record_lines(event) {
+        details.append(
+            &gtk::Label::builder()
+                .label(line)
+                .halign(gtk::Align::Fill)
+                .xalign(0.0)
+                .wrap(true)
+                .selectable(true)
+                .css_classes(["toolport-muted", "caption"])
+                .build(),
+        );
+    }
+    card.set_child(Some(&details));
+    bind_activity_expander(
+        &card,
+        format!("security:record:{}", security_dismissal_key(event)),
+        page.expanded_activity_rows.clone(),
+        false,
+    );
+    card
+}
+
+fn tool_change_subject(event: &serde_json::Value) -> String {
+    let subject = ["tool", "server"]
+        .into_iter()
+        .filter_map(|field| event.get(field).and_then(serde_json::Value::as_str))
+        .find(|value| !value.is_empty())
+        .unwrap_or("integrity baseline");
+    subject
+        .split_once("__")
+        .map(|(_, tool)| tool)
+        .unwrap_or(subject)
+        .replace('_', " ")
+}
+
+/// The details of a recorded tool change, without lines that ask for a review
+/// or acceptance.
+fn tool_change_record_lines(event: &serde_json::Value) -> Vec<String> {
+    let asks = [
+        crate::i18n::tr("This tool changed since it was last accepted.").to_string(),
+        crate::i18n::tr("Review the captured definition in Settings before accepting it.")
+            .to_string(),
+        crate::i18n::tr("Blocking status unavailable. Review in Settings > Quarantined tools.")
+            .to_string(),
+    ];
+    security_review_lines(event)
+        .into_iter()
+        .filter(|line| !asks.contains(line))
+        .collect()
 }
 
 /// One loud (or quiet-lane) security finding. The summary stays compact; expanding
@@ -6538,6 +7844,8 @@ fn security_notice_card(
             page_for_dismiss.dismiss_security(vec![key.clone()]);
         }
     });
+    // A tool still awaiting capture has nothing to review or accept yet.
+    dismiss.set_visible(!(is_change && event["pending_capture"] == true));
     row.append(&dismiss);
     card.set_label_widget(Some(&row));
 
@@ -6636,7 +7944,14 @@ fn security_review_lines(event: &serde_json::Value) -> Vec<String> {
     }
 
     if event_type == "tool_drift" {
-        if event["review_required"] == true {
+        if event["pending_capture"] == true {
+            lines.push(
+                crate::i18n::tr(
+                    "Toolport is capturing this tool's new definition. It stays blocked until then.",
+                )
+                .to_string(),
+            );
+        } else if event["review_required"] == true {
             lines.push(
                 crate::i18n::tr("Review the captured definition in Settings before accepting it.")
                     .to_string(),
@@ -6664,13 +7979,17 @@ fn security_review_lines(event: &serde_json::Value) -> Vec<String> {
                     .to_string(),
             );
         }
-        lines.push(match event["blocked"].as_bool() {
-            Some(true) => crate::i18n::tr("Blocked until you accept the changes."),
-            Some(false) => crate::i18n::tr("Not blocked."),
-            None => crate::i18n::tr(
-                "Blocking status unavailable. Review in Settings > Quarantined tools.",
-            ),
-        });
+        // A tool still being captured has nothing to accept yet; its capture
+        // line already says it stays blocked.
+        if event["pending_capture"] != true {
+            lines.push(match event["blocked"].as_bool() {
+                Some(true) => crate::i18n::tr("Blocked until you accept the changes."),
+                Some(false) => crate::i18n::tr("Not blocked."),
+                None => crate::i18n::tr(
+                    "Blocking status unavailable. Review in Settings > Quarantined tools.",
+                ),
+            });
+        }
     }
 
     if let Some(signatures) = event
@@ -7087,55 +8406,94 @@ fn savings_title(loads: u64) -> &'static str {
     }
 }
 
-fn activity_count_summary(total: usize, visible: usize, recent: usize, filtered: bool) -> String {
-    activity_count_summary_in(crate::i18n::group_digits, total, visible, recent, filtered)
-}
-
-/// [`activity_count_summary`] with the counts grouped by `group`: the current language's
-/// grouping (1.000 in German), as React's `toLocaleString` writes them.
-fn activity_count_summary_in(
-    group: impl Fn(usize) -> String,
-    total: usize,
+fn activity_count_summary(
+    total: Option<usize>,
     visible: usize,
     recent: usize,
-    filtered: bool,
+    open: bool,
 ) -> String {
-    // The total counts tool calls; the list also holds approvals and Toolport's own
-    // searches, so the shown rows are "entries", never "calls". React's Activity view
-    // uses the same sentences.
-    let visible_text = group(visible);
-    let recent_text = group(recent);
-    let shown = if filtered && visible == 1 {
-        crate::i18n::trf(
-            "Showing 1 matching entry from the latest {value1}.",
-            &[("value1", &recent_text)],
-        )
-    } else if filtered {
-        crate::i18n::trf(
-            "Showing {value0} matching entries from the latest {value1}.",
-            &[("value0", &visible_text), ("value1", &recent_text)],
-        )
-    } else if visible == recent && visible == 1 {
-        crate::i18n::tr("Showing the latest entry.")
+    activity_count_summary_in(crate::i18n::group_digits, total, visible, recent, open)
+}
+
+/// The count line under Recent calls and approvals, in React's sentences: the
+/// total of tool calls (when the stats were read), then what the list holds,
+/// "Latest N entries available." while closed. The list also holds approvals
+/// and Toolport's own searches, so the rows are "entries", never "calls".
+/// The total shows only when the log holds more calls than the list has
+/// entries; otherwise "4 calls" beside "the latest 5 entries" reads as a
+/// contradiction.
+/// Counts are grouped by `group`, the current language's grouping (1.000 in
+/// German), as React's `toLocaleString` writes them.
+fn activity_count_summary_in(
+    group: impl Fn(usize) -> String,
+    total: Option<usize>,
+    visible: usize,
+    recent: usize,
+    open: bool,
+) -> String {
+    let mut line = total
+        .filter(|total| *total > recent)
+        .map(|total| {
+            crate::i18n::trf(
+                if total == 1 {
+                    crate::i18n::msg("{count} call recorded on this computer. ")
+                } else {
+                    crate::i18n::msg("{count} calls recorded on this computer. ")
+                },
+                &[("count", &group(total))],
+            )
+            .to_string()
+        })
+        .unwrap_or_default();
+    let shown = if !open {
+        if recent == 1 {
+            crate::i18n::tr("Latest entry available.").to_string()
+        } else {
+            crate::i18n::trf(
+                "Latest {count} entries available.",
+                &[("count", &group(recent))],
+            )
+            .to_string()
+        }
     } else if visible == recent {
+        if recent == 1 {
+            crate::i18n::tr("Showing the latest entry.").to_string()
+        } else {
+            crate::i18n::trf(
+                "Showing the latest {count} entries.",
+                &[("count", &group(visible))],
+            )
+            .to_string()
+        }
+    } else if visible == 1 {
         crate::i18n::trf(
-            "Showing the latest {value0} entries.",
-            &[("value0", &visible_text)],
+            "Showing 1 matching entry from the latest {total}.",
+            &[("total", &group(recent))],
         )
+        .to_string()
     } else {
         crate::i18n::trf(
-            "Showing {value0} of the latest {value1} entries.",
-            &[("value0", &visible_text), ("value1", &recent_text)],
+            "Showing {matching} matching entries from the latest {total}.",
+            &[("matching", &group(visible)), ("total", &group(recent))],
         )
+        .to_string()
     };
-    crate::i18n::trf(
-        if total == 1 {
-            crate::i18n::msg("{value0} call recorded on this computer. {value2}")
-        } else {
-            crate::i18n::msg("{value0} calls recorded on this computer. {value2}")
-        },
-        &[("value0", &group(total)), ("value2", &shown.to_string())],
-    )
+    line.push_str(&shown);
+    line
+}
+
+/// React's `fmtPercent`: one decimal under 10%, and with `floor_non_zero` a rate
+/// that rounds to nothing still reads as "<0.1%".
+fn format_percent(rate: f64, floor_non_zero: bool) -> String {
+    let percent = rate * 100.0;
+    if floor_non_zero && percent < 0.1 {
+        return "<0.1%".to_string();
+    }
+    if percent > 0.0 && percent < 10.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
 }
 
 fn format_saved_tokens(tokens_saved: i64) -> String {
@@ -7470,9 +8828,30 @@ fn activity_detail_tooltip(activity: &state::ActivityView) -> String {
     )
 }
 
-fn activity_card(activity: &state::ActivityView) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+/// One recent-call row, as React's `CallRow`: the server and the tool as two
+/// pieces, the client and time line, and the status chip. A failed call with a
+/// recorded error is a button that opens the error (and run id) below it.
+fn activity_card(
+    activity: &state::ActivityView,
+    expanded_rows: ActivityExpansionState,
+) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
     card.add_css_class("toolport-card");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let has_detail = activity.approval_decision.is_none()
+        && !activity.ok
+        && (activity.error.is_some() || activity.run_id.is_some());
+    // An empty slot keeps rows without details aligned with those that have them.
+    let chevron = if has_detail {
+        gtk::Image::from_icon_name("pan-end-symbolic")
+    } else {
+        gtk::Image::new()
+    };
+    chevron.set_pixel_size(12);
+    chevron.set_size_request(12, -1);
+    chevron.set_valign(gtk::Align::Center);
+    chevron.add_css_class("toolport-muted");
+    row.append(&chevron);
     let outcome = activity.approval_decision.as_deref().map(approval_outcome);
     // The icon says what kind of call this was, in a neutral color; the status
     // chip is the row's only status color (spec 7).
@@ -7496,28 +8875,53 @@ fn activity_card(activity: &state::ActivityView) -> gtk::Box {
         emblem.set_valign(gtk::Align::Center);
         emblem.add_css_class("toolport-kind-emblem");
         overlay.add_overlay(&emblem);
-        card.append(&overlay);
+        row.append(&overlay);
     } else {
-        card.append(&icon);
+        row.append(&icon);
     }
 
     let copy = gtk::Box::new(gtk::Orientation::Vertical, 3);
     copy.set_hexpand(true);
-    let heading = gtk::Label::builder()
-        .label(activity_title(activity))
-        .tooltip_text(format!("{} / {}", activity.server, activity.tool))
-        .halign(gtk::Align::Fill)
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["heading"])
-        .build();
     if activity.internal {
+        let heading = gtk::Label::builder()
+            .label(activity_title(activity))
+            .tooltip_text(crate::i18n::trf(
+                "Toolport: {tool}",
+                &[("tool", &activity.tool)],
+            ))
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["heading"])
+            .build();
         let activity = activity.clone();
         l10n::bind_label_with(&heading, move || {
             crate::i18n::lookup(&activity_title(&activity))
         });
+        copy.append(&heading);
+    } else {
+        // Two pieces on one line; each ellipsizes with its full text on hover.
+        let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        title.append(
+            &gtk::Label::builder()
+                .label(&activity.server)
+                .tooltip_text(&activity.server)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["heading"])
+                .build(),
+        );
+        title.append(
+            &gtk::Label::builder()
+                .label(&activity.tool)
+                .tooltip_text(&activity.tool)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["monospace", "caption", "toolport-muted"])
+                .build(),
+        );
+        copy.append(&title);
     }
-    copy.append(&heading);
     let detail_label = gtk::Label::builder()
         .label(activity_detail(activity))
         .tooltip_text(activity_detail_tooltip(activity))
@@ -7536,25 +8940,13 @@ fn activity_card(activity: &state::ActivityView) -> gtk::Box {
     });
     copy.append(&detail_label);
     let thread_chip = host_thread_chip(activity.host.as_deref(), activity.host_thread.as_deref());
-    if let Some(error) = activity.error.as_deref() {
-        copy.append(
-            &gtk::Label::builder()
-                .label(error)
-                .halign(gtk::Align::Start)
-                .xalign(0.0)
-                .single_line_mode(true)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["caption", "toolport-activity-error"])
-                .build(),
-        );
-    }
     // The chips sit right of the text when both fit, and wrap below it otherwise, so
     // they never squeeze the title.
     let chips = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     chips.set_valign(gtk::Align::Center);
     let wrap = page_header::HeaderWrap::new(&copy, &chips);
     wrap.set_hexpand(true);
-    card.append(&wrap);
+    row.append(&wrap);
     if let Some(chip) = thread_chip {
         chips.append(&chip);
     }
@@ -7597,7 +8989,78 @@ fn activity_card(activity: &state::ActivityView) -> gtk::Box {
     badge.set_halign(gtk::Align::Start);
     badge.add_css_class(class);
     chips.append(&badge);
+    if !has_detail {
+        card.append(&row);
+        return card;
+    }
+    let button = gtk::Button::builder()
+        .child(&row)
+        .css_classes(["flat", "toolport-activity-row-button"])
+        .build();
+    card.append(&button);
+    let detail = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    detail.add_css_class("toolport-activity-detail");
+    if let Some(error) = activity.error.clone().or_else(|| {
+        activity
+            .failure_kind
+            .as_ref()
+            .map(|kind| kind.replace('_', " "))
+    }) {
+        detail.append(
+            &gtk::Label::builder()
+                .label(error)
+                .halign(gtk::Align::Fill)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .css_classes(["caption", "monospace", "toolport-activity-error"])
+                .build(),
+        );
+    }
+    if let Some(run) = activity.run_id.clone() {
+        let label = gtk::Label::builder()
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .css_classes(["caption", "monospace"])
+            .build();
+        l10n::bind_formatted_label(&label, "Run: {run}", &[("run", &run)]);
+        detail.append(&label);
+    }
+    let key = format!(
+        "call:{}:{}:{}",
+        activity.timestamp_ms, activity.server, activity.tool
+    );
+    let open = expanded_rows.borrow().contains(&key);
+    // The button comes in as an argument: a clone held by its own click
+    // handler would keep the row alive after every refresh.
+    let show = {
+        let (detail, chevron) = (detail.clone(), chevron.clone());
+        move |button: &gtk::Button, open: bool| {
+            detail.set_visible(open);
+            chevron.set_icon_name(Some(if open {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+            button.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+        }
+    };
+    show(&button, open);
+    button.connect_clicked(move |button| {
+        let open = !detail_visible(&expanded_rows, &key);
+        remember_activity_expansion(&mut expanded_rows.borrow_mut(), &key, open);
+        show(button, open);
+    });
+    card.append(&detail);
     card
+}
+
+fn detail_visible(expanded_rows: &ActivityExpansionState, key: &str) -> bool {
+    expanded_rows.borrow().contains(key)
 }
 
 fn approval_outcome(
@@ -7709,44 +9172,115 @@ fn activity_client_name(activity: &state::ActivityView) -> String {
     }
 }
 
-/// One aggregation row's metrics, shared by the server line and its tool lines:
-/// calls, errors, and latency where the log carried durations.
-fn stat_metrics_line(stat: &serde_json::Value) -> String {
+/// One row's cells after its name: calls, errors (as a rate), average and p95,
+/// as React's table shows them.
+fn stat_cells(stat: &serde_json::Value) -> [String; 4] {
     let number = |key: &str| stat.get(key).and_then(serde_json::Value::as_u64);
     let calls = number("calls").unwrap_or(0);
     let errors = number("errors").unwrap_or(0);
-    let mut parts = vec![
-        crate::i18n::trf(
-            if calls == 1 {
-                crate::i18n::msg("{count} call")
+    let rate = stat
+        .get("errorRate")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or_else(|| {
+            if calls == 0 {
+                0.0
             } else {
-                crate::i18n::msg("{count} calls")
-            },
-            &[("count", &calls.to_string())],
-        ),
-        crate::i18n::trf(
-            if errors == 1 {
-                crate::i18n::msg("{count} error")
-            } else {
-                crate::i18n::msg("{count} errors")
-            },
-            &[("count", &errors.to_string())],
-        ),
-    ];
-    if let Some(avg) = number("avgMs") {
-        parts.push(crate::i18n::trf(
-            "avg {value0}",
-            &[("value0", &format_duration(avg).to_string())],
-        ));
-    }
-    if let Some(p95) = number("p95Ms") {
-        parts.push(format!("p95 {}", format_duration(p95)));
-    }
-    parts.join(" · ")
+                errors as f64 / calls as f64
+            }
+        });
+    let ms = |key: &str| {
+        number(key)
+            .map(format_duration)
+            .unwrap_or_else(|| "-".into())
+    };
+    [
+        crate::i18n::group_digits(calls as usize),
+        format_percent(rate, errors > 0),
+        ms("avgMs"),
+        ms("p95Ms"),
+    ]
 }
 
-/// One server's row in the per-server breakdown. Expanding it reveals the
-/// per-tool breakdown, built on first expansion like the identity groups.
+fn stat_line(name: &impl IsA<gtk::Widget>, cells: &[gtk::Label]) -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    // Equal columns, the server spanning two, so every row and the header line
+    // up and the numbers spread across the table as in React's. No column has
+    // a minimum width: in a narrow window the name ellipsizes (its tooltip
+    // keeps it whole) and the table still fits.
+    let grid = gtk::Grid::builder()
+        .column_homogeneous(true)
+        .column_spacing(8)
+        .hexpand(true)
+        .build();
+    name.set_hexpand(true);
+    grid.attach(name, 0, 0, 2, 1);
+    for (column, cell) in (2..).zip(cells) {
+        cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        cell.set_xalign(1.0);
+        cell.add_css_class("toolport-stat-metrics");
+        grid.attach(cell, column, 0, 1, 1);
+    }
+    line.append(&grid);
+    line
+}
+
+fn stat_cell_labels(stat: &serde_json::Value, classes: &[&str]) -> Vec<gtk::Label> {
+    let errors = stat
+        .get("errors")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    stat_cells(stat)
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let cell = gtk::Label::new(Some(&text));
+            if index == 0 {
+                let calls = stat
+                    .get("calls")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                bind_grouped_number(&cell, calls as usize);
+            }
+            for class in classes {
+                cell.add_css_class(class);
+            }
+            cell.add_css_class(if index == 1 && errors > 0 {
+                "error"
+            } else if index == 0 {
+                "toolport-stat-calls"
+            } else {
+                "toolport-muted"
+            });
+            cell
+        })
+        .collect()
+}
+
+/// The breakdown's column headings: Server, Calls, Errors, Avg, p95.
+fn server_stat_header() -> gtk::Box {
+    let heading = |source: &'static str| {
+        let label = l10n::label(source);
+        label.add_css_class("caption");
+        label.add_css_class("toolport-muted");
+        label
+    };
+    let name = heading("Server");
+    name.set_xalign(0.0);
+    let header = stat_line(
+        &name,
+        &[
+            heading("Calls"),
+            heading("Errors"),
+            heading("Avg"),
+            heading("p95"),
+        ],
+    );
+    header.add_css_class("toolport-card");
+    header.add_css_class("toolport-stat-header");
+    header
+}
+
+/// The name a breakdown row is kept and ordered by.
 fn stat_server_name(stat: &serde_json::Value) -> String {
     stat.get("server")
         .and_then(serde_json::Value::as_str)
@@ -7756,105 +9290,114 @@ fn stat_server_name(stat: &serde_json::Value) -> String {
         .to_string()
 }
 
+/// One server's row in the per-server breakdown, as React's `ServerRow`: the
+/// name is a button that opens the per-tool rows, built on first opening.
 fn server_stat_row(
     stat: &serde_json::Value,
     expanded_servers: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
-) -> gtk::Expander {
+) -> gtk::Box {
     let server = stat_server_name(stat);
-    let expander = gtk::Expander::new(None);
-    expander.add_css_class("toolport-card");
-    let title = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    title.append(
-        &gtk::Label::builder()
-            .label(
-                if stat
-                    .get("server")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| !name.trim().is_empty())
-                {
-                    server.clone()
-                } else {
-                    crate::i18n::tr("Unknown server")
-                },
-            )
-            .halign(gtk::Align::Start)
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["heading"])
-            .build(),
-    );
-    title.append(
-        &gtk::Label::builder()
-            .label(stat_metrics_line(stat))
-            .halign(gtk::Align::End)
-            .xalign(1.0)
-            .css_classes(["toolport-muted", "caption", "toolport-stat-metrics"])
-            .build(),
-    );
-    expander.set_label_widget(Some(&title));
+    let shown_name = if stat
+        .get("server")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        server.clone()
+    } else {
+        crate::i18n::tr("Unknown server").to_string()
+    };
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    card.add_css_class("toolport-card");
+    card.add_css_class("toolport-stat-server");
     let tools = stat
         .get("tools")
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(tools)));
-    let server_for_expansion = server.clone();
-    let expanded_for_notify = expanded_servers.clone();
-    expander.connect_expanded_notify(move |expander| {
-        if !expander.is_expanded() {
-            expanded_for_notify
-                .borrow_mut()
-                .remove(&server_for_expansion);
-            return;
-        }
-        expanded_for_notify
-            .borrow_mut()
-            .insert(server_for_expansion.clone());
-        let Some(tools) = pending.borrow_mut().take() else {
-            return;
-        };
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        list.set_margin_top(8);
-        if tools.is_empty() {
-            list.append(&empty_activity_source_label(crate::i18n::msg(
-                "No per-tool rows retained.",
-            )));
-        }
-        for tool in tools {
-            let name = tool
-                .get("tool")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| crate::i18n::tr("Unknown tool"));
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row.add_css_class("toolport-stat-row");
-            row.append(
-                &gtk::Label::builder()
-                    .label(name)
-                    .halign(gtk::Align::Start)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .css_classes(["toolport-muted"])
-                    .build(),
-            );
-            row.append(
-                &gtk::Label::builder()
-                    .label(stat_metrics_line(&tool))
-                    .halign(gtk::Align::End)
-                    .xalign(1.0)
-                    .css_classes(["toolport-muted", "caption", "toolport-stat-metrics"])
-                    .build(),
-            );
-            list.append(&row);
-        }
-        expander.set_child(Some(&list));
-    });
-    if expanded_servers.borrow().contains(&server) {
-        expander.set_expanded(true);
+    let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let chevron = if tools.is_empty() {
+        gtk::Image::new()
+    } else {
+        gtk::Image::from_icon_name("pan-end-symbolic")
+    };
+    chevron.set_pixel_size(12);
+    chevron.set_size_request(12, -1);
+    chevron.add_css_class("toolport-muted");
+    name_line.append(&chevron);
+    name_line.append(
+        &gtk::Label::builder()
+            .label(&shown_name)
+            .tooltip_text(&shown_name)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["heading"])
+            .build(),
+    );
+    let cells = stat_cell_labels(stat, &[]);
+    if tools.is_empty() {
+        card.append(&stat_line(&name_line, &cells));
+        return card;
     }
-    expander
+    let toggle = gtk::Button::builder()
+        .child(&name_line)
+        .halign(gtk::Align::Start)
+        .css_classes(["flat", "toolport-activity-row-button"])
+        .build();
+    card.append(&stat_line(&toggle, &cells));
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    list.set_margin_top(6);
+    list.set_visible(false);
+    card.append(&list);
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(tools)));
+    // The toggle comes in as an argument: a clone held by its own click
+    // handler would keep the row alive after every refresh.
+    let show = {
+        let (list, chevron) = (list.clone(), chevron.clone());
+        move |toggle: &gtk::Button, open: bool| {
+            if open {
+                if let Some(tools) = pending.borrow_mut().take() {
+                    for tool in tools {
+                        let tool_name = tool
+                            .get("tool")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| crate::i18n::tr("Unknown tool").to_string());
+                        // Ellipsized in a narrow table; the tooltip keeps it whole.
+                        let name = gtk::Label::builder()
+                            .label(&tool_name)
+                            .tooltip_text(&tool_name)
+                            .xalign(0.0)
+                            .margin_start(18)
+                            .ellipsize(gtk::pango::EllipsizeMode::End)
+                            .css_classes(["monospace", "caption", "toolport-muted"])
+                            .build();
+                        let line = stat_line(&name, &stat_cell_labels(&tool, &["caption"]));
+                        line.add_css_class("toolport-stat-row");
+                        list.append(&line);
+                    }
+                }
+            }
+            list.set_visible(open);
+            chevron.set_icon_name(Some(if open {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+            toggle.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+        }
+    };
+    let open = expanded_servers.borrow().contains(&server);
+    show(&toggle, open);
+    toggle.connect_clicked(move |toggle| {
+        let open = !expanded_servers.borrow().contains(&server);
+        if open {
+            expanded_servers.borrow_mut().insert(server.clone());
+        } else {
+            expanded_servers.borrow_mut().remove(&server);
+        }
+        show(toggle, open);
+    });
+    card
 }
 
 /// The fingerprint as the provenance list shows it: version prefix stripped,
@@ -7884,13 +9427,14 @@ fn short_fingerprint(fingerprint: &str) -> String {
 /// Stable filter choices. Keeping this model unchanged prevents an open dropdown
 /// from being dismissed by an unrelated live-metrics refresh.
 fn activity_server_filter_options(calls: &[state::ActivityView]) -> Vec<String> {
-    let mut options = vec![crate::i18n::tr("All servers").to_string()];
-    for call in calls {
-        if !options.iter().any(|server| server == &call.server) {
-            options.push(call.server.clone());
-        }
-    }
-    options
+    // Sorted, as React's `[...new Set(servers)].sort()`.
+    let servers = calls
+        .iter()
+        .map(|call| call.server.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    std::iter::once(crate::i18n::tr("All servers").to_string())
+        .chain(servers)
+        .collect()
 }
 
 /// Which of the recent calls the current filter keeps.
@@ -7937,17 +9481,36 @@ fn tool_identity_group(
         .iter()
         .filter(|identity| identity.quarantined)
         .count();
-    let mut label = format!(
-        "{server} · {count} {}",
-        if count == 1 { "tool" } else { "tools" }
+    // React's group heading: the server, its tool count, and how many are quarantined.
+    let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    title.append(
+        &gtk::Label::builder()
+            .label(server)
+            .tooltip_text(server)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build(),
     );
+    let badge = gtk::Label::builder()
+        .label(crate::i18n::group_digits(count))
+        .valign(gtk::Align::Center)
+        .css_classes(["toolport-badge", "caption"])
+        .build();
+    title.append(&badge);
     if quarantined > 0 {
-        label.push_str(&crate::i18n::trf(
-            " · {value0} quarantined",
-            &[("value0", &format!("{}", quarantined))],
-        ));
+        let flagged = gtk::Label::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["toolport-badge", "caption", "review"])
+            .build();
+        l10n::bind_formatted_label(
+            &flagged,
+            "{value1} quarantined",
+            &[("value1", &quarantined.to_string())],
+        );
+        title.append(&flagged);
     }
-    let expander = gtk::Expander::new(Some(&label));
+    let expander = gtk::Expander::new(None);
+    expander.set_label_widget(Some(&title));
     expander.add_css_class("toolport-card");
     let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(identities)));
     expander.connect_expanded_notify(move |expander| {
@@ -8212,7 +9775,7 @@ impl ApprovalPage {
     fn update_deadlines(&self) {
         let now = epoch_ms();
         for (deadline, label) in self.deadlines.borrow().iter() {
-            label.set_label(&format!("{}s", deadline.saturating_sub(now) / 1000));
+            label.set_label(&format!("{}s", countdown_seconds(*deadline, now)));
         }
     }
 
@@ -8384,6 +9947,12 @@ fn inert_broker_card() -> gtk::Box {
             .build(); l10n::bind_label(&widget, "Prompts go to whichever Toolport started first, so they will not appear here. Quit the other one and reopen this window to take over."); widget },
     );
     card
+}
+
+/// Whole seconds left before `deadline_ms`, rounded up as React does, so the
+/// last second reads `1s` and `0s` means the prompt has expired.
+fn countdown_seconds(deadline_ms: u64, now_ms: u64) -> u64 {
+    deadline_ms.saturating_sub(now_ms).div_ceil(1000)
 }
 
 fn approval_card(
@@ -8693,7 +10262,18 @@ fn approval_card(
     (card, deadline)
 }
 
+/// A pinned clock for parity extraction; zero reads the real clock.
+#[cfg(test)]
+static TEST_NOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn epoch_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let pinned = TEST_NOW_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if pinned != 0 {
+            return pinned;
+        }
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -8806,6 +10386,13 @@ fn build_content(
 
     let approval_page = ApprovalPage::new(app, broker);
 
+    // The summary card above the list, as React's posture and next-action
+    // cards. The page keeps its title label; `show_posture` finds the card.
+    let posture_card = StatusCard::new();
+    posture_card.root.set_visible(false);
+    page.append(&posture_card.root);
+    let posture = posture_card.title.clone();
+
     // Group header: section label plus the count of servers in the group.
     let section_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let section_title = {
@@ -8825,15 +10412,6 @@ fn build_content(
         .build();
     section_header.append(&server_count);
     page.append(&section_header);
-
-    let posture = gtk::Label::builder()
-        .halign(gtk::Align::Fill)
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .css_classes(["toolport-muted"])
-        .build();
-    page.append(&posture);
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     list.append(&skeleton_rows(crate::i18n::msg("Loading servers… ")));
@@ -8866,6 +10444,12 @@ fn build_content(
         },
     );
     server_page.1.details.attach(&server_page.0);
+    // The summary card's text is built from the servers' state, not one
+    // source string: build it again in the new language.
+    let page_for_language = server_page.1.clone();
+    l10n::on_language_change(&server_page.1.posture, move || {
+        page_for_language.update_posture()
+    });
     let page_for_check = server_page.1.clone();
     check_servers
         .connect_clicked(move |_| page_for_check.probe_servers(health::ProbeReason::Refresh));
@@ -8913,29 +10497,76 @@ fn build_content(
         open_shared_setup(url, page_for_share.clone());
     });
     app.add_action(&open_share_action);
+    let enable_all_for_menu = enable_all.clone();
+    let disable_all_for_menu = disable_all.clone();
     let page_for_enable_all = server_page.1.clone();
+    let search_for_enable_all = search.clone();
     enable_all.connect_clicked(move |_| {
         let Some(snapshot) = page_for_enable_all.last_snapshot.borrow().clone() else {
             return;
         };
-        let profile_id = snapshot.active_profile_id;
-        run_profile_mutation(
+        let bulk = BulkToggle::of(&snapshot.servers, &search_for_enable_all.text());
+        if !bulk.can_enable() {
+            return;
+        }
+        if bulk.only_review_left() {
+            page_for_enable_all.show_feedback(&bulk.review_left_message(), false);
+            return;
+        }
+        run_bulk_toggle(
             page_for_enable_all.clone(),
-            crate::i18n::msg("Enabled reviewed servers"),
-            move || crate::registry_controller::set_all_enabled(&profile_id, true),
+            snapshot.active_profile_id,
+            true,
+            bulk,
         );
     });
+    // The bulk actions only show once there are servers, as in React, and are
+    // off while a search hides rows or when they would change nothing.
+    let page_for_bulk_menu = server_page.1.clone();
+    let search_for_bulk_menu = search.clone();
+    profile_popover.connect_show(move |_| {
+        let snapshot = page_for_bulk_menu.last_snapshot.borrow();
+        let servers = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.servers.as_slice())
+            .unwrap_or_default();
+        let bulk = BulkToggle::of(servers, &search_for_bulk_menu.text());
+        let why_off = bulk
+            .searching
+            .then(|| crate::i18n::tr("Clear the search to enable or disable all servers"));
+        for (button, allowed) in [
+            (&enable_all_for_menu, bulk.can_enable()),
+            (&disable_all_for_menu, bulk.can_disable()),
+        ] {
+            button.set_visible(bulk.total > 0);
+            button.set_sensitive(allowed);
+            button.set_tooltip_text(why_off.as_deref());
+        }
+    });
     let page_for_disable_all = server_page.1.clone();
+    let search_for_disable_all = search.clone();
     disable_all.connect_clicked(move |_| {
         let Some(snapshot) = page_for_disable_all.last_snapshot.borrow().clone() else {
             return;
         };
-        let profile_id = snapshot.active_profile_id;
-        run_profile_mutation(
-            page_for_disable_all.clone(),
-            crate::i18n::msg("Disabled all servers"),
-            move || crate::registry_controller::set_all_enabled(&profile_id, false),
-        );
+        let bulk = BulkToggle::of(&snapshot.servers, &search_for_disable_all.text());
+        if !bulk.can_disable() {
+            return;
+        }
+        if bulk.disable_asks_first() {
+            confirm_disable_all(
+                page_for_disable_all.clone(),
+                snapshot.active_profile_id,
+                bulk,
+            );
+        } else {
+            run_bulk_toggle(
+                page_for_disable_all.clone(),
+                snapshot.active_profile_id,
+                false,
+                bulk,
+            );
+        }
     });
     (server_page.0, server_page.1, approval_page)
 }
@@ -9133,6 +10764,21 @@ fn load_share_dialog(window: &adw::Window, body: &gtk::Box, page: ServerPage) {
     });
 }
 
+/// Share list labels: the server name, plus its id when another server has the
+/// same name, so the two checkboxes can be told apart (D80).
+fn share_check_labels(servers: &[(String, String)]) -> Vec<String> {
+    servers
+        .iter()
+        .map(|(id, name)| {
+            if servers.iter().filter(|(_, other)| other == name).count() > 1 {
+                format!("{name} ({id})")
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
 fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
     let Some(parent) = page
         .list
@@ -9158,7 +10804,7 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
     let done = l10n::button("Done");
-    done.add_css_class("toolport-secondary-action");
+    done.add_css_class("flat");
     root.append(&header);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     body.add_css_class("toolport-editor-body");
@@ -9170,7 +10816,6 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
         .visible(false)
         .css_classes(["toolport-feedback"])
         .build();
-    body.append(&feedback);
     let name = {
         let widget = gtk::Entry::builder()
             .placeholder_text(crate::i18n::tr("Setup name (optional)"))
@@ -9203,8 +10848,8 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
     body.append(&select_row);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
-    for (id, server_name) in &servers {
-        let check = gtk::CheckButton::with_label(server_name);
+    for ((id, _), label) in servers.iter().zip(share_check_labels(&servers)) {
+        let check = gtk::CheckButton::with_label(&label);
         check.set_active(true);
         list.append(&check);
         checks.push((id.clone(), check));
@@ -9244,18 +10889,59 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
         .propagate_natural_height(true)
         .build();
     body.append(&list_scroller);
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    actions.set_halign(gtk::Align::End);
     let copy_json = l10n::button("Copy JSON");
     copy_json.add_css_class("toolport-secondary-action");
     let save_file = l10n::button("Save to file…");
     save_file.add_css_class("toolport-secondary-action");
     let copy_link = l10n::button("Copy share link");
     copy_link.add_css_class("suggested-action");
-    actions.append(&copy_json);
-    actions.append(&save_file);
-    actions.append(&copy_link);
-    body.append(&actions);
+    // One right-aligned footer, as every dialog has: Done, the secondary
+    // exports, then the one primary. It and the result line above it stay
+    // pinned under the scroller; a result inside it pushed the buttons below
+    // the footer (D23).
+    let footer = dialog_footer(&[&done, &copy_json, &save_file, &copy_link]);
+    footer.set_widget_name("toolport-share-actions");
+    let reason = gtk::Label::builder()
+        .halign(gtk::Align::End)
+        .xalign(1.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["toolport-inline-reason"])
+        .build();
+    let action_area = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    action_area.set_margin_start(20);
+    action_area.set_margin_end(20);
+    action_area.set_margin_top(8);
+    action_area.append(&feedback);
+    action_area.append(&reason);
+    // With nothing checked there is nothing to share: say so on the buttons
+    // instead of failing after the click.
+    {
+        let buttons = [copy_json.clone(), save_file.clone(), copy_link.clone()];
+        let state = checks.clone();
+        let reason = reason.clone();
+        let update = std::rc::Rc::new(move || {
+            let any = state.iter().any(|(_, check)| check.is_active());
+            // The reason shows by the buttons, not only in a tooltip.
+            reason.set_visible(!any);
+            if !any {
+                l10n::bind_text(&reason, "Select at least one server to share.");
+            }
+            for button in &buttons {
+                button.set_sensitive(any);
+                button.set_tooltip_text(
+                    (!any)
+                        .then(|| crate::i18n::tr("Select at least one server to share."))
+                        .as_deref(),
+                );
+            }
+        });
+        for (_, check) in checks.iter() {
+            let update = update.clone();
+            check.connect_toggled(move |_| update());
+        }
+        update();
+    }
     let clamp = adw::Clamp::builder()
         .maximum_size(720)
         .tightening_threshold(520)
@@ -9267,7 +10953,8 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
         .child(&clamp)
         .build();
     root.append(&scroller);
-    root.append(&dialog_footer(&[&done]));
+    root.append(&action_area);
+    root.append(&footer);
     close_on_escape(&window);
     window.set_content(Some(&root));
 
@@ -9422,7 +11109,7 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
                 .accept_label(crate::i18n::tr("Export"))
                 .modal(true)
                 .build();
-            set_file_dialog_folder(&dialog);
+            set_setup_file_dialog(&dialog);
             let feedback = feedback.clone();
             dialog.save(
                 Some(&window_for_save),
@@ -9465,6 +11152,17 @@ fn share_setup_loaded(page: ServerPage, servers: Vec<(String, String)>) {
     let window_for_done = window.clone();
     done.connect_clicked(move |_| window_for_done.close());
     window.present();
+}
+
+/// A failed paste review says what to do first; the parser's detail follows
+/// for whoever needs it (D21).
+fn paste_import_failure(error: &str) -> String {
+    format!(
+        "{}\n\n{error}",
+        crate::i18n::tr(
+            "Couldn't read the pasted setup. Check that you copied all of it, then try again."
+        )
+    )
 }
 
 /// Import a setup from pasted JSON, through the same review dialog as files
@@ -9510,12 +11208,20 @@ fn open_paste_import(page: ServerPage) {
         .xalign(0.0)
         .wrap(true)
         .visible(false)
-        .css_classes(["toolport-feedback", "error"])
+        .css_classes(["toolport-inline-error"])
         .build();
-    body.append(&feedback);
     let editor = gtk::TextView::new();
     editor.set_monospace(true);
     editor.set_wrap_mode(gtk::WrapMode::WordChar);
+    // Tab moves on to the buttons; pasted JSON needs no typed tabs.
+    editor.set_accepts_tab(false);
+    editor.set_top_margin(8);
+    editor.set_bottom_margin(8);
+    editor.set_left_margin(8);
+    editor.set_right_margin(8);
+    l10n::bind_accessible_with(&editor, || {
+        (crate::i18n::tr("Paste a Toolport setup"), None)
+    });
     let editor_scroll = gtk::ScrolledWindow::builder()
         .min_content_height(220)
         .vexpand(true)
@@ -9523,10 +11229,43 @@ fn open_paste_import(page: ServerPage) {
         .build();
     editor_scroll.add_css_class("toolport-text-area");
     body.append(&editor_scroll);
+    // A failed review is an error on this field: it shows under it, is read
+    // with it, and goes once the text changes.
+    body.append(&feedback);
+    editor.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+        feedback.upcast_ref()
+    ])]);
+    {
+        let feedback = feedback.clone();
+        editor
+            .buffer()
+            .connect_changed(move |_| feedback.set_visible(false));
+    }
+    // Nothing to review until something is pasted; explain instead of letting
+    // the parser report an end-of-input error.
+    let explain_review = {
+        let review = review.clone();
+        move |buffer: &gtk::TextBuffer| {
+            let ready = !buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .trim()
+                .is_empty();
+            review.set_sensitive(ready);
+            review.set_tooltip_text(
+                (!ready)
+                    .then(|| crate::i18n::tr("Paste a setup to review it."))
+                    .as_deref(),
+            );
+        }
+    };
+    explain_review(&editor.buffer());
+    editor.buffer().connect_changed(explain_review);
     body.set_vexpand(true);
     root.append(&body);
     root.append(&dialog_footer(&[&cancel, &review]));
     window.set_content(Some(&root));
+    // Start in the paste field, not on Cancel.
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(&editor));
     let window_for_cancel = window.clone();
     cancel.connect_clicked(move |_| window_for_cancel.close());
     let window_for_review = window.clone();
@@ -9545,6 +11284,7 @@ fn open_paste_import(page: ServerPage) {
         let json_for_preview = json.clone();
         let page = page.clone();
         let window = window_for_review.clone();
+        let buffer = buffer.clone();
         let feedback = feedback.clone();
         let button = button.clone();
         gtk::glib::spawn_future_local(async move {
@@ -9552,7 +11292,12 @@ fn open_paste_import(page: ServerPage) {
                 crate::sharing_controller::preview_import(&json_for_preview)
             })
             .await;
-            button.set_sensitive(true);
+            button.set_sensitive(
+                !buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .trim()
+                    .is_empty(),
+            );
             match result {
                 Ok(Ok(preview)) => {
                     window.close();
@@ -9560,7 +11305,7 @@ fn open_paste_import(page: ServerPage) {
                 }
                 Ok(Err(error)) => {
                     feedback.set_visible(true);
-                    feedback.set_label(&error);
+                    feedback.set_label(&paste_import_failure(&error));
                 }
                 Err(_) => {
                     feedback.set_visible(true);
@@ -9582,6 +11327,7 @@ fn choose_setup_export(page: ServerPage) {
         .accept_label(crate::i18n::tr("Export"))
         .modal(true)
         .build();
+    set_setup_file_dialog(&dialog);
     dialog.save(Some(&parent), gtk::gio::Cancellable::NONE, move |result| {
         let Ok(file) = result else {
             return;
@@ -9626,6 +11372,24 @@ fn set_file_dialog_folder(dialog: &gtk::FileDialog) {
     }
 }
 
+/// Setup choosers start where exports land (Downloads, else Home) and list
+/// setup files first, with every file one choice away (D113).
+fn set_setup_file_dialog(dialog: &gtk::FileDialog) {
+    set_file_dialog_folder(dialog);
+    let setups = gtk::FileFilter::new();
+    setups.set_name(Some(&crate::i18n::tr("Toolport setup")));
+    setups.add_mime_type("application/json");
+    setups.add_suffix("json");
+    let everything = gtk::FileFilter::new();
+    everything.set_name(Some(&crate::i18n::tr("All files")));
+    everything.add_pattern("*");
+    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&setups);
+    filters.append(&everything);
+    dialog.set_filters(Some(&filters));
+    dialog.set_default_filter(Some(&setups));
+}
+
 fn choose_setup_import(page: ServerPage) {
     let Some(parent) = page.app.active_window() else {
         return;
@@ -9635,6 +11399,7 @@ fn choose_setup_import(page: ServerPage) {
         .accept_label(crate::i18n::tr("Review"))
         .modal(true)
         .build();
+    set_setup_file_dialog(&dialog);
     dialog.open(Some(&parent), gtk::gio::Cancellable::NONE, move |result| {
         let Ok(file) = result else {
             return;
@@ -9675,21 +11440,19 @@ fn show_setup_import_review(
     preview: Vec<crate::sharing_controller::SetupImportItem>,
     page: ServerPage,
 ) {
+    // Cancel in the review must not leave "Reading setup" or "Fetching shared
+    // setup" up (D111).
+    page.hide_feedback();
     let Some(parent) = page.app.active_window() else {
         return;
     };
-    let new_count = preview.iter().filter(|item| item.is_new).count();
     #[allow(deprecated)]
     let dialog = adw::MessageDialog::new(Some(&parent), Some(&crate::i18n::tr("Import this Toolport setup?")), Some(&crate::i18n::tr("Review every launch target below. Existing server names are skipped, and imported servers remain disabled until you enable them.")));
     l10n::bind_dialog_heading(&dialog, "Import this Toolport setup?");
     l10n::bind_dialog_body(&dialog, "Review every launch target below. Existing server names are skipped, and imported servers remain disabled until you enable them.");
     dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
     l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
-    dialog.add_response(
-        "import",
-        &crate::i18n::trf("Import {value0}", &[("value0", &format!("{}", new_count))]),
-    );
-    dialog.set_response_enabled("import", new_count > 0);
+    dialog.add_response("import", &crate::i18n::tr("Select a server"));
     dialog.set_close_response("cancel");
     dialog.set_default_response(Some("cancel"));
     dialog.set_response_appearance("import", adw::ResponseAppearance::Suggested);
@@ -9704,23 +11467,26 @@ fn show_setup_import_review(
             .sensitive(item.is_new)
             .build();
         title_row.append(&check);
-        title_row.append(
-            &gtk::Label::builder()
-                .label(if item.is_new {
-                    item.name.clone()
-                } else {
-                    crate::i18n::trf(
-                        "{value0} · already present",
-                        &[("value0", &item.name.to_string())],
-                    )
-                })
-                .halign(gtk::Align::Start)
-                .hexpand(true)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["heading"])
-                .build(),
-        );
+        let (name, is_new) = (item.name.clone(), item.is_new);
+        let title_text = move || {
+            if is_new {
+                name.clone()
+            } else {
+                crate::i18n::trf("{value0} · already present", &[("value0", &name)])
+            }
+        };
+        let title = gtk::Label::builder()
+            .label(title_text())
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["heading"])
+            .build();
+        // The checkbox is named by its server, not read as a bare "check box".
+        check.update_relation(&[gtk::accessible::Relation::LabelledBy(&[title.upcast_ref()])]);
+        l10n::bind_accessible_with(&check, move || (title_text(), None));
+        title_row.append(&title);
         row.append(&title_row);
         row.append(
             &gtk::Label::builder()
@@ -9758,14 +11524,46 @@ fn show_setup_import_review(
         }
         rows.append(&row);
     }
+    // Why Import is off when nothing here can be imported.
+    let reason = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["toolport-feedback"])
+        .build();
+    rows.prepend(&reason);
+    dialog.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+        reason.upcast_ref()
+    ])]);
+    // Grow with the list up to a tall cap, not a 180px slot for a long setup.
     let scroller = gtk::ScrolledWindow::builder()
         .child(&rows)
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
         .min_content_height(180)
-        .max_content_height(420)
+        .max_content_height(480)
         .build();
     dialog.set_extra_child(Some(&scroller));
     let selections = std::rc::Rc::new(selections);
+    // The count and Import follow every toggle (D138).
+    let update: std::rc::Rc<dyn Fn()> = {
+        let selections = std::rc::Rc::downgrade(&selections);
+        let dialog = dialog.downgrade();
+        let reason = reason.downgrade();
+        std::rc::Rc::new(move || {
+            if let (Some(dialog), Some(reason), Some(selections)) =
+                (dialog.upgrade(), reason.upgrade(), selections.upgrade())
+            {
+                update_setup_import_selection(&dialog, &selections, &reason);
+            }
+        })
+    };
+    for (_, check) in selections.iter() {
+        let update = update.clone();
+        check.connect_toggled(move |_| update());
+    }
+    update();
+    l10n::on_language_change(&dialog, move || update());
     dialog.connect_response(None, move |dialog, response| {
         if response == "import" {
             let selected: Vec<String> = selections
@@ -9796,6 +11594,40 @@ fn show_setup_import_review(
         dialog.close();
     });
     dialog.present();
+}
+
+/// The Import label and state for the checked servers, and the reason line
+/// when every server in the setup is already present.
+#[allow(deprecated)]
+fn update_setup_import_selection(
+    dialog: &adw::MessageDialog,
+    selections: &[(String, gtk::CheckButton)],
+    reason: &gtk::Label,
+) {
+    let count = selections
+        .iter()
+        .filter(|(_, check)| check.is_active())
+        .count();
+    let label = if selections.is_empty() {
+        crate::i18n::tr("Nothing new to import")
+    } else if count == 0 {
+        crate::i18n::tr("Select a server")
+    } else {
+        crate::i18n::trf(
+            if count == 1 {
+                crate::i18n::msg("Import {count} server")
+            } else {
+                crate::i18n::msg("Import {count} servers")
+            },
+            &[("count", &count.to_string())],
+        )
+    };
+    dialog.set_response_label("import", &label);
+    dialog.set_response_enabled("import", count > 0);
+    reason.set_label(&crate::i18n::tr(
+        "Every server in this setup is already present, so there is nothing to import.",
+    ));
+    reason.set_visible(selections.is_empty());
 }
 
 fn setup_import_target(item: &crate::sharing_controller::SetupImportItem) -> String {
@@ -9833,6 +11665,69 @@ fn setup_import_target(item: &crate::sharing_controller::SetupImportItem) -> Str
             .map(crate::registry::redact_url_userinfo)
             .unwrap_or_else(|| crate::i18n::tr("No launch target").to_string())
     )
+}
+
+/// Turn every server in the access set on or off, then say what happened.
+fn run_bulk_toggle(page: ServerPage, profile_id: String, enable: bool, bulk: BulkToggle) {
+    gtk::glib::spawn_future_local(async move {
+        let result = gtk::gio::spawn_blocking(move || {
+            crate::registry_controller::set_all_enabled(&profile_id, enable)
+        })
+        .await;
+        match result {
+            Ok(Ok(registry)) => {
+                page.render(state::RegistryState::Ready(
+                    state::RegistrySnapshot::from_registry(registry),
+                ));
+                page.show_confirmation(&bulk.done_message(enable));
+            }
+            Ok(Err(error)) => page.restore_after_error(&crate::i18n::trf(
+                "Server update failed: {value0}",
+                &[("value0", &error.to_string())],
+            )),
+            Err(_) => {
+                page.restore_after_error(&crate::i18n::tr("Server update stopped unexpectedly"))
+            }
+        }
+    });
+}
+
+/// Turning off more than a few servers at once asks first: every client loses
+/// its tools until they are turned back on.
+fn confirm_disable_all(page: ServerPage, profile_id: String, bulk: BulkToggle) {
+    let Some(parent) = page.app.active_window() else {
+        return;
+    };
+    let count = bulk.enabled.to_string();
+    #[allow(deprecated)]
+    let dialog = adw::MessageDialog::new(
+        Some(&parent),
+        Some(&crate::i18n::tr("Disable all servers?")),
+        Some(&crate::i18n::trf(
+            "This turns off all {value1} servers for every client. Clients will lose their tools until you re-enable them.",
+            &[("value1", &count)],
+        )),
+    );
+    l10n::bind_dialog_heading(&dialog, "Disable all servers?");
+    l10n::bind_formatted_dialog_body(
+        &dialog,
+        "This turns off all {value1} servers for every client. Clients will lose their tools until you re-enable them.",
+        &[("value1", &count)],
+    );
+    dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
+    l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
+    dialog.add_response("disable", &crate::i18n::tr("Disable all"));
+    l10n::bind_dialog_response(&dialog, "disable", "Disable all");
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_response_appearance("disable", adw::ResponseAppearance::Destructive);
+    dialog.connect_response(None, move |dialog, response| {
+        dialog.close();
+        if response == "disable" {
+            run_bulk_toggle(page.clone(), profile_id.clone(), false, bulk);
+        }
+    });
+    dialog.present();
 }
 
 fn run_profile_mutation(
@@ -9932,7 +11827,7 @@ fn summary_item(value: &str, label: &'static str) -> (gtk::Box, gtk::Label) {
     let value = gtk::Label::builder()
         .label(value)
         .halign(gtk::Align::Start)
-        .css_classes(["title-3"])
+        .css_classes(["title-3", "toolport-summary-value"])
         .build();
     item.append(&value);
     item.append(&{
@@ -10195,64 +12090,188 @@ fn probe_tooltip(probe: &crate::server_runtime::ProbeResult) -> Option<String> {
 }
 
 /// The one-line posture summary above the server list.
-fn posture_line(tally: health::Tally, total: usize) -> String {
-    let health::Tally {
-        ready,
-        auth,
-        errors,
-        locked,
-        pending,
-    } = tally;
-    if pending > 0 {
-        return crate::i18n::trf(
-            if total == 1 {
-                crate::i18n::msg("Checking {value0} of {value1} enabled server…")
+/// One enabled server as the Servers summary sees it.
+struct PostureServer<'a> {
+    name: &'a str,
+    result: Option<&'a crate::server_runtime::ProbeResult>,
+    checking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PostureCopy {
+    tone: StatusTone,
+    icon: &'static str,
+    title: String,
+    detail: String,
+}
+
+/// The Servers summary card, as React words it: `ServerNextAction` (App.tsx)
+/// when an enabled server needs attention, else `ServerPosture`
+/// (`serverPostureCopy` in serverPosture.ts). Keep the two in step.
+fn server_posture_copy(enabled: &[PostureServer], disabled: usize) -> PostureCopy {
+    use crate::i18n::{tr, trf};
+    let attention = enabled
+        .iter()
+        .filter(|server| server.result.is_some_and(|result| !result.ok))
+        .collect::<Vec<_>>();
+    let auth = attention
+        .iter()
+        .filter(|server| server.result.is_some_and(|result| result.auth_required))
+        .collect::<Vec<_>>();
+    let locked = attention
+        .iter()
+        .filter(|server| {
+            server
+                .result
+                .is_some_and(|result| !result.auth_required && result.keyring_locked)
+        })
+        .count();
+    let errors = attention
+        .iter()
+        .filter(|server| {
+            server
+                .result
+                .is_some_and(|result| !result.auth_required && !result.keyring_locked)
+        })
+        .collect::<Vec<_>>();
+    let count = |n: usize| format!("{n}");
+    let copy = |tone, icon, title: String, detail: String| PostureCopy {
+        tone,
+        icon,
+        title,
+        detail,
+    };
+    const KEY: &str = "dialog-password-symbolic";
+    const ALERT: &str = "dialog-warning-symbolic";
+    if !attention.is_empty() {
+        if locked > 0 && auth.is_empty() && errors.is_empty() {
+            return copy(
+                StatusTone::Warning,
+                KEY,
+                tr("Keyring locked"),
+                tr("Unlock your keyring, then choose Retry."),
+            );
+        }
+        if locked > 0 {
+            let mut parts = Vec::new();
+            if auth.len() == 1 {
+                parts.push(trf("{value0} needs sign-in", &[("value0", &count(1))]));
+            } else if auth.len() > 1 {
+                parts.push(trf(
+                    "{value0} need sign-in",
+                    &[("value0", &count(auth.len()))],
+                ));
+            }
+            if !errors.is_empty() {
+                parts.push(trf("{value0} failing", &[("value0", &count(errors.len()))]));
+            }
+            parts.push(trf(
+                "{value0} waiting for the keyring",
+                &[("value0", &count(locked))],
+            ));
+            return copy(
+                if errors.is_empty() {
+                    StatusTone::Warning
+                } else {
+                    StatusTone::Danger
+                },
+                ALERT,
+                trf(
+                    "{value1} servers need a quick check",
+                    &[("value1", &count(auth.len() + errors.len() + locked))],
+                ),
+                parts.join(" · "),
+            );
+        }
+        let title = match (auth.len(), errors.len()) {
+            (1, 0) => trf("Sign in to {value1}", &[("value1", auth[0].name)]),
+            (n, 0) => trf("Sign in to {value1} servers", &[("value1", &count(n))]),
+            (0, 1) => trf("{value1} couldn't start", &[("value1", errors[0].name)]),
+            (0, n) => trf("{value1} servers couldn't start", &[("value1", &count(n))]),
+            (a, e) => trf(
+                "{value1} servers need a quick check",
+                &[("value1", &count(a + e))],
+            ),
+        };
+        let detail = match (auth.len(), errors.len()) {
+            (_, 0) => tr("Use the actions below to finish setup. Everything else stays available."),
+            (0, _) => tr("Open the affected rows below for the error and recovery details."),
+            (a, e) => trf(
+                "{value1} need sign-in; {value2} couldn't start. The other servers stay available.",
+                &[("value1", &count(a)), ("value2", &count(e))],
+            ),
+        };
+        return copy(
+            if auth.is_empty() {
+                StatusTone::Danger
             } else {
-                crate::i18n::msg("Checking {value0} of {value1} enabled servers…")
+                StatusTone::Warning
             },
-            &[
-                ("value0", &format!("{}", pending)),
-                ("value1", &format!("{}", total)),
-            ],
+            if errors.is_empty() { KEY } else { ALERT },
+            title,
+            detail,
         );
     }
-    if auth == 0 && errors == 0 && locked == 0 {
-        return crate::i18n::trf(
-            if total == 1 {
-                crate::i18n::msg("All {value0} enabled server is ready.")
-            } else {
-                crate::i18n::msg("All {value0} enabled servers are ready.")
-            },
-            &[("value0", &format!("{}", total))],
-        );
+    let total = enabled.len();
+    let checked = enabled
+        .iter()
+        .filter(|server| server.result.is_some())
+        .count();
+    let connected = enabled
+        .iter()
+        .filter(|server| server.result.is_some_and(|result| result.ok))
+        .count();
+    let probing = enabled.iter().any(|server| server.checking);
+    let healthy = total > 0 && checked == total && !probing;
+    let title = if total == 0 {
+        tr("No servers enabled")
+    } else if probing {
+        tr("Checking server reachability")
+    } else if checked < total {
+        tr("Reachability check incomplete")
+    } else if connected == 1 {
+        trf(
+            "{connected} enabled server reachable",
+            &[("connected", &count(connected))],
+        )
+    } else {
+        trf(
+            "{connected} enabled servers reachable",
+            &[("connected", &count(connected))],
+        )
+    };
+    let detail = if total == 0 {
+        if disabled == 1 {
+            trf(
+                "{disabled} server turned off.",
+                &[("disabled", &count(disabled))],
+            )
+        } else {
+            trf(
+                "{disabled} servers turned off.",
+                &[("disabled", &count(disabled))],
+            )
+        }
+    } else if probing {
+        trf(
+            "{checked} of {enabled} checked so far.",
+            &[("checked", &count(checked)), ("enabled", &count(total))],
+        )
+    } else if checked < total {
+        trf(
+            "{checked} of {enabled} checked. Refresh to try again.",
+            &[("checked", &count(checked)), ("enabled", &count(total))],
+        )
+    } else if disabled > 0 {
+        trf("{disabled} turned off.", &[("disabled", &count(disabled))])
+    } else {
+        tr("Every enabled server is ready.")
+    };
+    if healthy {
+        copy(StatusTone::Success, "object-select-symbolic", title, detail)
+    } else {
+        copy(StatusTone::Info, "view-refresh-symbolic", title, detail)
     }
-    let mut parts = vec![crate::i18n::trf(
-        "{value0} ready",
-        &[("value0", &format!("{}", ready))],
-    )];
-    if auth > 0 {
-        parts.push(crate::i18n::trf(
-            if auth == 1 {
-                crate::i18n::msg("{value0} needs sign-in")
-            } else {
-                crate::i18n::msg("{value0} need sign-in")
-            },
-            &[("value0", &format!("{}", auth))],
-        ));
-    }
-    if errors > 0 {
-        parts.push(crate::i18n::trf(
-            "{value0} failing",
-            &[("value0", &format!("{}", errors))],
-        ));
-    }
-    if locked > 0 {
-        parts.push(crate::i18n::trf(
-            "{value0} waiting for the keyring",
-            &[("value0", &format!("{}", locked))],
-        ));
-    }
-    parts.join(" · ")
 }
 
 fn server_groups(
@@ -10751,6 +12770,19 @@ l10n::bind_dialog_response(&dialog, "enable", "Enable");
         trailing.append(&toggle);
     }
     let actions = server_actions(server, page, true);
+    // Text items, as React's row menu and the header menu; the details page's
+    // action buttons keep their icons.
+    let mut item = actions.first_child();
+    while let Some(button) = item {
+        if let Some(icon) = button
+            .first_child()
+            .and_then(|row| row.first_child())
+            .filter(|icon| icon.is::<gtk::Image>())
+        {
+            icon.set_visible(false);
+        }
+        item = button.next_sibling();
+    }
     let popover = gtk::Popover::new();
     popover.add_css_class("toolport-action-menu");
     popover.add_css_class("toolport-menu");
@@ -10790,7 +12822,7 @@ l10n::bind_dialog_response(&dialog, "enable", "Enable");
         scroll.set_max_content_height((room - 32).max(64));
     });
     let menu = gtk::MenuButton::builder()
-        .icon_name("view-more-symbolic")
+        .icon_name("view-more-horizontal-symbolic")
         .tooltip_text(crate::i18n::trf(
             "Actions for {value0}",
             &[("value0", &server.name.to_string())],
@@ -10842,9 +12874,18 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
         crate::i18n::msg("Test connection"),
         "network-transmit-receive-symbolic",
     );
+    // A team server awaiting review starts nothing until the user consents.
+    test.set_sensitive(!server.requires_review);
     let server_for_test = server.clone();
     let page_for_test = page.clone();
     test.connect_clicked(move |button| {
+        // From the row menu, the menu closes as it does for every other item.
+        if let Some(menu) = button
+            .ancestor(gtk::Popover::static_type())
+            .and_downcast::<gtk::Popover>()
+        {
+            menu.popdown();
+        }
         test_server_connection(&server_for_test, button, page_for_test.clone());
     });
     actions.append(&test);
@@ -10860,11 +12901,11 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
         actions.append(&tools);
     }
 
+    // An admin manages a team server centrally: a member can sign it in and
+    // use it, but not edit, duplicate or remove it. The controller refuses too.
+    let editable = server_is_editable(server);
     let edit = action_menu_button(crate::i18n::msg("Edit"), "document-edit-symbolic");
-    edit.set_sensitive(matches!(
-        server.transport_id.as_str(),
-        "stdio" | "http" | "sse"
-    ));
+    edit.set_sensitive(editable);
     let server_for_edit = server.clone();
     let page_for_edit = page.clone();
     edit.connect_clicked(move |_| {
@@ -10885,10 +12926,7 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
         &duplicate,
         "Add another account: a new entry with the same connection, named separately",
     );
-    duplicate.set_sensitive(matches!(
-        server.transport_id.as_str(),
-        "stdio" | "http" | "sse"
-    ));
+    duplicate.set_sensitive(editable);
     let server_for_duplicate = server.clone();
     let page_for_duplicate = page.clone();
     duplicate.connect_clicked(move |_| {
@@ -10923,13 +12961,33 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
 
     let remove = action_menu_button(crate::i18n::msg("Remove"), "user-trash-symbolic");
     remove.add_css_class("toolport-destructive");
+    remove.set_sensitive(!server.team_managed);
     let server_id = server.id.clone();
     let server_name = server.name.clone();
     remove.connect_clicked(move |_| {
         confirm_remove_server(&server_id, &server_name, page.clone());
     });
     actions.append(&remove);
+    if server.team_managed {
+        // Why three of the entries above are off.
+        let managed = l10n::label(crate::registry_controller::TEAM_MANAGED);
+        managed.set_xalign(0.0);
+        managed.set_wrap(true);
+        managed.set_max_width_chars(28);
+        managed.set_margin_top(4);
+        managed.set_margin_start(6);
+        managed.set_margin_end(6);
+        managed.add_css_class("toolport-muted");
+        managed.add_css_class("caption");
+        actions.append(&managed);
+    }
     actions
+}
+
+/// Whether Edit and Duplicate apply to this server: a transport the editor
+/// knows, and not a server the team manages.
+fn server_is_editable(server: &state::ServerView) -> bool {
+    !server.team_managed && matches!(server.transport_id.as_str(), "stdio" | "http" | "sse")
 }
 
 /// The one-line explanation of a live auth probe, shown above the credential
@@ -10976,6 +13034,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         .default_height(440)
         .build();
     editor.add_css_class("toolport-editor");
+    let form = CredentialForm::new(&editor);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
@@ -10986,14 +13045,16 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
     content.add_css_class("toolport-editor-body");
     content.append(&editor_intro("system-lock-screen-symbolic", crate::i18n::msg("Remote authentication"), crate::i18n::msg("Use browser sign-in when supported, or paste a token supplied by your provider. Toolport stores credentials in the system keychain.")));
+    // Token and sign-in results show under the token actions, client results
+    // under theirs, so each message sits by the button that caused it.
     let feedback = gtk::Label::builder()
         .halign(gtk::Align::Fill)
         .xalign(0.0)
         .wrap(true)
         .css_classes(["toolport-feedback"])
         .build();
+    feedback.set_widget_name("auth-token-status");
     l10n::bind_text(&feedback, "Checking the system keychain…");
-    content.append(&feedback);
 
     // What the server actually wants, probed live so the user does not have to
     // guess between a token paste and a browser sign-in.
@@ -11034,17 +13095,20 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         l10n::bind_placeholder(&widget, "Paste a new token");
         widget
     };
+    token.set_widget_name("auth-token");
     token_section.append(&token);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     let sign_in = l10n::button("Sign in with browser");
+    sign_in.set_widget_name("auth-sign-in");
     sign_in.add_css_class("toolport-secondary-action");
     let cancel_sign_in = l10n::button("Cancel sign-in");
     cancel_sign_in.set_visible(false);
     let remove = l10n::button("Remove token");
+    remove.set_widget_name("auth-remove-token");
     remove.add_css_class("toolport-destructive");
-    remove.set_sensitive(false);
     let save = l10n::button("Store token");
+    save.set_widget_name("auth-store-token");
     save.add_css_class("suggested-action");
     let browser_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     browser_actions.set_halign(gtk::Align::Start);
@@ -11054,6 +13118,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
     actions.append(&remove);
     actions.append(&save);
     token_section.append(&actions);
+    token_section.append(&feedback);
     content.append(&token_section);
 
     let client_section = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -11074,6 +13139,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         l10n::bind_placeholder(&widget, "OAuth client id");
         widget
     };
+    client_id.set_widget_name("auth-client-id");
     let client_secret = {
         let widget = gtk::PasswordEntry::builder()
             .placeholder_text(if server.client_credentials.is_some() {
@@ -11094,6 +13160,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         );
         widget
     };
+    client_secret.set_widget_name("auth-client-secret");
     let methods = gtk::StringList::new(&["client_secret_basic", "client_secret_post"]);
     let method = gtk::DropDown::new(Some(methods), None::<gtk::Expression>);
     quiet_tooltips::guard_dropdown(&method);
@@ -11134,63 +13201,70 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         .visible(false)
         .css_classes(["toolport-muted", "caption"])
         .build();
+    secret_status.set_widget_name("auth-secret-status");
     client_section.append(&secret_status);
     let secret_retry = l10n::button("Retry the secret check");
+    secret_retry.set_widget_name("auth-secret-retry");
     secret_retry.add_css_class("flat");
     secret_retry.set_halign(gtk::Align::Start);
     secret_retry.set_visible(false);
     client_section.append(&secret_retry);
+    // What the keychain holds, kept apart from the typed fields: None is unknown.
+    let token_present = std::rc::Rc::new(std::cell::Cell::new(None::<bool>));
+    let secret_present = std::rc::Rc::new(std::cell::Cell::new(None::<bool>));
+    let client_configured =
+        std::rc::Rc::new(std::cell::Cell::new(server.client_credentials.is_some()));
+    // Each secret check and client write retires the checks before it, so a
+    // late answer never overwrites a newer one.
+    let secret_epoch = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let show_secret: std::rc::Rc<dyn Fn(Option<bool>)> = {
+        let secret_status = secret_status.clone();
+        let secret_retry = secret_retry.clone();
+        let client_secret = client_secret.clone();
+        let secret_present = secret_present.clone();
+        let form = form.clone();
+        std::rc::Rc::new(move |present| {
+            secret_present.set(present);
+            secret_status.set_visible(true);
+            let (caption, placeholder) = match present {
+                Some(true) => ("A client secret is stored in the keychain. It cannot be shown again; leave the field blank to keep it.", "Leave blank to keep the stored secret"),
+                Some(false) => ("No client secret is stored yet.", "OAuth client secret"),
+                None => ("Couldn't check the stored secret. Unknown is not the same as absent.", "OAuth client secret"),
+            };
+            l10n::bind_text(&secret_status, caption);
+            l10n::bind_placeholder(client_secret.upcast_ref::<gtk::Widget>(), placeholder);
+            secret_retry.set_visible(present.is_none());
+            form.refresh();
+        })
+    };
+    let check: std::rc::Rc<dyn Fn()> = {
+        let server_id = server.id.clone();
+        let show_secret = show_secret.clone();
+        let secret_epoch = secret_epoch.clone();
+        std::rc::Rc::new(move || {
+            let server_id = server_id.clone();
+            let show_secret = show_secret.clone();
+            let secret_epoch = secret_epoch.clone();
+            let ticket = secret_epoch.get().wrapping_add(1);
+            secret_epoch.set(ticket);
+            gtk::glib::spawn_future_local(async move {
+                let result = gtk::gio::spawn_blocking(move || {
+                    crate::registry_controller::has_client_secret(&server_id)
+                })
+                .await;
+                if secret_epoch.get() == ticket {
+                    show_secret(match result {
+                        Ok(Ok(present)) => Some(present),
+                        _ => None,
+                    });
+                }
+            });
+        })
+    };
+    check();
     {
-        let check = {
-            let server_id = server.id.clone();
-            let secret_status = secret_status.clone();
-            let secret_retry = secret_retry.clone();
-            let client_secret = client_secret.clone();
-            std::rc::Rc::new(move || {
-                let server_id = server_id.clone();
-                let secret_status = secret_status.clone();
-                let secret_retry = secret_retry.clone();
-                let client_secret = client_secret.clone();
-                gtk::glib::spawn_future_local(async move {
-                    let result = gtk::gio::spawn_blocking(move || {
-                        crate::registry_controller::has_client_secret(&server_id)
-                    })
-                    .await;
-                    secret_status.set_visible(true);
-                    match result {
-                        Ok(Ok(true)) => {
-                            l10n::bind_text(
-                                &secret_status,
-                                "A client secret is stored in the keychain. It cannot be shown again; leave the field blank to keep it.",
-                            );
-                            secret_retry.set_visible(false);
-                            l10n::bind_placeholder(
-                                client_secret.upcast_ref::<gtk::Widget>(),
-                                "Leave blank to keep the stored secret",
-                            );
-                        }
-                        Ok(Ok(false)) => {
-                            l10n::bind_text(&secret_status, "No client secret is stored yet.");
-                            secret_retry.set_visible(false);
-                            l10n::bind_placeholder(
-                                client_secret.upcast_ref::<gtk::Widget>(),
-                                "OAuth client secret",
-                            );
-                        }
-                        _ => {
-                            l10n::bind_text(
-                                &secret_status,
-                                "Couldn't check the stored secret. Unknown is not the same as absent.",
-                            );
-                            secret_retry.set_visible(true);
-                        }
-                    }
-                });
-            })
-        };
-        check();
-        let check_for_retry = check.clone();
-        secret_retry.connect_clicked(move |_| check_for_retry());
+        let check = check.clone();
+        secret_retry.connect_clicked(move |_| check());
     }
     client_section.append(&editor_field(
         crate::i18n::msg("Token endpoint auth method"),
@@ -11200,14 +13274,89 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
     let client_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     client_actions.set_halign(gtk::Align::End);
     let remove_client = l10n::button("Remove client credentials");
+    remove_client.set_widget_name("auth-remove-client");
     remove_client.add_css_class("toolport-destructive");
-    remove_client.set_sensitive(server.client_credentials.is_some());
     let save_client = l10n::button("Save client credentials");
+    save_client.set_widget_name("auth-save-client");
     save_client.add_css_class("suggested-action");
     client_actions.append(&remove_client);
     client_actions.append(&save_client);
     client_section.append(&client_actions);
+    let client_feedback = gtk::Label::builder()
+        .halign(gtk::Align::Fill)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["toolport-feedback"])
+        .build();
+    client_feedback.set_widget_name("auth-client-status");
+    client_section.append(&client_feedback);
     content.append(&client_section);
+
+    // Every action waits for the one in flight, browser sign-in included.
+    form.watch(&sign_in, || Ok(()));
+    {
+        let token = token.downgrade();
+        form.watch(&save, move || {
+            token
+                .upgrade()
+                .is_some_and(|token| !token.text().is_empty())
+                .then_some(())
+                .ok_or(Some(crate::i18n::msg("Paste a token before storing it.")))
+        });
+    }
+    // As in React, Remove shows only when there is something to remove (unknown
+    // is not absent, so it shows then and the backend decides), and Save client
+    // credentials says what is missing when pressed, so no reason lives only in a
+    // tooltip a keyboard cannot reach.
+    form.watch(&remove, || Ok(()));
+    {
+        let (present, remove) = (token_present.clone(), remove.downgrade());
+        form.also(move || {
+            if let Some(remove) = remove.upgrade() {
+                remove.set_visible(present.get() != Some(false));
+            }
+        });
+    }
+    form.watch(&save_client, || Ok(()));
+    form.watch(&remove_client, || Ok(()));
+    // A check started during a write could read the store before the write lands
+    // and overwrite the caption the write sets, so Retry waits for the write too.
+    form.watch(&secret_retry, || Ok(()));
+    {
+        let configured = client_configured.clone();
+        let secret_present = secret_present.clone();
+        let remove_client = remove_client.downgrade();
+        form.also(move || {
+            if let Some(remove_client) = remove_client.upgrade() {
+                // Unknown is not absent: a removal that failed halfway can leave a
+                // secret without settings, so Remove stays until none is stored.
+                remove_client.set_visible(configured.get() || secret_present.get() != Some(false));
+            }
+        });
+    }
+    // Enter in the token field stores it, as in React.
+    press_on_enter(&token, &save);
+    for field in [
+        token.clone().upcast::<gtk::Editable>(),
+        client_id.clone().upcast(),
+        client_secret.clone().upcast(),
+    ] {
+        let form = form.clone();
+        field.connect_changed(move |_| form.refresh());
+    }
+    // Editing a client field retires the error it caused, as in the Credentials dialog.
+    for field in [
+        client_id.clone().upcast::<gtk::Editable>(),
+        client_secret.clone().upcast(),
+    ] {
+        let status = client_feedback.downgrade();
+        field.connect_changed(move |_| {
+            if let Some(status) = status.upgrade().filter(|s| s.has_css_class("error")) {
+                status.set_visible(false);
+            }
+        });
+    }
 
     let clamp = adw::Clamp::builder()
         .maximum_size(680)
@@ -11244,12 +13393,14 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
     let status_epoch = auth_epoch.clone();
     let server_id = server.id.clone();
     let feedback_for_status = feedback.clone();
-    let remove_for_status = remove.clone();
+    let present_for_status = token_present.clone();
+    let form_for_status = form.clone();
     gtk::glib::spawn_future_local(async move {
         let result = gtk::gio::spawn_blocking(move || {
             crate::registry_controller::has_auth_token(&server_id)
         })
         .await;
+        // A sign-in or token write since opening knows better.
         if status_epoch.get() != 0 {
             return;
         }
@@ -11265,7 +13416,8 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
                 );
                 feedback_for_status.remove_css_class("error");
                 feedback_for_status.add_css_class("success");
-                remove_for_status.set_sensitive(has_token);
+                present_for_status.set(Some(has_token));
+                form_for_status.refresh();
             }
             Ok(Err(error)) => {
                 l10n::bind_formatted_label(
@@ -11274,6 +13426,8 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
                     &[("value0", &error.to_string())],
                 );
                 feedback_for_status.add_css_class("error");
+                present_for_status.set(None);
+                form_for_status.refresh();
             }
             Err(_) => {
                 l10n::bind_text(
@@ -11285,126 +13439,238 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         }
     });
 
-    let server_id = server.id.clone();
-    let server_name = server.name.clone();
-    let page_for_client = page.clone();
-    let feedback_for_client = feedback.clone();
-    let remove_for_client = remove_client.clone();
-    save_client.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        let server_id = server_id.clone();
-        let server_name = server_name.clone();
-        let client_id = client_id.text().to_string();
-        let secret = client_secret.text().to_string();
-        let method = if method.selected() == 1 {
-            "client_secret_post"
-        } else {
-            "client_secret_basic"
-        }
-        .to_string();
-        let scope = scope.text().to_string();
-        let page = page_for_client.clone();
-        let feedback = feedback_for_client.clone();
-        let remove = remove_for_client.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::set_client_credentials(
-                    &server_id,
-                    &client_id,
-                    Some(secret),
-                    Some(&method),
-                    Some(&scope),
-                )
-            })
-            .await;
-            button.set_sensitive(true);
-            match result {
-                Ok(Ok(registry)) => {
-                    page.render(state::RegistryState::Ready(
-                        state::RegistrySnapshot::from_registry(registry),
-                    ));
-                    l10n::bind_formatted_label(
-                        &feedback,
-                        "Client credentials for {value0} are configured.",
-                        &[("value0", &server_name.to_string())],
-                    );
-                    feedback.remove_css_class("error");
-                    feedback.add_css_class("success");
-                    remove.set_sensitive(true);
-                }
-                Ok(Err(error)) => {
-                    l10n::bind_formatted_label(
-                        &feedback,
-                        "Could not save client credentials: {value0}",
-                        &[("value0", &error.to_string())],
-                    );
-                    feedback.add_css_class("error");
-                }
-                Err(_) => {
-                    l10n::bind_text(
-                        &feedback,
-                        "The client-credentials update stopped unexpectedly.",
-                    );
-                    feedback.add_css_class("error");
-                }
+    {
+        let (server_id, server_name) = (server.id.clone(), server.name.clone());
+        let (page, feedback, form, editor) = (
+            page.clone(),
+            client_feedback.clone(),
+            form.clone(),
+            editor.clone(),
+        );
+        let (client_id, client_secret, method, scope) = (
+            client_id.clone(),
+            client_secret.clone(),
+            method.clone(),
+            scope.clone(),
+        );
+        let (configured, show_secret, secret_epoch, secret_present) = (
+            client_configured.clone(),
+            show_secret.clone(),
+            secret_epoch.clone(),
+            secret_present.clone(),
+        );
+        save_client.connect_clicked(move |button| {
+            if !button.is_sensitive() {
+                return;
             }
+            // As in React, the reason shows by the button and focus stays put.
+            let missing = if client_id.text().trim().is_empty() {
+                Some("Enter the client id issued by your authorization server.")
+            } else if secret_present.get() == Some(false) && client_secret.text().trim().is_empty()
+            {
+                // A blank secret keeps a stored one; unknown lets the backend decide.
+                Some("Enter the client secret issued by your authorization server.")
+            } else {
+                None
+            };
+            if let Some(reason) = missing {
+                l10n::bind_text(&feedback, reason);
+                credential_feedback(&feedback, true);
+                return;
+            }
+            let server_id = server_id.clone();
+            let id = client_id.text().trim().to_string();
+            let secret = client_secret.text().to_string();
+            let submitted = secret.clone();
+            let chosen_method = if method.selected() == 1 {
+                "client_secret_post"
+            } else {
+                "client_secret_basic"
+            };
+            let chosen_scope = scope.text().trim().to_string();
+            let page = page.clone();
+            let (server_name, feedback, client_secret) =
+                (server_name.clone(), feedback.clone(), client_secret.clone());
+            let (configured, show_secret) = (configured.clone(), show_secret.clone());
+            let button_for_focus = button.clone();
+            // Retire a secret check still in flight.
+            secret_epoch.set(secret_epoch.get().wrapping_add(1));
+            let render = page.clone();
+            auth_write(
+                &form,
+                &editor,
+                &page,
+                button,
+                "The client-credentials update stopped unexpectedly.",
+                Some(crate::i18n::trf(
+                    "Client credentials for {value0} are configured.",
+                    &[("value0", &server_name)],
+                )),
+                move || {
+                    crate::registry_controller::set_client_credentials(
+                        &server_id,
+                        &id,
+                        Some(secret),
+                        Some(chosen_method),
+                        Some(&chosen_scope),
+                    )
+                },
+                move |result: &Result<crate::registry::Registry, String>| {
+                    if let Ok(registry) = result {
+                        render.render(state::RegistryState::Ready(
+                            state::RegistrySnapshot::from_registry(registry.clone()),
+                        ))
+                    }
+                },
+                move |result| match result {
+                    Ok(_) => {
+                        feedback.set_label(&crate::i18n::trf(
+                            "Client credentials for {value0} are configured.",
+                            &[("value0", &server_name)],
+                        ));
+                        credential_feedback(&feedback, false);
+                        configured.set(true);
+                        if client_secret.text() == submitted {
+                            client_secret.set_text("");
+                        }
+                        // A successful write is an authoritative "secret stored".
+                        show_secret(Some(true));
+                        client_secret.upcast()
+                    }
+                    Err(error) => {
+                        feedback.set_label(&crate::i18n::trf(
+                            "Could not save client credentials: {value0}",
+                            &[("value0", &error)],
+                        ));
+                        // A refused save leaves the stored secret as it was, so the
+                        // caption still holds. Reading again would ask to unlock twice.
+                        credential_feedback(&feedback, true);
+                        button_for_focus.upcast()
+                    }
+                },
+            );
         });
-    });
+    }
 
-    let server_id = server.id.clone();
-    let server_name = server.name.clone();
-    let page_for_client_remove = page.clone();
-    let feedback_for_client_remove = feedback.clone();
-    remove_client.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        let server_id = server_id.clone();
-        let server_name = server_name.clone();
-        let page = page_for_client_remove.clone();
-        let feedback = feedback_for_client_remove.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::clear_client_credentials(&server_id)
-            })
-            .await;
-            match result {
-                Ok(Ok(registry)) => {
-                    page.render(state::RegistryState::Ready(
-                        state::RegistrySnapshot::from_registry(registry),
-                    ));
-                    l10n::bind_formatted_label(
-                        &feedback,
-                        "Removed client credentials for {value0}.",
-                        &[("value0", &server_name.to_string())],
+    {
+        let (server_id, server_name) = (server.id.clone(), server.name.clone());
+        let (page, feedback, form, editor) = (
+            page.clone(),
+            client_feedback.clone(),
+            form.clone(),
+            editor.clone(),
+        );
+        let (client_id, client_secret, method, scope) = (
+            client_id.clone(),
+            client_secret.clone(),
+            method.clone(),
+            scope.clone(),
+        );
+        let (configured, show_secret, secret_epoch) = (
+            client_configured.clone(),
+            show_secret.clone(),
+            secret_epoch.clone(),
+        );
+        remove_client.connect_clicked(move |button| {
+            let (server_id, server_name, page, feedback, form, editor_for_write) = (
+                server_id.clone(),
+                server_name.clone(),
+                page.clone(),
+                feedback.clone(),
+                form.clone(),
+                editor.clone(),
+            );
+            let (client_id, client_secret, method, scope) = (
+                client_id.clone(),
+                client_secret.clone(),
+                method.clone(),
+                scope.clone(),
+            );
+            let (configured, show_secret, secret_epoch) = (
+                configured.clone(),
+                show_secret.clone(),
+                secret_epoch.clone(),
+            );
+            let opener = button.clone();
+            confirm_credential_removal(
+                &editor,
+                button,
+                "Remove client credentials?",
+                &[],
+                "The client secret is deleted from your keychain and cannot be shown again. You'll need to get a new one from your authorization server to reconnect this way.",
+                move || {
+                    if !opener.is_sensitive() {
+                        return;
+                    }
+                    secret_epoch.set(secret_epoch.get().wrapping_add(1));
+                    let server_id = server_id.clone();
+                    let page = page.clone();
+                    let (server_name, feedback, opener_for_focus) =
+                        (server_name.clone(), feedback.clone(), opener.clone());
+                    let (client_id, client_secret, method, scope) = (
+                        client_id.clone(),
+                        client_secret.clone(),
+                        method.clone(),
+                        scope.clone(),
                     );
-                    feedback.remove_css_class("error");
-                    feedback.add_css_class("success");
-                    button.set_sensitive(false);
-                }
-                Ok(Err(error)) => {
-                    button.set_sensitive(true);
-                    l10n::bind_formatted_label(
-                        &feedback,
-                        "Could not remove client credentials: {value0}",
-                        &[("value0", &error.to_string())],
-                    );
-                    feedback.add_css_class("error");
-                }
-                Err(_) => {
-                    button.set_sensitive(true);
-                    l10n::bind_text(
-                        &feedback,
+                    let (configured, show_secret) = (configured.clone(), show_secret.clone());
+                    auth_write(
+                        &form,
+                        &editor_for_write,
+                        &page,
+                        &opener,
                         "The client-credentials removal stopped unexpectedly.",
+                        Some(crate::i18n::trf(
+                            "Removed client credentials for {value0}.",
+                            &[("value0", &server_name)],
+                        )),
+                        move || crate::registry_controller::clear_client_credentials(&server_id),
+                        {
+                            let page = page.clone();
+                            move |result: &Result<crate::registry::Registry, String>| {
+                                if let Ok(registry) = result {
+                                    page.render(state::RegistryState::Ready(
+                                        state::RegistrySnapshot::from_registry(registry.clone()),
+                                    ))
+                                }
+                            }
+                        },
+                        move |result| match result {
+                            Ok(_) => {
+                                feedback.set_label(&crate::i18n::trf(
+                                        "Removed client credentials for {value0}.",
+                                        &[("value0", &server_name)],
+                                    ));
+                                    credential_feedback(&feedback, false);
+                                // Back to an unconfigured form.
+                                configured.set(false);
+                                client_id.set_text("");
+                                client_secret.set_text("");
+                                scope.set_text("");
+                                method.set_selected(0);
+                                show_secret(Some(false));
+                                // Focus moves up to Client id; the result stays in view.
+                                reveal_after_focus(&feedback);
+                                client_id.upcast()
+                            }
+                            Err(error) => {
+                                feedback.set_label(&crate::i18n::trf(
+                                        "Could not remove client credentials: {value0}",
+                                        &[("value0", &error)],
+                                    ));
+                                    credential_feedback(&feedback, true);
+                                // Part of the removal may have happened. Say it is unknown
+                                // and leave the next read to Retry, so one click asks once.
+                                show_secret(None);
+                                opener_for_focus.upcast()
+                            }
+                        },
                     );
-                    feedback.add_css_class("error");
-                }
-            }
+                },
+            );
         });
-    });
+    }
 
-    let has_client = server.client_credentials.is_some();
-    let remove_before_oauth = std::rc::Rc::new(std::cell::Cell::new(false));
     // Only the current editor attempt may update widgets after blocking work.
     // Cancellation retires it before a late callback/token response can return.
     let server_id = server.id.clone();
@@ -11412,31 +13678,25 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
     let server_url = server.url.clone().unwrap_or_default();
     {
         let feedback = feedback.clone();
-        let remove = remove.clone();
-        let save = save.clone();
-        let save_client = save_client.clone();
-        let remove_client = remove_client.clone();
         let cancel = cancel_sign_in.clone();
         let page = page.clone();
         let attempt = oauth_attempt.clone();
         let epoch = auth_epoch.clone();
-        let remove_before = remove_before_oauth.clone();
-        sign_in.connect_clicked(move |button| {
+        let form = form.clone();
+        let token_present = token_present.clone();
+        sign_in.connect_clicked(move |_| {
             if server_url.is_empty() {
                 l10n::bind_text(&feedback, "This server does not have a remote URL to sign in to.");
                 feedback.add_css_class("error");
+                return;
+            }
+            if !form.begin() {
                 return;
             }
             let id = crate::oauth_controller::start_attempt();
             *attempt.borrow_mut() = Some(id.clone());
             epoch.set(epoch.get().wrapping_add(1));
             let generation = epoch.get();
-            button.set_sensitive(false);
-            save.set_sensitive(false);
-            save_client.set_sensitive(false);
-            remove_client.set_sensitive(false);
-            remove_before.set(remove.is_sensitive());
-            remove.set_sensitive(false);
             cancel.set_visible(true);
             l10n::bind_text(&feedback, "Opening your browser. Approve access there. Waiting up to 3 minutes for the callback. Closed the browser? Cancel sign-in, then sign in again to reopen it. Closing this panel cancels sign-in. The main window closes to tray; Quit Toolport exits.");
             feedback.remove_css_class("error");
@@ -11446,35 +13706,28 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
             let server_name = server_name.clone();
             let server_url = server_url.clone();
             let feedback = feedback.clone();
-            let remove = remove.clone();
-            let save = save.clone();
-            let save_client = save_client.clone();
-            let remove_client = remove_client.clone();
-
             let cancel = cancel.clone();
             let page = page.clone();
-            let button = button.clone();
             let attempt = attempt.clone();
             let epoch = epoch.clone();
-            let remove_before = remove_before.clone();
+            let form = form.clone();
+            let token_present = token_present.clone();
             gtk::glib::spawn_future_local(async move {
                 let result = gtk::gio::spawn_blocking(move || {
                     crate::oauth_controller::authenticate(&server_id, &server_url, &id)
                 }).await;
                 if epoch.get() != generation { return; }
                 attempt.borrow_mut().take();
-                remove.set_sensitive(remove_before.get());
-                button.set_sensitive(true);
-                save.set_sensitive(true);
-                save_client.set_sensitive(true);
-                remove_client.set_sensitive(has_client);
                 cancel.set_visible(false);
+                if matches!(result, Ok(Ok(()))) {
+                    token_present.set(Some(true));
+                }
+                form.finish();
                 match result {
                     Ok(Ok(())) => {
                         l10n::bind_text(&feedback, "Browser sign-in completed and the token is stored in the system keychain.");
                         feedback.remove_css_class("error");
                         feedback.add_css_class("success");
-                        remove.set_sensitive(true);
                         page.show_confirmation(&crate::i18n::trf("Authenticated {value0}", &[("value0", &server_name.to_string())]));
                         page.reprobe_after_auth_change(&reprobe_id);
                     }
@@ -11488,6 +13741,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
                         feedback.add_css_class("error");
                     }
                 }
+                reveal(&feedback);
             });
         });
     }
@@ -11495,13 +13749,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         let attempt = oauth_attempt.clone();
         let epoch = auth_epoch.clone();
         let feedback = feedback.clone();
-        let sign_in = sign_in.clone();
-        let save = save.clone();
-        let save_client = save_client.clone();
-        let remove_client = remove_client.clone();
-        let has_client = server.client_credentials.is_some();
-        let remove = remove.clone();
-        let remove_before = remove_before_oauth.clone();
+        let form = form.clone();
         cancel_sign_in.connect_clicked(move |button| {
             let Some(id) = attempt.borrow_mut().take() else {
                 return;
@@ -11513,12 +13761,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
             l10n::bind_text(&feedback, "Cancelling browser sign-in…");
             let epoch = epoch.clone();
             let feedback = feedback.clone();
-            let sign_in = sign_in.clone();
-            let save = save.clone();
-            let save_client = save_client.clone();
-            let remove_client = remove_client.clone();
-            let remove = remove.clone();
-            let remove_before = remove_before.clone();
+            let form = form.clone();
             let button = button.clone();
             gtk::glib::spawn_future_local(async move {
                 let result =
@@ -11527,11 +13770,7 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
                 if epoch.get() != generation {
                     return;
                 }
-                sign_in.set_sensitive(true);
-                save.set_sensitive(true);
-                save_client.set_sensitive(true);
-                remove_client.set_sensitive(has_client);
-                remove.set_sensitive(remove_before.get());
+                form.finish();
                 button.set_sensitive(true);
                 button.set_visible(false);
                 feedback.set_label(&match result {
@@ -11543,115 +13782,232 @@ fn open_authentication_editor(server: state::ServerView, page: ServerPage) {
         });
     }
 
-    let server_id = server.id.clone();
-    let server_name = server.name.clone();
-    let feedback_for_save = feedback.clone();
-    let remove_for_save = remove.clone();
-    let page_for_save = page.clone();
-    save.connect_clicked(move |button| {
-        let value = token.text().to_string();
-        if value.is_empty() {
-            l10n::bind_text(&feedback_for_save, "Paste a token before storing it.");
-            feedback_for_save.add_css_class("error");
-            return;
-        }
-        let remove_was_sensitive = remove_for_save.is_sensitive();
-        button.set_sensitive(false);
-        remove_for_save.set_sensitive(false);
-        l10n::bind_text(&feedback_for_save, "Storing token in the system keychain…");
-        feedback_for_save.remove_css_class("error");
-        let server_id = server_id.clone();
-        let reprobe_id = server_id.clone();
-        let server_name = server_name.clone();
-        let feedback = feedback_for_save.clone();
-        let remove = remove_for_save.clone();
-        let page = page_for_save.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::set_auth_token(&server_id, &value)
-            })
-            .await;
-            button.set_sensitive(true);
-            match result {
-                Ok(Ok(())) => {
-                    l10n::bind_text(&feedback, "Bearer token stored in the system keychain.");
-                    feedback.remove_css_class("error");
-                    feedback.add_css_class("success");
-                    remove.set_sensitive(true);
-                    page.show_confirmation(&crate::i18n::trf(
-                        "Updated authentication for {value0}",
-                        &[("value0", &server_name.to_string())],
-                    ));
-                    page.reprobe_after_auth_change(&reprobe_id);
-                }
-                Ok(Err(error)) => {
-                    feedback.set_label(&error);
-                    feedback.remove_css_class("success");
-                    feedback.add_css_class("error");
-                    remove.set_sensitive(remove_was_sensitive);
-                }
-                Err(_) => {
-                    l10n::bind_text(&feedback, "The token update stopped unexpectedly.");
-                    feedback.add_css_class("error");
-                    remove.set_sensitive(remove_was_sensitive);
-                }
+    {
+        let (server_id, server_name) = (server.id.clone(), server.name.clone());
+        let (feedback, page, form, editor) =
+            (feedback.clone(), page.clone(), form.clone(), editor.clone());
+        let (epoch, token, token_present) =
+            (auth_epoch.clone(), token.clone(), token_present.clone());
+        save.connect_clicked(move |button| {
+            let value = token.text().to_string();
+            if value.is_empty() || !button.is_sensitive() {
+                return;
             }
+            // Retire the status check from opening.
+            epoch.set(epoch.get().wrapping_add(1));
+            l10n::bind_text(&feedback, "Storing token in the system keychain…");
+            feedback.remove_css_class("error");
+            feedback.remove_css_class("success");
+            let (server_id, server_name, page) =
+                (server_id.clone(), server_name.clone(), page.clone());
+            let (feedback, token, token_present) =
+                (feedback.clone(), token.clone(), token_present.clone());
+            let button_for_focus = button.clone();
+            let submitted = value.clone();
+            let reprobe_id = server_id.clone();
+            auth_write(
+                &form,
+                &editor,
+                &page,
+                button,
+                "The token update stopped unexpectedly.",
+                None,
+                move || crate::registry_controller::set_auth_token(&server_id, &value),
+                {
+                    let page = page.clone();
+                    move |result: &Result<(), String>| {
+                        // A failed write can leave either state behind: unknown.
+                        token_present.set(result.is_ok().then_some(true));
+                        if result.is_ok() {
+                            page.show_confirmation(&crate::i18n::trf(
+                                "Updated authentication for {value0}",
+                                &[("value0", &server_name)],
+                            ));
+                            page.reprobe_after_auth_change(&reprobe_id);
+                        }
+                    }
+                },
+                move |result| match result {
+                    Ok(()) => {
+                        l10n::bind_text(&feedback, "Bearer token stored in the system keychain.");
+                        credential_feedback(&feedback, false);
+                        if token.text() == submitted {
+                            token.set_text("");
+                        }
+                        token.upcast()
+                    }
+                    Err(error) => {
+                        feedback.set_label(&error);
+                        credential_feedback(&feedback, true);
+                        button_for_focus.upcast()
+                    }
+                },
+            );
         });
-    });
+    }
 
-    let server_id = server.id;
-    let server_name = server.name;
-    let feedback_for_remove = feedback;
-    let page_for_remove = page;
-    let sign_in_for_remove = sign_in.clone();
-    remove.connect_clicked(move |button| {
-        if !sign_in_for_remove.is_sensitive() {
+    {
+        let (server_id, server_name) = (server.id.clone(), server.name.clone());
+        let editor = editor.clone();
+        remove.connect_clicked(move |button| {
+            let (server_id, server_name, feedback, page, form) = (
+                server_id.clone(),
+                server_name.clone(),
+                feedback.clone(),
+                page.clone(),
+                form.clone(),
+            );
+            let (editor_for_write, epoch, token, token_present) = (
+                editor.clone(),
+                auth_epoch.clone(),
+                token.clone(),
+                token_present.clone(),
+            );
+            let opener = button.clone();
+            confirm_credential_removal(
+                &editor,
+                button,
+                "Remove this credential?",
+                &[],
+                "The saved credential is deleted from your keychain. You'll need to authenticate this server again before it works.",
+                move || {
+                    if !opener.is_sensitive() {
+                        return;
+                    }
+                    epoch.set(epoch.get().wrapping_add(1));
+                    l10n::bind_text(&feedback, "Removing token from the system keychain…");
+                    feedback.remove_css_class("error");
+                    feedback.remove_css_class("success");
+                    let (server_id, server_name, page) =
+                        (server_id.clone(), server_name.clone(), page.clone());
+                    let (feedback, token, token_present) =
+                        (feedback.clone(), token.clone(), token_present.clone());
+                    let opener_for_focus = opener.clone();
+                    let reprobe_id = server_id.clone();
+                    auth_write(
+                        &form,
+                        &editor_for_write,
+                        &page,
+                        &opener,
+                        "The token removal stopped unexpectedly.",
+                        None,
+                        move || crate::registry_controller::clear_auth_token(&server_id),
+                        {
+                            let page = page.clone();
+                            move |result: &Result<(), String>| {
+                                // A failed removal can leave either state behind: unknown.
+                                token_present.set(result.is_ok().then_some(false));
+                                if result.is_ok() {
+                                    page.show_confirmation(&crate::i18n::trf(
+                                        "Removed authentication for {value0}",
+                                        &[("value0", &server_name)],
+                                    ));
+                                    page.reprobe_after_auth_change(&reprobe_id);
+                                }
+                            }
+                        },
+                        move |result| match result {
+                            Ok(()) => {
+                                l10n::bind_text(
+                                    &feedback,
+                                    "No bearer token is stored for this server.",
+                                );
+                                credential_feedback(&feedback, false);
+                                token.set_text("");
+                                token.upcast()
+                            }
+                            Err(error) => {
+                                feedback.set_label(&error);
+                                credential_feedback(&feedback, true);
+                                opener_for_focus.upcast()
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
+    editor.present();
+}
+
+/// One write in the Authentication dialog. `settled` runs whenever the write
+/// ends, even after the dialog closed, before the buttons recheck; `shown`
+/// updates the open dialog and returns where keyboard focus goes. Once the
+/// dialog has closed, a failure, and `closed_success` when given, go to the page.
+#[allow(clippy::too_many_arguments)]
+fn auth_write<T: Send + 'static>(
+    form: &CredentialForm,
+    editor: &adw::Window,
+    page: &ServerPage,
+    button: &gtk::Button,
+    stopped: &'static str,
+    closed_success: Option<String>,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    settled: impl FnOnce(&Result<T, String>) + 'static,
+    shown: impl FnOnce(Result<T, String>) -> gtk::Widget + 'static,
+) {
+    if !form.begin() {
+        return;
+    }
+    let (form, editor, page, button) = (form.clone(), editor.clone(), page.clone(), button.clone());
+    gtk::glib::spawn_future_local(async move {
+        let result = gtk::gio::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::lookup(stopped)));
+        settled(&result);
+        if !form.finish() {
+            match (&result, closed_success) {
+                (Err(error), _) => page.show_feedback(error, true),
+                (Ok(_), Some(message)) => page.show_confirmation(&message),
+                (Ok(_), None) => {}
+            }
             return;
         }
-        button.set_sensitive(false);
-        l10n::bind_text(
-            &feedback_for_remove,
-            "Removing token from the system keychain…",
-        );
-        feedback_for_remove.remove_css_class("error");
-        let server_id = server_id.clone();
-        let reprobe_id = server_id.clone();
-        let server_name = server_name.clone();
-        let feedback = feedback_for_remove.clone();
-        let page = page_for_remove.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::clear_auth_token(&server_id)
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => {
-                    l10n::bind_text(&feedback, "No bearer token is stored for this server.");
-                    feedback.remove_css_class("error");
-                    feedback.add_css_class("success");
-                    page.show_confirmation(&crate::i18n::trf(
-                        "Removed authentication for {value0}",
-                        &[("value0", &server_name.to_string())],
-                    ));
-                    page.reprobe_after_auth_change(&reprobe_id);
-                }
-                Ok(Err(error)) => {
-                    button.set_sensitive(true);
-                    feedback.set_label(&error);
-                    feedback.remove_css_class("success");
-                    feedback.add_css_class("error");
-                }
-                Err(_) => {
-                    button.set_sensitive(true);
-                    l10n::bind_text(&feedback, "The token removal stopped unexpectedly.");
-                    feedback.add_css_class("error");
-                }
-            }
-        });
+        let target = shown(result);
+        credential_focus(&editor, button.upcast_ref(), &target);
     });
-    editor.present();
+}
+
+/// The vendor a key belongs to, as React names it in its removal question:
+/// `GITHUB_TOKEN` is "Github", `OPENAI_API_KEY` is "Openai".
+fn vendor_from_key(key: &str) -> String {
+    let upper = key.to_ascii_uppercase();
+    let stem = ["_API_KEY", "_KEY", "_TOKEN", "_SECRET"]
+        .iter()
+        .find(|suffix| upper.ends_with(*suffix))
+        .map_or(key, |suffix| &key[..key.len() - suffix.len()]);
+    let head = stem.split('_').next().unwrap_or_default();
+    let mut chars = head.chars();
+    match chars.next() {
+        None => crate::i18n::tr("This server"),
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+    }
+}
+
+/// Enter in `field` presses `button` when it can run, as React saves on Enter.
+fn press_on_enter(field: &gtk::PasswordEntry, button: &gtk::Button) {
+    let button = button.downgrade();
+    field.connect_activate(move |_| {
+        if let Some(button) = button.upgrade().filter(|button| button.is_sensitive()) {
+            button.emit_clicked();
+        }
+    });
+}
+
+/// Show a result label as success or error.
+fn credential_feedback(label: &gtk::Label, error: bool) {
+    label.set_visible(true);
+    reveal(label);
+    if error {
+        label.remove_css_class("success");
+        label.add_css_class("error");
+    } else {
+        label.remove_css_class("error");
+        label.add_css_class("success");
+    }
 }
 
 fn test_server_connection(server: &state::ServerView, button: &gtk::Button, page: ServerPage) {
@@ -11830,14 +14186,6 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
     content.add_css_class("toolport-editor-body");
     let intro = editor_intro("dialog-password-symbolic", crate::i18n::msg("Server credentials"), crate::i18n::msg("Paste a key into the system keychain or save a password manager reference. Only references sync."));
     content.append(&intro);
-    let feedback = gtk::Label::builder()
-        .halign(gtk::Align::Fill)
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .css_classes(["toolport-feedback", "error"])
-        .build();
-    content.append(&feedback);
 
     let stored = gtk::Box::new(gtk::Orientation::Vertical, 10);
     stored.add_css_class("toolport-form-section");
@@ -11845,225 +14193,57 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
         crate::i18n::msg("Stored credentials"),
         crate::i18n::msg("Enter a new value only when you want to replace one."),
     ));
+    let empty = l10n::label("No credential keys are declared for this server.");
+    empty.set_halign(gtk::Align::Fill);
+    empty.set_xalign(0.0);
+    empty.set_wrap(true);
+    empty.add_css_class("toolport-muted");
+    stored.append(&empty);
+    // Results show next to Done, outside the scrolled form, so a message never
+    // moves the fields under the pointer and stays visible at any scroll position.
+    let status = gtk::Label::builder()
+        .halign(gtk::Align::Fill)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["toolport-feedback"])
+        .build();
+    status.set_widget_name("credential-status");
+    let new_key = gtk::Entry::builder()
+        .placeholder_text("VARIABLE_NAME")
+        .css_classes(["toolport-input"])
+        .build();
+    new_key.set_widget_name("credential-new-key");
+    let ui = CredentialsUi {
+        server_id: server.id.clone(),
+        page: page.clone(),
+        form: CredentialForm::new(&editor),
+        editor: editor.clone(),
+        status: status.clone(),
+        stored: stored.clone(),
+        empty,
+        new_key: new_key.clone(),
+        rows: Default::default(),
+        launch_rows: Default::default(),
+    };
+    for key in &server.secret_keys {
+        ui.append_row(
+            key,
+            None,
+            server.secret_references.get(key).map(String::as_str),
+        );
+    }
     // Secret command arguments are vaulted like keys but are not environment
     // variables, so they save through the launch-input path.
-    let launch_secrets: Vec<(String, String)> = server
-        .launch
-        .iter()
-        .flat_map(|launch| {
-            launch
-                .inputs
-                .iter()
-                .filter(|input| input.secret)
-                .map(|input| {
-                    (
-                        input.key.clone(),
-                        crate::launch_inputs::input_display_name(&server.args, launch, &input.key),
-                    )
-                })
-        })
-        .collect();
-    if server.secret_keys.is_empty() && launch_secrets.is_empty() {
-        stored.append(&{
-            let widget = gtk::Label::builder()
-                .label(crate::i18n::tr(
-                    "No credential keys are declared for this server.",
-                ))
-                .halign(gtk::Align::Fill)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["toolport-muted"])
-                .build();
-            l10n::bind_label(&widget, "No credential keys are declared for this server.");
-            widget
-        });
-    }
-    for key in &server.secret_keys {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        row.add_css_class("toolport-credential-row");
-        let key_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        key_row.append(
-            &gtk::Label::builder()
-                .label(key)
-                .halign(gtk::Align::Start)
-                .hexpand(true)
-                .css_classes(["heading"])
-                .build(),
-        );
-        let remove = gtk::Button::builder()
-            .icon_name("user-trash-symbolic")
-            .tooltip_text(crate::i18n::trf(
-                "Remove {value0}",
-                &[("value0", &key.to_string())],
-            ))
-            .css_classes(["flat", "toolport-destructive-icon"])
-            .build();
-        key_row.append(&remove);
-        row.append(&key_row);
-        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let value = {
-            let widget = gtk::PasswordEntry::builder()
-                .placeholder_text("Enter a replacement value")
-                .show_peek_icon(true)
-                .hexpand(true)
-                .css_classes(["toolport-input"])
-                .build();
-            l10n::bind_placeholder(&widget, "Enter a replacement value");
-            widget
-        };
-        replace_row.append(&value);
-        let replace = l10n::button("Replace");
-        replace.add_css_class("toolport-secondary-action");
-        replace_row.append(&replace);
-        let (source_choice, reference_box) = secret_reference_controls(
-            &server.id,
-            key,
-            server.secret_references.get(key).map(String::as_str),
-            &page,
-            &editor,
-            &feedback,
-        );
-        replace_row.set_visible(source_choice.selected() == 0);
-        let paste_row = replace_row.clone();
-        source_choice
-            .connect_selected_notify(move |choice| paste_row.set_visible(choice.selected() == 0));
-        row.append(&source_choice);
-        row.append(&replace_row);
-        row.append(&reference_box);
-        stored.append(&row);
-
-        let server_id = server.id.clone();
-        let key_for_replace = key.clone();
-        let feedback_for_replace = feedback.clone();
-        let page_for_replace = page.clone();
-        let editor_for_replace = editor.clone();
-        replace.connect_clicked(move |button| {
-            let secret = value.text().to_string();
-            if secret.is_empty() {
-                l10n::bind_text(&feedback_for_replace, "Enter a replacement value first.");
-                feedback_for_replace.set_visible(true);
-                return;
-            }
-            button.set_sensitive(false);
-            let server_id = server_id.clone();
-            let reprobe_id = server_id.clone();
-            let key = key_for_replace.clone();
-            let page = page_for_replace.clone();
-            let editor = editor_for_replace.clone();
-            let feedback = feedback_for_replace.clone();
-            let button = button.clone();
-            gtk::glib::spawn_future_local(async move {
-                let result = gtk::gio::spawn_blocking(move || {
-                    crate::registry_controller::set_server_secret(&server_id, &key, &secret)
-                })
-                .await;
-                finish_credential_update(
-                    result,
-                    &reprobe_id,
-                    &page,
-                    &editor,
-                    &feedback,
-                    &button,
-                    "Updated",
-                );
-            });
-        });
-
-        let server_id = server.id.clone();
-        let key_for_remove = key.clone();
-        let feedback_for_remove = feedback.clone();
-        let page_for_remove = page.clone();
-        let editor_for_remove = editor.clone();
-        remove.connect_clicked(move |button| {
-            confirm_remove_credential(
-                &server_id,
-                &key_for_remove,
-                page_for_remove.clone(),
-                editor_for_remove.clone(),
-                feedback_for_remove.clone(),
-                button.clone(),
+    if let Some(launch) = &server.launch {
+        for input in launch.inputs.iter().filter(|input| input.secret) {
+            let name = crate::launch_inputs::input_display_name(&server.args, launch, &input.key);
+            ui.append_row(
+                &input.key,
+                Some(&name),
+                server.secret_references.get(&input.key).map(String::as_str),
             );
-        });
-    }
-    for (key, name) in &launch_secrets {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        row.add_css_class("toolport-credential-row");
-        row.append(
-            &gtk::Label::builder()
-                .label(name)
-                .halign(gtk::Align::Start)
-                .wrap(true)
-                .css_classes(["heading"])
-                .build(),
-        );
-        let save_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let value = {
-            let widget = gtk::PasswordEntry::builder()
-                .placeholder_text("Enter the value for this machine")
-                .show_peek_icon(true)
-                .hexpand(true)
-                .css_classes(["toolport-input"])
-                .build();
-            l10n::bind_placeholder(&widget, "Enter the value for this machine");
-            widget
-        };
-        save_row.append(&value);
-        let save = l10n::button("Save");
-        save.add_css_class("toolport-secondary-action");
-        save_row.append(&save);
-        let (source_choice, reference_box) = secret_reference_controls(
-            &server.id,
-            key,
-            server.secret_references.get(key).map(String::as_str),
-            &page,
-            &editor,
-            &feedback,
-        );
-        save_row.set_visible(source_choice.selected() == 0);
-        let paste_row = save_row.clone();
-        source_choice
-            .connect_selected_notify(move |choice| paste_row.set_visible(choice.selected() == 0));
-        row.append(&source_choice);
-        row.append(&save_row);
-        row.append(&reference_box);
-        stored.append(&row);
-
-        let server_id = server.id.clone();
-        let key = key.clone();
-        let feedback = feedback.clone();
-        let page = page.clone();
-        let editor = editor.clone();
-        save.connect_clicked(move |button| {
-            let secret = value.text().to_string();
-            if secret.is_empty() {
-                l10n::bind_text(&feedback, "Enter a value first.");
-                feedback.set_visible(true);
-                return;
-            }
-            button.set_sensitive(false);
-            let server_id = server_id.clone();
-            let reprobe_id = server_id.clone();
-            let key = key.clone();
-            let page = page.clone();
-            let editor = editor.clone();
-            let feedback = feedback.clone();
-            let button = button.clone();
-            gtk::glib::spawn_future_local(async move {
-                let result = gtk::gio::spawn_blocking(move || {
-                    crate::registry_controller::set_launch_secret(&server_id, &key, &secret)
-                })
-                .await;
-                finish_credential_update(
-                    result,
-                    &reprobe_id,
-                    &page,
-                    &editor,
-                    &feedback,
-                    &button,
-                    "Updated",
-                );
-            });
-        });
+        }
     }
     content.append(&stored);
 
@@ -12074,10 +14254,6 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
         crate::i18n::msg("Use the environment variable name expected by this server."),
     ));
     let add_row = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let new_key = gtk::Entry::builder()
-        .placeholder_text("VARIABLE_NAME")
-        .css_classes(["toolport-input"])
-        .build();
     let new_value = {
         let widget = gtk::PasswordEntry::builder()
             .placeholder_text("Secret value")
@@ -12088,17 +14264,13 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
         l10n::bind_placeholder(&widget, "Secret value");
         widget
     };
+    new_value.set_widget_name("credential-new-value");
     let add = l10n::button("Store");
+    add.set_widget_name("credential-store");
     add.add_css_class("suggested-action");
     add_row.append(&new_key);
-    let (source_choice, reference_box) = secret_reference_controls_dynamic(
-        &server.id,
-        new_key.clone(),
-        None,
-        &page,
-        &editor,
-        &feedback,
-    );
+    let (source_choice, reference_box) =
+        secret_reference_controls_dynamic(&ui, new_key.clone(), None, true);
     add_row.append(&source_choice);
     let value_for_source = new_value.clone();
     let add_for_source = add.clone();
@@ -12113,45 +14285,54 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
     add_actions.append(&add);
     add_row.append(&add_actions);
     add_section.append(&add_row);
+    add_section.set_visible(server.transport_id == "stdio" && server.command.is_some());
     content.append(&add_section);
 
-    let server_id = server.id.clone();
-    let feedback_for_add = feedback.clone();
-    let page_for_add = page.clone();
-    let editor_for_add = editor.clone();
-    add.connect_clicked(move |button| {
-        let key = new_key.text().to_string();
-        let secret = new_value.text().to_string();
-        if key.trim().is_empty() || secret.is_empty() {
-            l10n::bind_text(
-                &feedback_for_add,
+    {
+        let key = new_key.downgrade();
+        let value = new_value.downgrade();
+        ui.form.watch(&add, move || {
+            let filled = key
+                .upgrade()
+                .is_some_and(|key| !key.text().trim().is_empty())
+                && value
+                    .upgrade()
+                    .is_some_and(|value| !value.text().is_empty());
+            filled.then_some(()).ok_or(Some(crate::i18n::msg(
                 "Enter both a variable name and a secret value.",
-            );
-            feedback_for_add.set_visible(true);
+            )))
+        });
+    }
+    ui.refresh_on_edit(&new_key);
+    ui.refresh_on_edit(&new_value);
+    press_on_enter(&new_value, &add);
+    let ui_for_add = ui.clone();
+    add.connect_clicked(move |button| {
+        let ui = ui_for_add.clone();
+        let key = ui.new_key.text().trim().to_string();
+        let secret = new_value.text().to_string();
+        if key.is_empty() || secret.is_empty() {
             return;
         }
-        button.set_sensitive(false);
-        let server_id = server_id.clone();
-        let reprobe_id = server_id.clone();
-        let page = page_for_add.clone();
-        let editor = editor_for_add.clone();
-        let feedback = feedback_for_add.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::set_server_secret(&server_id, &key, &secret)
-            })
-            .await;
-            finish_credential_update(
-                result,
-                &reprobe_id,
-                &page,
-                &editor,
-                &feedback,
-                &button,
-                "Stored",
-            );
-        });
+        let id = ui.server_id.clone();
+        let (name, submitted) = (key.clone(), secret.clone());
+        let value = new_value.clone();
+        let after = ui.clone();
+        ui.write(
+            button,
+            crate::i18n::trf("Saved {value1}", &[("value1", &key)]),
+            move || crate::registry_controller::set_server_secret(&id, &key, &secret),
+            move |server| {
+                after.sync_rows(server, Some(&name));
+                if after.new_key.text().trim() == name {
+                    after.new_key.set_text("");
+                }
+                if value.text() == submitted {
+                    value.set_text("");
+                }
+                after.new_key.clone().upcast()
+            },
+        );
     });
 
     let clamp = adw::Clamp::builder()
@@ -12161,7 +14342,18 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
         .build();
     scroller.set_child(Some(&clamp));
     root.append(&scroller);
-    root.append(&dialog_footer(&[&done]));
+    let footer = dialog_footer(&[&done]);
+    status.set_hexpand(true);
+    if let Some(spacer) = footer.first_child() {
+        // The message takes the spacer's place, so Done stays at the end.
+        status
+            .bind_property("visible", &spacer, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
+    }
+    footer.prepend(&status);
+    root.append(&footer);
     close_on_escape(&editor);
     editor.set_content(Some(&root));
     let editor_for_done = editor.clone();
@@ -12169,27 +14361,174 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
     editor.present();
 }
 
-fn confirm_remove_credential(
-    server_id: &str,
-    key: &str,
-    page: ServerPage,
-    editor: adw::Window,
-    feedback: gtk::Label,
-    button: gtk::Button,
+/// One credential write at a time in a dialog, and nothing touches the dialog
+/// after it closes. The backend's own locks stay authoritative.
+#[derive(Clone)]
+struct CredentialForm {
+    busy: std::rc::Rc<std::cell::Cell<bool>>,
+    closed: std::rc::Rc<std::cell::Cell<bool>>,
+    watchers: std::rc::Rc<std::cell::RefCell<Vec<CredentialWatcher>>>,
+}
+
+type CredentialWatcher = Box<dyn Fn()>;
+
+/// Whether an action can run now; `Err` carries the tooltip that says why not.
+type CredentialReady = Result<(), Option<&'static str>>;
+
+impl CredentialForm {
+    fn new(editor: &adw::Window) -> Self {
+        let form = Self {
+            busy: Default::default(),
+            closed: Default::default(),
+            watchers: Default::default(),
+        };
+        let closed = form.closed.clone();
+        editor.connect_close_request(move |_| {
+            closed.set(true);
+            gtk::glib::Propagation::Proceed
+        });
+        form
+    }
+
+    /// Keep `button` on only while nothing is in flight and `ready` allows it.
+    fn watch(&self, button: &gtk::Button, ready: impl Fn() -> CredentialReady + 'static) {
+        let weak = button.downgrade();
+        let busy = self.busy.clone();
+        let closed = self.closed.clone();
+        let explained = std::cell::Cell::new(false);
+        let apply = move || {
+            let Some(button) = weak.upgrade() else {
+                return;
+            };
+            let ready = ready();
+            button.set_sensitive(ready.is_ok() && !busy.get() && !closed.get());
+            match ready {
+                Err(Some(reason)) => {
+                    button.set_tooltip_text(Some(&crate::i18n::lookup(reason)));
+                    explained.set(true);
+                }
+                _ if explained.replace(false) => button.set_tooltip_text(None),
+                _ => {}
+            }
+        };
+        apply();
+        self.watchers.borrow_mut().push(Box::new(apply));
+    }
+
+    /// Run `apply` now and whenever the actions are rechecked.
+    fn also(&self, apply: impl Fn() + 'static) {
+        apply();
+        self.watchers.borrow_mut().push(Box::new(apply));
+    }
+
+    fn refresh(&self) {
+        for apply in self.watchers.borrow().iter() {
+            apply();
+        }
+    }
+
+    /// Start a write: false while another one runs or once the dialog closed.
+    fn begin(&self) -> bool {
+        if self.closed.get() || self.busy.replace(true) {
+            return false;
+        }
+        self.refresh();
+        true
+    }
+
+    /// End a write: false when the dialog closed meanwhile.
+    fn finish(&self) -> bool {
+        self.busy.set(false);
+        if self.closed.get() {
+            return false;
+        }
+        self.refresh();
+        true
+    }
+}
+
+/// After a write, give keyboard focus to `target` unless the user already put
+/// it somewhere else in the dialog.
+fn credential_focus(editor: &adw::Window, started: &gtk::Widget, target: &impl IsA<gtk::Widget>) {
+    if !editor.is_visible() {
+        return;
+    }
+    let lost = match gtk::prelude::GtkWindowExt::focus(editor) {
+        None => true,
+        Some(now) => &now == started || !now.is_ancestor(editor) || !now.is_sensitive(),
+    };
+    if lost {
+        target.grab_focus();
+        reveal(target);
+    }
+}
+
+/// Scroll `widget` into view after a focus move has scrolled to the field,
+/// so a result below the field it focused is still read.
+fn reveal_after_focus(widget: &impl IsA<gtk::Widget>) {
+    // The focus scroll lands in the next frame's layout; reveal after it.
+    widget.add_tick_callback(|widget, _| {
+        reveal(widget);
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+/// Scroll `widget` into view once its dialog has laid out new content.
+fn reveal(widget: &impl IsA<gtk::Widget>) {
+    let widget = widget.clone().upcast::<gtk::Widget>();
+    let Some(scroller) = widget
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+    else {
+        return;
+    };
+    let Some(clock) = scroller.frame_clock() else {
+        return;
+    };
+    // Measure after the next frame is painted: by then a label that was just
+    // shown, or a focus scroll that was just asked for, has been laid out.
+    let handler = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let pending = handler.clone();
+    let id = clock.connect_after_paint(move |clock| {
+        if let Some(id) = pending.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+        let content = scroller.child().and_then(|viewport| viewport.first_child());
+        if let Some(bounds) = content.and_then(|content| widget.compute_bounds(&content)) {
+            let adjustment = scroller.vadjustment();
+            let (top, bottom) = (
+                f64::from(bounds.y()),
+                f64::from(bounds.y() + bounds.height()),
+            );
+            if top < adjustment.value() {
+                adjustment.set_value(top);
+            } else if bottom > adjustment.value() + adjustment.page_size() {
+                adjustment.set_value(bottom - adjustment.page_size());
+            }
+        }
+    });
+    *handler.borrow_mut() = Some(id);
+    clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT);
+}
+
+/// Ask before deleting a stored credential. Cancel makes no call and puts focus
+/// back on the button that asked.
+fn confirm_credential_removal(
+    editor: &adw::Window,
+    opener: &gtk::Button,
+    heading: &'static str,
+    values: &[(&str, &str)],
+    body: &'static str,
+    remove: impl Fn() + 'static,
 ) {
     #[allow(deprecated)]
     let dialog = adw::MessageDialog::new(
-        Some(&editor),
-        Some(&crate::i18n::trf("Remove {value0}?", &[("value0", key)])),
-        Some(&crate::i18n::tr(
-            "The stored value will be removed from the system keychain.",
-        )),
+        Some(editor),
+        Some(&crate::i18n::format_message(heading, values)),
+        Some(&crate::i18n::lookup(body)),
     );
-    l10n::bind_formatted_dialog_heading(&dialog, "Remove {value0}?", &[("value0", key)]);
-    l10n::bind_dialog_body(
-        &dialog,
-        "The stored value will be removed from the system keychain.",
-    );
+    l10n::bind_formatted_dialog_heading(&dialog, heading, values);
+    l10n::bind_dialog_body(&dialog, body);
     dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
     l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
     dialog.add_response("remove", &crate::i18n::tr("Remove"));
@@ -12197,41 +14536,354 @@ fn confirm_remove_credential(
     dialog.set_close_response("cancel");
     dialog.set_default_response(Some("cancel"));
     dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-    let server_id = server_id.to_string();
-    let key = key.to_string();
+    let opener = opener.clone();
     dialog.connect_response(None, move |dialog, response| {
-        if response != "remove" {
-            dialog.close();
-            return;
-        }
-        button.set_sensitive(false);
-        let server_id = server_id.clone();
-        let reprobe_id = server_id.clone();
-        let key = key.clone();
-        let page = page.clone();
-        let editor = editor.clone();
-        let feedback = feedback.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::delete_server_secret(&server_id, &key)
-            })
-            .await;
-            finish_credential_update(
-                result,
-                &reprobe_id,
-                &page,
-                &editor,
-                &feedback,
-                &button,
-                "Removed",
-            );
-        });
         dialog.close();
+        if response == "remove" {
+            remove();
+        } else {
+            opener.grab_focus();
+        }
     });
     dialog.present();
 }
 
+/// Environment secret rows by key, with the control that takes focus.
+type CredentialRows = std::rc::Rc<std::cell::RefCell<Vec<(String, gtk::Box, gtk::Widget)>>>;
+
+/// The open Credentials dialog. It stays open after a save or removal and shows
+/// the result in place.
+#[derive(Clone)]
+struct CredentialsUi {
+    server_id: String,
+    page: ServerPage,
+    editor: adw::Window,
+    form: CredentialForm,
+    status: gtk::Label,
+    stored: gtk::Box,
+    empty: gtk::Label,
+    new_key: gtk::Entry,
+    rows: CredentialRows,
+    /// Secret command argument rows by key; they save through their own path.
+    launch_rows: std::rc::Rc<std::cell::RefCell<Vec<(String, gtk::Box)>>>,
+}
+
+impl CredentialsUi {
+    fn show(&self, message: &str, error: bool) {
+        self.status.set_label(message);
+        credential_feedback(&self.status, error);
+    }
+
+    /// Editing a field retires an old error and rechecks which actions can run.
+    fn refresh_on_edit(&self, field: &impl IsA<gtk::Editable>) {
+        let status = self.status.downgrade();
+        let form = self.form.clone();
+        field.connect_changed(move |_| {
+            if let Some(status) = status.upgrade().filter(|s| s.has_css_class("error")) {
+                status.set_visible(false);
+            }
+            form.refresh();
+        });
+    }
+
+    /// Run one write. On success `done` brings the dialog up to date with the
+    /// saved server and returns where keyboard focus goes.
+    fn write(
+        &self,
+        button: &gtk::Button,
+        success: String,
+        work: impl FnOnce() -> Result<crate::registry::Registry, String> + Send + 'static,
+        done: impl FnOnce(&state::ServerView) -> gtk::Widget + 'static,
+    ) {
+        if !self.form.begin() {
+            return;
+        }
+        let ui = self.clone();
+        let button = button.clone();
+        gtk::glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(work).await;
+            let result = finish_credential_update(result, &ui.server_id, &ui.page);
+            if !ui.form.finish() {
+                // Closed meanwhile: the page reports what happened.
+                match &result {
+                    Ok(_) => ui.page.show_confirmation(&success),
+                    Err(error) => ui.page.show_feedback(error, true),
+                }
+                return;
+            }
+            let target = match result.map(|registry| {
+                state::RegistrySnapshot::from_registry(registry)
+                    .servers
+                    .into_iter()
+                    .find(|server| server.id == ui.server_id)
+            }) {
+                Ok(Some(server)) => {
+                    let target = done(&server);
+                    ui.form.refresh();
+                    ui.show(&success, false);
+                    target
+                }
+                Ok(None) => {
+                    ui.editor.close();
+                    return;
+                }
+                Err(error) => {
+                    ui.show(&error, true);
+                    button.clone().upcast()
+                }
+            };
+            credential_focus(&ui.editor, button.upcast_ref(), &target);
+        });
+    }
+
+    /// Add rows for keys the server gained and drop the ones it lost. `written`
+    /// names a key just saved from Add, whose row is rebuilt to show it.
+    fn sync_rows(&self, server: &state::ServerView, written: Option<&str>) {
+        // A reference saved from Add for a secret command argument updates its row.
+        if let (Some(written), Some(launch)) = (written, &server.launch) {
+            let old = {
+                let rows = self.launch_rows.borrow();
+                rows.iter()
+                    .position(|(key, _)| key == written)
+                    .map(|index| (index, rows[index].1.clone()))
+            };
+            if let Some((index, old)) = old {
+                let before = old.prev_sibling();
+                self.stored.remove(&old);
+                self.launch_rows.borrow_mut().remove(index);
+                let name = crate::launch_inputs::input_display_name(&server.args, launch, written);
+                self.append_row(
+                    written,
+                    Some(&name),
+                    server.secret_references.get(written).map(String::as_str),
+                );
+                let mut rows = self.launch_rows.borrow_mut();
+                if let Some(entry) = rows.pop() {
+                    self.stored.reorder_child_after(&entry.1, before.as_ref());
+                    rows.insert(index, entry);
+                }
+            }
+        }
+        // The written key's row comes back at the same place.
+        let rebuilt = written.and_then(|written| {
+            let rows = self.rows.borrow();
+            let index = rows.iter().position(|(key, _, _)| key == written)?;
+            Some((index, rows[index].1.prev_sibling()))
+        });
+        let gone: Vec<gtk::Box> = {
+            let mut rows = self.rows.borrow_mut();
+            let (keep, gone): (Vec<_>, Vec<_>) = rows.drain(..).partition(|(key, _, _)| {
+                server.secret_keys.contains(key) && Some(key.as_str()) != written
+            });
+            *rows = keep;
+            gone.into_iter().map(|(_, row, _)| row).collect()
+        };
+        for row in gone {
+            self.stored.remove(&row);
+        }
+        if let (Some(written), Some((index, before))) = (written, rebuilt) {
+            if server.secret_keys.iter().any(|key| key == written) {
+                self.append_row(
+                    written,
+                    None,
+                    server.secret_references.get(written).map(String::as_str),
+                );
+                let mut rows = self.rows.borrow_mut();
+                if let Some(entry) = rows.pop() {
+                    self.stored.reorder_child_after(&entry.1, before.as_ref());
+                    let at = index.min(rows.len());
+                    rows.insert(at, entry);
+                }
+            }
+        }
+        for key in &server.secret_keys {
+            if !self.rows.borrow().iter().any(|(known, _, _)| known == key) {
+                self.append_row(
+                    key,
+                    None,
+                    server.secret_references.get(key).map(String::as_str),
+                );
+            }
+        }
+        self.empty
+            .set_visible(self.stored.observe_children().n_items() <= 2);
+    }
+
+    /// One stored credential: an environment secret, or a secret command
+    /// argument when `launch` names it.
+    fn append_row(&self, key: &str, launch: Option<&str>, reference: Option<&str>) {
+        self.empty.set_visible(false);
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        row.add_css_class("toolport-credential-row");
+        row.set_widget_name(&format!("credential:{key}"));
+        let key_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        key_row.append(
+            &gtk::Label::builder()
+                .label(launch.unwrap_or(key))
+                .halign(gtk::Align::Start)
+                .hexpand(true)
+                .wrap(true)
+                .css_classes(["heading"])
+                .build(),
+        );
+        row.append(&key_row);
+        let paste_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let (placeholder, action, empty_reason) = if launch.is_some() {
+            (
+                crate::i18n::msg("Enter the value for this machine"),
+                crate::i18n::msg("Save"),
+                crate::i18n::msg("Enter a value first."),
+            )
+        } else {
+            (
+                crate::i18n::msg("Enter a replacement value"),
+                crate::i18n::msg("Replace"),
+                crate::i18n::msg("Enter a replacement value first."),
+            )
+        };
+        let value = gtk::PasswordEntry::builder()
+            .placeholder_text(crate::i18n::lookup(placeholder))
+            .show_peek_icon(true)
+            .hexpand(true)
+            .css_classes(["toolport-input"])
+            .build();
+        l10n::bind_placeholder(&value, placeholder);
+        value.set_widget_name(&format!("credential-value:{key}"));
+        paste_row.append(&value);
+        let save = l10n::button(action);
+        save.set_widget_name(&format!("credential-save:{key}"));
+        save.add_css_class("toolport-secondary-action");
+        paste_row.append(&save);
+        let key_field = gtk::Entry::builder().text(key).build();
+        let (source_choice, reference_box) =
+            secret_reference_controls_dynamic(self, key_field, reference, false);
+        source_choice.set_widget_name(&format!("credential-source:{key}"));
+        paste_row.set_visible(source_choice.selected() == 0);
+        let paste = paste_row.clone();
+        source_choice
+            .connect_selected_notify(move |choice| paste.set_visible(choice.selected() == 0));
+        row.append(&source_choice);
+        row.append(&paste_row);
+        row.append(&reference_box);
+        self.stored.append(&row);
+
+        let field = value.downgrade();
+        self.form.watch(&save, move || {
+            field
+                .upgrade()
+                .is_some_and(|field| !field.text().is_empty())
+                .then_some(())
+                .ok_or(Some(empty_reason))
+        });
+        self.refresh_on_edit(&value);
+        press_on_enter(&value, &save);
+        let ui = self.clone();
+        let launch_name = launch.map(str::to_string);
+        let key_for_save = key.to_string();
+        let field = value.clone();
+        save.connect_clicked(move |button| {
+            let secret = field.text().to_string();
+            if secret.is_empty() {
+                return;
+            }
+            let id = ui.server_id.clone();
+            let key = key_for_save.clone();
+            let launch = launch_name.is_some();
+            let message = match &launch_name {
+                Some(name) => crate::i18n::trf("Saved {input}", &[("input", name)]),
+                None => crate::i18n::trf("Saved {value1}", &[("value1", &key)]),
+            };
+            let value = field.clone();
+            let submitted = secret.clone();
+            ui.write(
+                button,
+                message,
+                move || {
+                    if launch {
+                        crate::registry_controller::set_launch_secret(&id, &key, &secret)
+                    } else {
+                        crate::registry_controller::set_server_secret(&id, &key, &secret)
+                    }
+                },
+                move |_| {
+                    if value.text() == submitted {
+                        value.set_text("");
+                    }
+                    value.upcast()
+                },
+            );
+        });
+        // Secret command arguments keep their dedicated save path; they have no
+        // remove action.
+        if launch.is_some() {
+            self.launch_rows.borrow_mut().push((key.to_string(), row));
+            return;
+        }
+        let remove = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text(crate::i18n::trf("Remove {value0}", &[("value0", key)]))
+            .css_classes(["flat", "toolport-destructive-icon"])
+            .build();
+        remove.set_widget_name(&format!("credential-remove:{key}"));
+        key_row.append(&remove);
+        self.form.watch(&remove, || Ok(()));
+        self.rows
+            .borrow_mut()
+            .push((key.to_string(), row, source_choice.upcast()));
+        let ui = self.clone();
+        let key = key.to_string();
+        remove.connect_clicked(move |button| {
+            let confirmed = ui.clone();
+            let opener = button.clone();
+            let removing = key.clone();
+            let vendor = vendor_from_key(&key);
+            confirm_credential_removal(
+                &ui.editor,
+                button,
+                "Remove the {value1} API key?",
+                &[("value1", &vendor)],
+                "The saved key is deleted from your keychain. You'll need to paste it again before this server works.",
+                move || {
+                    let ui = confirmed.clone();
+                    let id = ui.server_id.clone();
+                    let removed = removing.clone();
+                    let after = ui.clone();
+                    ui.write(
+                        &opener,
+                        crate::i18n::trf("Removed {value1}", &[("value1", &removing)]),
+                        move || crate::registry_controller::delete_server_secret(&id, &removed),
+                        {
+                            let key = removing.clone();
+                            move |server| {
+                                let index = after
+                                    .rows
+                                    .borrow()
+                                    .iter()
+                                    .position(|(known, _, _)| *known == key);
+                                after.sync_rows(server, None);
+                                // The next credential, else the one before, else
+                                // the new variable name.
+                                let rows = after.rows.borrow();
+                                let target = index
+                                    .and_then(|index| {
+                                        rows.get(index).or_else(|| {
+                                            index.checked_sub(1).and_then(|i| rows.get(i))
+                                        })
+                                    })
+                                    .map(|(_, _, focus)| focus.clone())
+                                    .unwrap_or_else(|| after.new_key.clone().upcast());
+                                target
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
+}
+
+/// Refresh the server list after a credential write. Returns the saved registry,
+/// or the message the dialog shows.
 fn finish_credential_update(
     result: Result<
         Result<crate::registry::Registry, String>,
@@ -12239,45 +14891,587 @@ fn finish_credential_update(
     >,
     server_id: &str,
     page: &ServerPage,
-    editor: &adw::Window,
-    feedback: &gtk::Label,
-    button: &gtk::Button,
-    action: &str,
-) {
+) -> Result<crate::registry::Registry, String> {
     match result {
         Ok(Ok(registry)) => {
             // Secret values live in the keychain, outside the fingerprint the
             // health cache compares, so the new value needs its own probe.
             page.health.borrow_mut().invalidate(server_id);
             page.render(state::RegistryState::Ready(
-                state::RegistrySnapshot::from_registry(registry),
+                state::RegistrySnapshot::from_registry(registry.clone()),
             ));
             // Replacing a stored value can leave the registry snapshot identical,
             // in which case render deliberately skips rebuilding and probing.
             page.probe_servers(health::ProbeReason::ConfigChanged);
-            page.show_confirmation(&crate::i18n::trf(
-                "{value0} credential",
-                &[("value0", action)],
-            ));
-            editor.close();
+            Ok(registry)
         }
-        Ok(Err(error)) => {
-            l10n::bind_formatted_label(
-                feedback,
-                "Could not update credential: {value0}",
-                &[("value0", &error.to_string())],
+        Ok(Err(error)) => Err(crate::i18n::trf(
+            "Could not update credential: {value0}",
+            &[("value0", &error.to_string())],
+        )),
+        Err(_) => Err(crate::i18n::tr(
+            "Could not update credential: the operation stopped",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod credential_dialog_tests {
+    use super::*;
+
+    fn app(id: &str) -> adw::Application {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id(id)
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        app
+    }
+
+    /// A page in a presented window, with `server` saved in a synthetic data
+    /// directory whose secrets go to an encrypted file, never a keychain.
+    fn page_with(
+        app: &adw::Application,
+        server: serde_json::Value,
+    ) -> (ServerPage, state::ServerView) {
+        std::env::set_var("TOOLPORT_SECRET_KEY", "credential-dialog-fixture");
+        let registry = crate::registry::update(|registry| {
+            registry.servers = vec![serde_json::from_value(server).unwrap()];
+            Ok(())
+        })
+        .unwrap()
+        .0;
+        let snapshot = state::RegistrySnapshot::from_registry(registry);
+        let (root, page, _) = build_content(app, crate::approval_broker::start_native());
+        adw::ApplicationWindow::builder()
+            .application(app)
+            .content(&root)
+            .build()
+            .present();
+        page.render(state::RegistryState::Ready(snapshot.clone()));
+        (page, snapshot.servers[0].clone())
+    }
+
+    fn pump_until(what: &str, done: impl Fn() -> bool) {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
             );
-            feedback.set_visible(true);
-            button.set_sensitive(true);
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Err(_) => {
-            l10n::bind_text(
-                feedback,
-                "Could not update credential: the operation stopped",
+    }
+
+    /// Let queued work (a closing dialog, a focus change) run.
+    fn settle() {
+        let context = gtk::glib::MainContext::default();
+        for _ in 0..20 {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Press `button` as a pointer click would, focus included.
+    fn press(button: &gtk::Button) {
+        button.grab_focus();
+        button.emit_clicked();
+    }
+
+    fn window_titled(title: &str) -> adw::Window {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<adw::Window>().ok())
+            .find(|window| window.is_visible() && window.title().as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("no window titled {title}"))
+    }
+
+    fn named<W: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>, name: &str) -> W {
+        details::find_named(root.upcast_ref(), name)
+            .unwrap_or_else(|| panic!("no widget named {name}"))
+            .downcast::<W>()
+            .unwrap_or_else(|_| panic!("{name} has another type"))
+    }
+
+    /// Answer the open removal confirmation.
+    fn answer_confirmation(response: &str) {
+        #[allow(deprecated)]
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.is_visible())
+            .expect("a removal confirmation");
+        assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+        #[allow(deprecated)]
+        dialog.response(response);
+    }
+
+    fn confirmation_heading() -> String {
+        #[allow(deprecated)]
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+            .find(|dialog| dialog.is_visible())
+            .and_then(|dialog| dialog.heading())
+            .expect("a removal confirmation")
+            .to_string()
+    }
+
+    fn focused(window: &adw::Window) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(window)
+    }
+
+    fn has_focus(window: &adw::Window, widget: &impl IsA<gtk::Widget>) -> bool {
+        focused(window).is_some_and(|now| &now == widget.upcast_ref() || now.is_ancestor(widget))
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn credentials_dialog_waits_for_values_and_stays_open_after_each_write() {
+        let _data = crate::registry::DataDirTestEnv::new("credentials-dialog-stays-open");
+        let app = app("com.tsout.Toolport.CredentialsDialogTest");
+        let (page, server) = page_with(
+            &app,
+            serde_json::json!({
+                "id": "cred-dialog", "name": "Credential fixture", "transport": "stdio",
+                "command": "/nonexistent/mock", "args": [], "enabled": false,
+                "env": [{"key": "TOKEN", "secret": true}, {"key": "OTHER", "secret": true}]
+            }),
+        );
+        open_credentials_editor(server, page);
+        let editor = window_titled("Credentials for Credential fixture");
+        let status: gtk::Label = named(&editor, "credential-status");
+        // The message lives outside the scrolled form, so it cannot push fields.
+        assert!(status
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .is_none());
+        let replace: gtk::Button = named(&editor, "credential-save:TOKEN");
+        let value: gtk::PasswordEntry = named(&editor, "credential-value:TOKEN");
+        let store: gtk::Button = named(&editor, "credential-store");
+        let new_key: gtk::Entry = named(&editor, "credential-new-key");
+        let new_value: gtk::PasswordEntry = named(&editor, "credential-new-value");
+        assert!(!replace.is_sensitive(), "Replace waits for a value");
+        assert!(!store.is_sensitive(), "Store waits for a name and a value");
+        new_key.set_text("NEW_KEY");
+        assert!(!store.is_sensitive(), "a name alone is not enough");
+        new_value.set_text("new-secret");
+        assert!(store.is_sensitive());
+
+        press(&store);
+        assert!(
+            !store.is_sensitive() && !replace.is_sensitive(),
+            "one write at a time"
+        );
+        pump_until("the new credential", || {
+            status.is_visible() && new_key.text().is_empty()
+        });
+        assert!(editor.is_visible(), "Store keeps the dialog open");
+        assert_eq!(status.text(), "Saved NEW_KEY");
+        assert!(status.has_css_class("success"));
+        assert!(new_value.text().is_empty());
+        let _: gtk::Box = named(&editor, "credential:NEW_KEY");
+        assert!(
+            has_focus(&editor, &new_key),
+            "focus goes back to the name field"
+        );
+        assert_eq!(
+            crate::secrets::get_secret("cred-dialog", "NEW_KEY").as_deref(),
+            Some("new-secret")
+        );
+
+        value.set_text("replacement");
+        assert!(replace.is_sensitive());
+        // Enter in a value field saves it, as in React.
+        value.grab_focus();
+        value.emit_by_name::<()>("activate", &[]);
+        pump_until("the replacement", || value.text().is_empty());
+        assert!(editor.is_visible(), "Replace keeps the dialog open");
+        assert_eq!(status.text(), "Saved TOKEN");
+        assert!(has_focus(&editor, &value));
+        assert!(!replace.is_sensitive());
+
+        // A reference saved from Add for a key that has a row shows in that row.
+        let add_source: gtk::DropDown = named(&editor, "credential-add-source");
+        let add_reference: gtk::Entry = named(&editor, "credential-add-reference");
+        let add_save: gtk::Button = named(&editor, "credential-add-save-reference");
+        add_source.set_selected(1);
+        new_key.set_text("OTHER");
+        add_reference.set_text("op://vault/item/field");
+        press(&add_save);
+        pump_until("the reference", || status.text() == "Reference saved");
+        let other_source: gtk::DropDown = named(&editor, "credential-source:OTHER");
+        assert_eq!(
+            other_source.selected(),
+            1,
+            "the OTHER row shows the reference"
+        );
+        let rows: Vec<String> = {
+            let mut names = Vec::new();
+            let mut child = other_source
+                .ancestor(gtk::Box::static_type())
+                .and_then(|row| row.parent())
+                .and_then(|stored| stored.first_child());
+            while let Some(next) = child {
+                if next.widget_name().starts_with("credential:") {
+                    names.push(next.widget_name().to_string());
+                }
+                child = next.next_sibling();
+            }
+            names
+        };
+        assert_eq!(
+            rows,
+            ["credential:TOKEN", "credential:OTHER", "credential:NEW_KEY"],
+            "the rebuilt row keeps its place"
+        );
+        add_source.set_selected(0);
+
+        let remove: gtk::Button = named(&editor, "credential-remove:TOKEN");
+        press(&remove);
+        assert_eq!(confirmation_heading(), "Remove the Token API key?");
+        answer_confirmation("cancel");
+        settle();
+        assert!(
+            has_focus(&editor, &remove),
+            "Cancel returns focus to Remove"
+        );
+        assert!(details::find_named(editor.upcast_ref(), "credential:TOKEN").is_some());
+        assert!(crate::secrets::get_secret("cred-dialog", "TOKEN").is_some());
+        press(&remove);
+        answer_confirmation("remove");
+        pump_until("the removal", || status.text() == "Removed TOKEN");
+        assert!(details::find_named(editor.upcast_ref(), "credential:TOKEN").is_none());
+        assert!(editor.is_visible(), "Remove keeps the dialog open");
+        assert!(crate::secrets::get_secret("cred-dialog", "TOKEN").is_none());
+        let next: gtk::Box = named(&editor, "credential:OTHER");
+        assert!(
+            has_focus(&editor, &next),
+            "focus moves to the next credential"
+        );
+        editor.close();
+    }
+
+    /// A reference saved from Add for a secret command argument shows in its row,
+    /// which keeps its place.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn a_reference_saved_from_add_updates_a_launch_input_row() {
+        let _data = crate::registry::DataDirTestEnv::new("credentials-launch-reference");
+        let app = app("com.tsout.Toolport.CredentialsLaunchTest");
+        let (page, server) = page_with(
+            &app,
+            serde_json::json!({
+                "id": "cred-launch", "name": "Launch fixture", "transport": "stdio",
+                "command": "/nonexistent/mock", "args": ["--key", "<launch-input>"],
+                "enabled": false,
+                "env": [{"key": "TOKEN", "secret": true}],
+                "launch": {
+                    "inputs": [{"key": "SECRET", "label": "Secret", "secret": true, "required": true}],
+                    "bindings": [{"index": 1, "parts": [{"kind": "input", "key": "SECRET"}]}]
+                }
+            }),
+        );
+        open_credentials_editor(server, page);
+        let editor = window_titled("Credentials for Launch fixture");
+        let status: gtk::Label = named(&editor, "credential-status");
+        let source: gtk::DropDown = named(&editor, "credential-source:SECRET");
+        assert_eq!(source.selected(), 0);
+        let new_key: gtk::Entry = named(&editor, "credential-new-key");
+        let add_source: gtk::DropDown = named(&editor, "credential-add-source");
+        let add_reference: gtk::Entry = named(&editor, "credential-add-reference");
+        let add_save: gtk::Button = named(&editor, "credential-add-save-reference");
+        add_source.set_selected(1);
+        new_key.set_text("SECRET");
+        add_reference.set_text("op://vault/item/field");
+        press(&add_save);
+        pump_until("the reference", || status.text() == "Reference saved");
+        let source: gtk::DropDown = named(&editor, "credential-source:SECRET");
+        assert_eq!(source.selected(), 1, "the SECRET row shows the reference");
+        let row = source.parent().unwrap();
+        assert_eq!(
+            row.prev_sibling().map(|w| w.widget_name().to_string()),
+            Some("credential:TOKEN".into()),
+            "the rebuilt row keeps its place"
+        );
+        editor.close();
+    }
+
+    /// With the keychain unreadable and no saved client settings, Remove client
+    /// credentials still shows: a secret may be left from a partial removal.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn remove_client_credentials_shows_when_the_secret_is_unknown() {
+        let _data = crate::registry::DataDirTestEnv::new("authentication-dialog-unknown-secret");
+        let app = app("com.tsout.Toolport.AuthenticationUnknownTest");
+        let (page, server) = page_with(
+            &app,
+            serde_json::json!({
+                "id": "auth-unknown", "name": "Unknown fixture", "transport": "http",
+                "url": "http://127.0.0.1:9/mcp", "args": [], "env": [], "enabled": false
+            }),
+        );
+        let mut opened = None;
+        crate::secrets::locked_store::prompts_during(|| {
+            open_authentication_editor(server, page);
+            let editor = window_titled("Authentication for Unknown fixture");
+            let caption: gtk::Label = named(&editor, "auth-secret-status");
+            pump_until("the failed check", || {
+                caption
+                    .text()
+                    .starts_with("Couldn't check the stored secret")
+            });
+            opened = Some(editor);
+        });
+        let editor = opened.unwrap();
+        let remove_client: gtk::Button = named(&editor, "auth-remove-client");
+        assert!(remove_client.is_visible() && remove_client.is_sensitive());
+        editor.close();
+    }
+
+    /// A refused client-credentials write asks to unlock no more often than the
+    /// write itself does, and an unknown token state keeps Remove token available.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn a_locked_keyring_asks_once_per_click_and_unknown_is_not_absent() {
+        let _data = crate::registry::DataDirTestEnv::new("authentication-dialog-locked");
+        let app = app("com.tsout.Toolport.AuthenticationLockedTest");
+        let (page, _) = page_with(
+            &app,
+            serde_json::json!({
+                "id": "auth-locked", "name": "Locked fixture", "transport": "http",
+                "url": "http://127.0.0.1:9/mcp", "args": [], "env": [], "enabled": false
+            }),
+        );
+        crate::registry_controller::set_auth_token("auth-locked", "synthetic-token").unwrap();
+        let registry = crate::registry_controller::set_client_credentials(
+            "auth-locked",
+            "synthetic-client",
+            Some("synthetic-secret".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = state::RegistrySnapshot::from_registry(registry).servers[0].clone();
+        // What the writes themselves ask, called directly.
+        let save_asks = crate::secrets::locked_store::prompts_during(|| {
+            let _ = crate::registry_controller::set_client_credentials(
+                "auth-locked",
+                "synthetic-client",
+                Some("replacement".into()),
+                Some("client_secret_basic"),
+                Some(""),
             );
-            feedback.set_visible(true);
-            button.set_sensitive(true);
-        }
+        })
+        .len();
+        let remove_asks = crate::secrets::locked_store::prompts_during(|| {
+            let _ = crate::registry_controller::clear_client_credentials("auth-locked");
+        })
+        .len();
+
+        let mut opened = None;
+        let open_asks = crate::secrets::locked_store::prompts_during(|| {
+            open_authentication_editor(server.clone(), page.clone());
+            let editor = window_titled("Authentication for Locked fixture");
+            let status: gtk::Label = named(&editor, "auth-token-status");
+            let caption: gtk::Label = named(&editor, "auth-secret-status");
+            pump_until("the failed checks", || {
+                status
+                    .text()
+                    .starts_with("Could not read authentication status")
+                    && caption
+                        .text()
+                        .starts_with("Couldn't check the stored secret")
+            });
+            opened = Some(editor);
+        });
+        assert_eq!(open_asks.len(), 2, "one read each at open: {open_asks:?}");
+        let editor = opened.unwrap();
+        let remove: gtk::Button = named(&editor, "auth-remove-token");
+        assert!(
+            remove.is_visible() && remove.is_sensitive(),
+            "an unknown token can still be removed"
+        );
+        assert!(remove.tooltip_text().is_none());
+
+        let secret: gtk::PasswordEntry = named(&editor, "auth-client-secret");
+        let save_client: gtk::Button = named(&editor, "auth-save-client");
+        let remove_client: gtk::Button = named(&editor, "auth-remove-client");
+        let client_status: gtk::Label = named(&editor, "auth-client-status");
+        let caption: gtk::Label = named(&editor, "auth-secret-status");
+        let retry: gtk::Button = named(&editor, "auth-secret-retry");
+        assert!(retry.is_visible() && retry.is_sensitive());
+        let asks = crate::secrets::locked_store::prompts_during(|| {
+            secret.set_text("replacement");
+            press(&save_client);
+            assert!(!retry.is_sensitive(), "no secret check during a write");
+            pump_until("the refused save", || {
+                client_status
+                    .text()
+                    .starts_with("Could not save client credentials")
+            });
+            settle();
+        });
+        assert_eq!(asks.len(), save_asks, "a refused save asks once: {asks:?}");
+        assert_eq!(secret.text(), "replacement", "the typed secret is kept");
+
+        let asks = crate::secrets::locked_store::prompts_during(|| {
+            press(&remove_client);
+            answer_confirmation("remove");
+            pump_until("the refused removal", || {
+                client_status
+                    .text()
+                    .starts_with("Could not remove client credentials")
+            });
+            settle();
+        });
+        assert_eq!(
+            asks.len(),
+            remove_asks,
+            "a refused removal asks once: {asks:?}"
+        );
+        assert!(
+            caption
+                .text()
+                .starts_with("Couldn't check the stored secret"),
+            "after a refused removal the secret is unknown until Retry"
+        );
+        editor.close();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn authentication_dialog_confirms_removals_and_keeps_focus_and_caption() {
+        let _data = crate::registry::DataDirTestEnv::new("authentication-dialog-state");
+        let app = app("com.tsout.Toolport.AuthenticationDialogTest");
+        let (page, server) = page_with(
+            &app,
+            serde_json::json!({
+                "id": "auth-dialog", "name": "Auth fixture", "transport": "http",
+                "url": "http://127.0.0.1:9/mcp", "args": [], "env": [], "enabled": false
+            }),
+        );
+        open_authentication_editor(server, page);
+        let editor = window_titled("Authentication for Auth fixture");
+        let token: gtk::PasswordEntry = named(&editor, "auth-token");
+        let store: gtk::Button = named(&editor, "auth-store-token");
+        let remove: gtk::Button = named(&editor, "auth-remove-token");
+        let status: gtk::Label = named(&editor, "auth-token-status");
+        pump_until("the token check", || {
+            status.text() == "No bearer token is stored for this server."
+        });
+        let sign_in: gtk::Button = named(&editor, "auth-sign-in");
+        assert!(!store.is_sensitive(), "Store token waits for a token");
+        assert_eq!(
+            store.tooltip_text().as_deref(),
+            Some("Paste a token before storing it."),
+            "a disabled action says why"
+        );
+        assert!(!remove.is_visible(), "nothing stored, nothing to remove");
+        token.set_text("synthetic-token");
+        assert!(store.is_sensitive() && store.tooltip_text().is_none());
+        // Enter in the token field stores it, as in React.
+        token.emit_by_name::<()>("activate", &[]);
+        assert!(
+            !sign_in.is_sensitive() && !store.is_sensitive(),
+            "sign-in waits for the write"
+        );
+        pump_until("the stored token", || token.text().is_empty());
+        assert_eq!(status.text(), "Bearer token stored in the system keychain.");
+        assert!(remove.is_visible() && remove.is_sensitive() && !store.is_sensitive());
+        assert!(sign_in.is_sensitive());
+        assert!(has_focus(&editor, &token), "focus stays in the token field");
+
+        press(&remove);
+        answer_confirmation("cancel");
+        settle();
+        assert!(
+            has_focus(&editor, &remove),
+            "Cancel returns focus to Remove"
+        );
+        assert_eq!(
+            crate::registry_controller::has_auth_token("auth-dialog"),
+            Ok(true),
+            "Cancel removes nothing"
+        );
+        press(&remove);
+        answer_confirmation("remove");
+        pump_until("the removed token", || {
+            !remove.is_visible() && status.text() == "No bearer token is stored for this server."
+        });
+        assert_eq!(
+            crate::registry_controller::has_auth_token("auth-dialog"),
+            Ok(false)
+        );
+        assert!(editor.is_visible());
+        assert!(
+            has_focus(&editor, &token),
+            "focus returns to the token field"
+        );
+
+        let client_id: gtk::Entry = named(&editor, "auth-client-id");
+        let secret: gtk::PasswordEntry = named(&editor, "auth-client-secret");
+        let caption: gtk::Label = named(&editor, "auth-secret-status");
+        let save_client: gtk::Button = named(&editor, "auth-save-client");
+        let remove_client: gtk::Button = named(&editor, "auth-remove-client");
+        let client_status: gtk::Label = named(&editor, "auth-client-status");
+        pump_until("the secret check", || {
+            caption.text() == "No client secret is stored yet."
+        });
+        assert!(!remove_client.is_visible());
+        // Save says what is missing in the dialog, not only in a tooltip.
+        press(&save_client);
+        assert_eq!(
+            client_status.text(),
+            "Enter the client id issued by your authorization server."
+        );
+        assert!(client_status.is_visible() && client_status.has_css_class("error"));
+        assert!(
+            has_focus(&editor, &save_client),
+            "focus stays on Save, as in React"
+        );
+        client_id.set_text("synthetic-client");
+        assert!(!client_status.is_visible(), "typing retires the error");
+        press(&save_client);
+        assert_eq!(
+            client_status.text(),
+            "Enter the client secret issued by your authorization server."
+        );
+        assert!(client_status.is_visible(), "a first save needs a secret");
+        secret.set_text("synthetic-secret");
+        press(&save_client);
+        pump_until("the saved client", || secret.text().is_empty());
+        assert!(caption
+            .text()
+            .starts_with("A client secret is stored in the keychain."));
+        assert_eq!(
+            client_status.text(),
+            "Client credentials for Auth fixture are configured."
+        );
+        assert!(remove_client.is_visible() && remove_client.is_sensitive());
+        assert!(has_focus(&editor, &secret));
+
+        press(&remove_client);
+        answer_confirmation("remove");
+        pump_until("the removed client", || client_id.text().is_empty());
+        assert_eq!(caption.text(), "No client secret is stored yet.");
+        assert_eq!(
+            client_status.text(),
+            "Removed client credentials for Auth fixture."
+        );
+        assert!(!remove_client.is_visible());
+        assert!(has_focus(&editor, &client_id));
+        assert_eq!(
+            crate::registry_controller::has_client_secret("auth-dialog"),
+            Ok(false)
+        );
+        editor.close();
     }
 }
 
@@ -12332,6 +15526,33 @@ fn duplicate_server_name(name: &str, existing: &[String]) -> String {
     }
 }
 
+/// Signal handlers connected on an editor's widgets, disconnected together.
+#[derive(Default)]
+struct EditorHandlers(
+    std::cell::RefCell<
+        Vec<(
+            gtk::glib::WeakRef<gtk::glib::Object>,
+            gtk::glib::SignalHandlerId,
+        )>,
+    >,
+);
+
+impl EditorHandlers {
+    fn keep(&self, object: &impl IsA<gtk::glib::Object>, id: gtk::glib::SignalHandlerId) {
+        self.0
+            .borrow_mut()
+            .push((object.upcast_ref::<gtk::glib::Object>().downgrade(), id));
+    }
+
+    fn disconnect_all(&self) {
+        for (object, id) in self.0.take() {
+            if let Some(object) = object.upgrade() {
+                object.disconnect(id);
+            }
+        }
+    }
+}
+
 /// `url_placeholder` overrides the generic URL example for catalog entries that
 /// carry a `url_hint`: the user has to supply their own instance endpoint, so
 /// the hint is a placeholder, never prefilled text they could save verbatim.
@@ -12342,8 +15563,42 @@ fn open_server_editor_prefilled(
     page: ServerPage,
     url_placeholder: Option<&str>,
 ) -> Option<adw::Window> {
+    open_server_editor_with_approval_retry(server, server_id, page, url_placeholder, None)
+}
+
+fn open_server_editor_with_approval_retry(
+    server: Option<state::ServerView>,
+    server_id: Option<String>,
+    page: ServerPage,
+    url_placeholder: Option<&str>,
+    approval_retry: Option<(u64, crate::registry::ServerEntry, String)>,
+) -> Option<adw::Window> {
     let parent = page.app.active_window()?;
     let editing = server_id.is_some();
+    let opened = editing
+        .then(crate::registry_controller::read_registry_exact_or_default)
+        .and_then(Result::ok);
+    let secrets_generation = opened.as_ref().map(|registry| registry.secrets_generation);
+    let saved_entry = opened.as_ref().and_then(|registry| {
+        registry
+            .servers
+            .iter()
+            .find(|entry| Some(&entry.id) == server_id.as_ref())
+            .cloned()
+    });
+    let retry_reference_approval = approval_retry
+        .as_ref()
+        .is_some_and(|(generation, entry, _)| {
+            Some(*generation) == secrets_generation && saved_entry.as_ref() == Some(entry)
+        });
+    let server = opened
+        .and_then(|registry| {
+            state::RegistrySnapshot::from_registry(registry)
+                .servers
+                .into_iter()
+                .find(|entry| Some(&entry.id) == server_id.as_ref())
+        })
+        .or(server);
     let editor = adw::Window::builder()
         .application(&page.app)
         .transient_for(&parent)
@@ -12373,9 +15628,24 @@ fn open_server_editor_prefilled(
     save.add_css_class("suggested-action");
     root.append(&header);
     close_on_escape(&editor);
+    // Handlers on the editor's own widgets capture those widgets, so each one
+    // would keep its widget alive after the window closes. They are
+    // disconnected when the editor is destroyed.
+    let editor_handlers = std::rc::Rc::new(EditorHandlers::default());
     {
-        let editor = editor.clone();
-        cancel.connect_clicked(move |_| editor.close());
+        let handlers = editor_handlers.clone();
+        editor.connect_destroy(move |_| handlers.disconnect_all());
+    }
+    {
+        // Weak: a handler that kept its own window would keep it, and every
+        // widget in it, alive after it closes.
+        let editor = editor.downgrade();
+        let id = cancel.connect_clicked(move |_| {
+            if let Some(editor) = editor.upgrade() {
+                editor.close();
+            }
+        });
+        editor_handlers.keep(&cancel, id);
     }
 
     let scroller = gtk::ScrolledWindow::builder()
@@ -12409,6 +15679,17 @@ fn open_server_editor_prefilled(
         .css_classes(["toolport-feedback", "error"])
         .build();
     form.append(&feedback);
+    // Whether `feedback` holds a Test result, which only connection edits make
+    // stale. React shows those apart from save and paste messages.
+    let test_shown = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let test_shown = test_shown.clone();
+        feedback.connect_visible_notify(move |feedback| {
+            if !feedback.is_visible() {
+                test_shown.set(false);
+            }
+        });
+    }
 
     let local_only = l10n::check_button("This machine only");
     local_only.set_visible(
@@ -12422,10 +15703,15 @@ fn open_server_editor_prefilled(
 
     // Pasted env rows wait in their own section until the add commits; the entry
     // itself never carries secret values, they go straight to the keychain on save.
-    let pasted_env = (!editing).then(pasted_env_section);
-    if let Some(section) = &pasted_env {
-        section.release_on_close(&editor);
+    // Set once the editor's edit handling exists: a change to any value row
+    // makes an earlier result or error stale, as other edits do.
+    let env_edited: LateAction = Default::default();
+    {
+        let env_edited = env_edited.clone();
+        editor.connect_destroy(move |_| drop(env_edited.take()));
     }
+    let pasted_env = pasted_env_section(env_edited.clone());
+    pasted_env.release_on_close(&editor);
 
     let name = {
         let widget = gtk::Entry::builder()
@@ -12472,7 +15758,7 @@ fn open_server_editor_prefilled(
                     .collect()
             })
             .unwrap_or_default();
-        name.connect_changed(move |name| {
+        let id = name.connect_changed(move |name| {
             let typed = name.text().trim().to_lowercase();
             let duplicate = !typed.is_empty() && existing.contains(&typed);
             if duplicate {
@@ -12480,6 +15766,7 @@ fn open_server_editor_prefilled(
             }
             duplicate_warning.set_visible(duplicate);
         });
+        editor_handlers.keep(&name, id);
     }
     form.append(&identity);
 
@@ -12602,7 +15889,9 @@ fn open_server_editor_prefilled(
                     );
                     field.set_visible(choice.selected() == 0);
                     let paste = field.clone();
-                    choice.connect_selected_notify(move |c| paste.set_visible(c.selected() == 0));
+                    let id = choice
+                        .connect_selected_notify(move |c| paste.set_visible(c.selected() == 0));
+                    editor_handlers.keep(&choice, id);
                     row.append(&choice);
                     row.append(&controls);
                     Some((choice, reference))
@@ -12640,8 +15929,10 @@ fn open_server_editor_prefilled(
         };
         let update_warning = std::rc::Rc::new(update_warning);
         let on_args = update_warning.clone();
-        args.buffer().connect_changed(move |_| on_args());
-        command.connect_changed(move |_| update_warning());
+        let id = args.buffer().connect_changed(move |_| on_args());
+        editor_handlers.keep(&args.buffer(), id);
+        let id = command.connect_changed(move |_| update_warning());
+        editor_handlers.keep(&command, id);
     }
 
     let cwd = {
@@ -12744,11 +16035,13 @@ fn open_server_editor_prefilled(
     let (hide_prompts_row, hide_prompts) =
         hide_prompts_field(server.as_ref().is_some_and(|server| server.hide_prompts));
     connection.append(&hide_prompts_row);
+    // Handshake order applies to every transport too (#1438).
+    let (prefer_modern_row, prefer_modern) =
+        prefer_modern_field(server.as_ref().is_some_and(|server| server.prefer_modern));
+    connection.append(&prefer_modern_row);
     test.set_halign(gtk::Align::End);
     form.append(&connection);
 
-    // Plain values can only be edited once the server exists; a new server
-    // takes them from a pasted config.
     let plain_env = editing.then(|| {
         let personal = page
             .last_snapshot
@@ -12761,6 +16054,8 @@ fn open_server_editor_prefilled(
                 .map(|server| server.plain_env.as_slice())
                 .unwrap_or_default(),
             personal,
+            transport.clone(),
+            env_edited.clone(),
         );
         form.append(&section);
         (section, rows)
@@ -12772,22 +16067,96 @@ fn open_server_editor_prefilled(
         .wrap(true)
         .css_classes(["toolport-editor-note", "caption"])
         .build();
-    l10n::bind_label(
-        &credentials,
-        if editing {
-            crate::i18n::msg("Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.")
-        } else {
-            crate::i18n::msg("Save the server first, then use its Credentials action to store secret values in the system keychain.")
-        },
-    );
-    if let Some(pasted) = &pasted_env {
+    l10n::bind_label(&credentials, "Save the server first, then use its Credentials action to store secret values in the system keychain.");
+    {
+        let pasted = &pasted_env;
+        if let Some(saved) = &saved_entry {
+            for row in saved
+                .env
+                .iter()
+                .filter(|row| crate::registry_controller::is_vaulted(row))
+            {
+                pasted.add_editor_row(&row.key, None, true, Some(row), &saved.id);
+            }
+            pasted.section.set_visible(!pasted.rows.borrow().is_empty());
+        }
         form.append(&pasted.section);
+        let remote_heading = section_heading(
+            crate::i18n::msg("Bearer token"),
+            crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."),
+        );
+        pasted.section.prepend(&remote_heading);
+        let local_heading = pasted.heading.clone();
+        let add_bearer = l10n::button("Bearer token");
+        add_bearer.set_halign(gtk::Align::Start);
+        add_bearer.add_css_class("toolport-secondary-action");
+        form.append(&add_bearer);
+        let add_secret = l10n::button("Add secret");
+        add_secret.set_halign(gtk::Align::Start);
+        add_secret.add_css_class("toolport-secondary-action");
+        form.append(&add_secret);
+        let section = pasted.downgrade();
+        let edit_id = server_id.clone();
+        let id = add_secret.connect_clicked(move |_| {
+            if let Some(section) = section.upgrade() {
+                section.add_editor_row("", None, true, None, edit_id.as_deref().unwrap_or(""));
+                section.section.set_visible(true);
+                if let Some(row) = section.rows.borrow().last() {
+                    row.key.grab_focus();
+                }
+                run_late(&section.edited);
+            }
+        });
+        editor_handlers.keep(&add_secret, id);
+        let section = pasted.downgrade();
+        let id = add_bearer.connect_clicked(move |_| {
+            if let Some(section) = section.upgrade() {
+                if section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .all(|row| !row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                {
+                    section.add_row("Authorization", None, true);
+                    section.section.set_visible(true);
+                    run_late(&section.edited);
+                }
+                let value = section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .find(|row| row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                    .map(|row| row.value.clone());
+                if let Some(value) = value {
+                    value.grab_focus();
+                    reveal_after_focus(&value);
+                }
+            }
+        });
+        editor_handlers.keep(&add_bearer, id);
+        let credentials_note = credentials.clone();
+        let rows = std::rc::Rc::downgrade(&pasted.rows);
+        let update_heading = move |transport: &gtk::DropDown| {
+            let remote = transport.selected() != 0;
+            remote_heading.set_visible(remote);
+            local_heading.set_visible(!remote);
+            add_bearer.set_visible(remote);
+            add_secret.set_visible(editing && !remote);
+            credentials_note.set_visible(
+                !editing && !remote && rows.upgrade().is_some_and(|rows| rows.borrow().is_empty()),
+            );
+        };
+        update_heading(&transport);
+        let id = transport.connect_selected_notify(update_heading);
+        editor_handlers.keep(&transport, id);
     }
+
     form.append(&credentials);
 
     // Set once the field checks exist: after a refused paste, an empty field
     // shows no error, so the refusal is the only message (as in React).
     let quiet_empty_fields: LateAction = Default::default();
+    let mut snippet_buffer = None;
     if !editing {
         let paste = {
             let widget = gtk::Expander::new(None);
@@ -12820,6 +16189,7 @@ fn open_server_editor_prefilled(
             .min_content_height(64)
             .build();
         snippet_scroller.add_css_class("toolport-text-area");
+        snippet_buffer = Some(snippet.buffer());
         paste_content.append(&snippet_scroller);
         let fill = l10n::button("Fill from snippet");
         fill.add_css_class("toolport-secondary-action");
@@ -12829,6 +16199,7 @@ fn open_server_editor_prefilled(
         form.insert_child_after(&paste, Some(&feedback));
 
         let feedback_for_fill = feedback.clone();
+        let test_shown_for_fill = test_shown.clone();
         let name_for_fill = name.clone();
         let transport_for_fill = transport.clone();
         let command_for_fill = command.clone();
@@ -12836,25 +16207,24 @@ fn open_server_editor_prefilled(
         let exact_args_for_fill = exact_args.clone();
         let url_for_fill = url.clone();
         let cwd_for_fill = cwd.clone();
-        let env_for_fill = pasted_env
-            .clone()
-            .expect("Add server has a pasted env section");
+        let env_for_fill = pasted_env.clone();
         let credentials_for_fill = credentials.clone();
         let page_for_fill = page.clone();
         let quiet_for_fill = quiet_empty_fields.clone();
-        fill.connect_clicked(move |fill| {
+        let id = fill.connect_clicked(move |fill| {
             let buffer = snippet.buffer();
             let text = buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), false)
                 .to_string();
             let parsed = parse_pasted_snippet(&text);
+            test_shown_for_fill.set(false);
             feedback_for_fill.set_visible(true);
             match parsed {
                 Ok(servers) => {
                     if servers.len() > 1 {
                         let Some(parent) = fill.root().and_downcast::<gtk::Window>() else { return; };
                         // Snippets have no launch metadata; Import::prepare requires every env key.
-                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),unsupported:None}).collect();
+                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:s.bearer_env.as_deref()==Some(e.key.as_str()) || crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),skipped_env:s.skipped_env.clone(),unsupported:None,source_name:None}).collect();
                         setup::review(&parent, &crate::i18n::tr("Review pasted servers"), items, &crate::i18n::tr("Review each command and URL. Credentials go to the keychain. Missing inputs stay off."), crate::i18n::msg("Add selected servers"), false, move |selected,choices,inputs| {
                             let outcome = crate::registry_controller::add_snippet_servers_inputs(&text, &selected, &choices, &inputs)?;
                             if !outcome.failed.is_empty() { return Err(crate::i18n::tr("Could not save credentials. Open Credentials and retry.")); }
@@ -12880,7 +16250,7 @@ fn open_server_editor_prefilled(
                     cwd_for_fill.set_text("");
                     env_for_fill.fill(&first.env);
                     // The rows take the values now, so the save-first note does not apply.
-                    credentials_for_fill.set_visible(first.env.is_empty());
+                    credentials_for_fill.set_visible(first.transport == "stdio" && first.env.is_empty());
                     // Re-rendered on a language change, like the error below.
                     let name = first.name.clone();
                     let count = servers.len();
@@ -12918,6 +16288,7 @@ fn open_server_editor_prefilled(
                 }
             }
         });
+        editor_handlers.keep(&fill, id);
     }
 
     update_editor_transport(
@@ -12931,11 +16302,7 @@ fn open_server_editor_prefilled(
     let args_row_for_transport = args_row.clone();
     let cwd_row_for_transport = cwd_row.clone();
     let url_row_for_transport = url_row.clone();
-    let env_section = plain_env.as_ref().map(|(section, _)| section.clone());
-    if let Some(section) = &env_section {
-        section.set_visible(transport.selected() == 0);
-    }
-    transport.connect_selected_notify(move |transport| {
+    let id = transport.connect_selected_notify(move |transport| {
         update_editor_transport(
             transport.selected(),
             &command_row_for_transport,
@@ -12943,10 +16310,8 @@ fn open_server_editor_prefilled(
             &cwd_row_for_transport,
             &url_row_for_transport,
         );
-        if let Some(section) = &env_section {
-            section.set_visible(transport.selected() == 0);
-        }
     });
+    editor_handlers.keep(&transport, id);
     let plain_env = plain_env.map(|(_, rows)| rows);
 
     let clamp = adw::Clamp::builder()
@@ -13008,6 +16373,8 @@ fn open_server_editor_prefilled(
     let busy = std::rc::Rc::new(std::cell::Cell::new(false));
     let validate: std::rc::Rc<dyn Fn()> = {
         let busy = busy.clone();
+        let feedback = feedback.clone();
+        let showing_refusal = std::cell::Cell::new(false);
         let (name, command, url, transport, timeout, save, test) = (
             name.clone(),
             command.clone(),
@@ -13017,6 +16384,11 @@ fn open_server_editor_prefilled(
             save.clone(),
             test.clone(),
         );
+        let (saved_entry, plain_env, pasted_env) =
+            (saved_entry.clone(), plain_env.clone(), pasted_env.clone());
+        let launch = original_launch.clone();
+        let (args, exact_args) = (args.clone(), exact_args.clone());
+        let (original_args, original_command) = (original_args.clone(), original_command.clone());
         let validation_errors = validation_errors.clone();
         std::rc::Rc::new(move || {
             let remote = transport.selected() != 0;
@@ -13046,8 +16418,65 @@ fn open_server_editor_prefilled(
                     "The URL must start with http:// or https://."
                 },
             );
-            save.set_sensitive(valid && !busy.get());
-            test.set_sensitive(valid && !busy.get());
+            let plain = plain_env
+                .as_ref()
+                .map(collect_plain_env)
+                .unwrap_or_default();
+            let typed = pasted_env.collect();
+            let mut keys = std::collections::BTreeSet::new();
+            let duplicate = plain
+                .iter()
+                .map(|row| row.key.trim())
+                .chain(typed.iter().map(|row| row.key.trim()))
+                .find(|key| !key.is_empty() && !keys.insert(*key));
+            let keeps_launch = !remote
+                && command.text().trim() == original_command.as_deref().unwrap_or_default()
+                && editor_args_of(&args, &exact_args) == original_args;
+            let launch = launch.as_ref().filter(|_| keeps_launch);
+            let mut has_row_problem = pasted_env.show_editor_problems(launch);
+            if let Some(rows) = &plain_env {
+                for row in rows.borrow().iter() {
+                    let problem = launch_name_problem(launch, row.key.text().trim());
+                    has_row_problem |= show_editor_row_problem(&row.problem, problem);
+                }
+            }
+            let refusal = duplicate
+                .map(|key| {
+                    crate::i18n::trf(
+                        "Use each variable name once. Rename or remove the second {value0}.",
+                        &[("value0", key)],
+                    )
+                })
+                .or_else(|| {
+                    remote
+                        .then(|| {
+                            let removed = saved_entry
+                                .iter()
+                                .flat_map(|entry| &entry.env)
+                                .filter(|row| crate::registry_controller::is_vaulted(row))
+                                .map(|row| row.key.clone())
+                                .collect::<Vec<_>>();
+                            crate::registry_controller::editor_remote_env_refusal(
+                                saved_entry.as_ref(),
+                                &plain,
+                                &typed,
+                                &removed,
+                            )
+                        })
+                        .flatten()
+                });
+            let showed_refusal = showing_refusal.replace(refusal.is_some());
+            if let Some(refusal) = &refusal {
+                feedback.set_label(refusal);
+                feedback.remove_css_class("success");
+                feedback.add_css_class("error");
+                feedback.set_visible(true);
+            } else if showed_refusal {
+                feedback.set_visible(false);
+            }
+            let can_submit = valid && !has_row_problem && refusal.is_none() && !busy.get();
+            save.set_sensitive(can_submit);
+            test.set_sensitive(can_submit);
         })
     };
     {
@@ -13091,36 +16520,60 @@ fn open_server_editor_prefilled(
     for (entry, _, touched) in &validation_errors {
         let edited_change = edited.clone();
         let touched_change = touched.clone();
-        entry.connect_changed(move |_| {
+        let id = entry.connect_changed(move |_| {
             touched_change.set(true);
             edited_change();
         });
+        editor_handlers.keep(entry, id);
         let focus = gtk::EventControllerFocus::new();
         let (touched, validate) = (touched.clone(), validate.clone());
-        focus.connect_leave(move |_| {
+        let id = focus.connect_leave(move |_| {
             touched.set(true);
             validate();
         });
+        editor_handlers.keep(&focus, id);
         entry.add_controller(focus);
     }
     let edited_args = edited.clone();
-    args.buffer().connect_changed(move |_| edited_args());
+    let id = args.buffer().connect_changed(move |_| edited_args());
+    editor_handlers.keep(&args.buffer(), id);
     let edited_cwd = edited.clone();
-    cwd.connect_changed(move |_| edited_cwd());
+    let id = cwd.connect_changed(move |_| edited_cwd());
+    editor_handlers.keep(&cwd, id);
     let edited_inherit = edited.clone();
-    inherit_env.connect_active_notify(move |_| edited_inherit());
+    let id = inherit_env.connect_active_notify(move |_| edited_inherit());
+    editor_handlers.keep(&inherit_env, id);
+    let edited_prefer = edited.clone();
+    let id = prefer_modern.connect_active_notify(move |_| edited_prefer());
+    editor_handlers.keep(&prefer_modern, id);
     for (_, field, source) in &launch_entries {
         let edited_field = edited.clone();
-        field.connect_changed(move |_| edited_field());
+        let id = field.connect_changed(move |_| edited_field());
+        editor_handlers.keep(field, id);
         if let Some((choice, reference)) = source {
             let edited_choice = edited.clone();
-            choice.connect_selected_notify(move |_| edited_choice());
+            let id = choice.connect_selected_notify(move |_| edited_choice());
+            editor_handlers.keep(choice, id);
             let edited_reference = edited.clone();
-            reference.connect_changed(move |_| edited_reference());
+            let id = reference.connect_changed(move |_| edited_reference());
+            editor_handlers.keep(reference, id);
         }
     }
+    *env_edited.borrow_mut() = Some(edited.clone());
+    // Editing the snippet makes a paste's message stale, and a save error with
+    // it, as in React, but not a Test result, which is for the fields.
+    if let Some(buffer) = &snippet_buffer {
+        let (busy, feedback, test_shown) = (busy.clone(), feedback.clone(), test_shown.clone());
+        let id = buffer.connect_changed(move |_| {
+            if !busy.get() && !test_shown.get() {
+                feedback.set_visible(false);
+            }
+        });
+        editor_handlers.keep(buffer, id);
+    }
     let edited_transport = edited;
-    transport.connect_selected_notify(move |_| edited_transport());
+    let id = transport.connect_selected_notify(move |_| edited_transport());
+    editor_handlers.keep(&transport, id);
     validate();
     // The default shown matches React: 10 seconds for a local command, 120
     // when it downloads its package first, the request timeout for a remote.
@@ -13149,15 +16602,19 @@ fn open_server_editor_prefilled(
         })
     };
     let hint_command = timeout_hint.clone();
-    command.connect_changed(move |_| hint_command());
+    let id = command.connect_changed(move |_| hint_command());
+    editor_handlers.keep(&command, id);
     let hint_args = timeout_hint.clone();
-    args.buffer().connect_changed(move |_| hint_args());
+    let id = args.buffer().connect_changed(move |_| hint_args());
+    editor_handlers.keep(&args.buffer(), id);
     let hint_transport = timeout_hint.clone();
-    transport.connect_selected_notify(move |_| hint_transport());
+    let id = transport.connect_selected_notify(move |_| hint_transport());
+    editor_handlers.keep(&transport, id);
     timeout_hint();
     let timeout_for_test = timeout.clone();
     let server_id_for_test = server_id.clone();
     let feedback_for_test = feedback.clone();
+    let test_shown_for_test = test_shown;
     let name_for_test = name.clone();
     let transport_for_test = transport.clone();
     let command_for_test = command.clone();
@@ -13165,16 +16622,19 @@ fn open_server_editor_prefilled(
     let url_for_test = url.clone();
     let cwd_for_test = cwd.clone();
     let inherit_env_for_test = inherit_env.clone();
+    let prefer_modern_for_test = prefer_modern.clone();
     let launch_for_test = launch_entries.clone();
     let launch_definition_for_test = original_launch.clone();
     let original_command_for_test = original_command.clone();
     let original_args_for_test = original_args.clone();
+    let saved_for_test = saved_entry.clone();
+    let pasted_env_for_test = pasted_env.clone();
     let plain_env_for_test = plain_env.clone();
     let exact_args_for_test = exact_args.clone();
     let busy_for_test = busy.clone();
     let generation_for_test = generation.clone();
     let validate_for_test = validate.clone();
-    test.connect_clicked(move |_| {
+    let id = test.connect_clicked(move |_| {
         let Some(timeout_ms) = timeout_value(&timeout_for_test.text()) else {
             validate_for_test();
             return;
@@ -13185,6 +16645,7 @@ fn open_server_editor_prefilled(
         feedback_for_test.remove_css_class("error");
         feedback_for_test.add_css_class("success");
         feedback_for_test.set_visible(true);
+        test_shown_for_test.set(true);
         let mut fields = collect_server_fields(
             &name_for_test,
             &transport_for_test,
@@ -13195,6 +16656,8 @@ fn open_server_editor_prefilled(
             &inherit_env_for_test,
         );
         fields.initialize_timeout_ms = timeout_ms;
+        // Test the handshake the server will actually get once saved.
+        fields.prefer_modern = Some(prefer_modern_for_test.is_active());
         let binding_changed =
             fields.command != original_command_for_test || fields.args != original_args_for_test;
         let launch_values = launch_for_test
@@ -13213,6 +16676,9 @@ fn open_server_editor_prefilled(
             .collect::<Vec<_>>();
         let launch_definition = launch_definition_for_test.clone();
         let env_edits = plain_env_for_test.as_ref().map(collect_plain_env);
+        let before = saved_for_test.clone();
+        let snapshot = editor_snapshot(secrets_generation, &pasted_env_for_test);
+        let pasted = pasted_env_for_test.collect();
         // Plain environment rows come and go, so they are compared instead.
         let (started, env_at_start, plain_env) = (
             generation_for_test.get(),
@@ -13222,6 +16688,7 @@ fn open_server_editor_prefilled(
         let generation = generation_for_test.clone();
         let server_id = server_id_for_test.clone();
         let feedback = feedback_for_test.clone();
+        let test_shown = test_shown_for_test.clone();
         let busy = busy_for_test.clone();
         let validate = validate_for_test.clone();
         gtk::glib::spawn_future_local(async move {
@@ -13230,13 +16697,19 @@ fn open_server_editor_prefilled(
                 if let Some(error) = editor_gate::hold() {
                     return Err(error);
                 }
-                let mut entry = crate::registry_controller::server_entry_for_probe(
-                    server_id.as_deref(),
-                    fields,
-                )?;
-                if let Some(edits) = env_edits {
-                    crate::registry_controller::apply_plain_env(&mut entry, edits)?;
-                }
+                let mut entry = if let Some(before) = &before {
+                    crate::registry_controller::draft_editor_rows(
+                        before, fields, env_edits, pasted, &snapshot,
+                    )?
+                } else {
+                    crate::registry_controller::server_entry_for_probe(
+                        server_id.as_deref(),
+                        fields,
+                        env_edits,
+                        &[],
+                        &pasted,
+                    )?
+                };
                 if !binding_changed {
                     if entry.launch.is_none() {
                         entry.launch = launch_definition;
@@ -13253,19 +16726,33 @@ fn open_server_editor_prefilled(
                         }
                     }
                 }
-                Ok::<_, String>(crate::server_runtime::probe_one_bounded(&entry))
+                let cleared = if let Some(before) = &before {
+                    let registry = crate::registry_controller::read_registry_exact_or_default()?;
+                    let cleared = crate::registry_controller::apply_probe_renames(
+                        &registry, before, &mut entry, &snapshot,
+                    )?;
+                    crate::registry_controller::validate_editor_probe(Some(before), &mut entry)?;
+                    cleared
+                } else {
+                    Default::default()
+                };
+                Ok::<_, String>(crate::server_runtime::probe_editor_bounded(&entry, cleared))
             })
             .await;
             busy.set(false);
-            validate();
             // Like React, a result for settings edited since is discarded.
             if generation.get() != started
                 || plain_env.as_ref().map(collect_plain_env) != env_at_start
             {
                 feedback.set_visible(false);
+                validate();
                 return;
             }
+            validate();
             feedback.set_visible(true);
+            // The result replaces whatever showed meanwhile, such as a paste
+            // refusal, so only connection edits make it stale again.
+            test_shown.set(true);
             match result {
                 Ok(Ok(probe)) if probe.ok => {
                     l10n::bind_formatted_label(
@@ -13315,15 +16802,22 @@ fn open_server_editor_prefilled(
             }
         });
     });
+    editor_handlers.keep(&test, id);
 
-    let editor_for_save = editor.clone();
+    // Weak for the same reason as Cancel; a save in progress holds it.
+    let editor_for_save = editor.downgrade();
     let launch_for_save = launch_entries.clone();
     let original_launch_for_save = original_launch.clone();
     let original_command_for_save = original_command.clone();
     let original_args_for_save = original_args.clone();
     let busy_for_save = busy;
     let validate_for_save = validate;
-    save.connect_clicked(move |_| {
+    if let Some((_, _, error)) = approval_retry {
+        feedback.set_label(&error);
+        feedback.add_css_class("error");
+        feedback.set_visible(true);
+    }
+    let id = save.connect_clicked(move |_| {
         let Some(timeout_ms) = timeout_value(&timeout.text()) else {
             validate_for_save();
             return;
@@ -13344,6 +16838,7 @@ fn open_server_editor_prefilled(
         fields.initialize_timeout_ms = timeout_ms;
         fields.sync_local_only = local_only.is_active();
         fields.hide_prompts = Some(hide_prompts.is_active());
+        fields.prefer_modern = Some(prefer_modern.is_active());
         let binding_changed =
             fields.command != original_command_for_save || fields.args != original_args_for_save;
         let launch_values = launch_for_save
@@ -13362,17 +16857,19 @@ fn open_server_editor_prefilled(
             .collect::<Vec<_>>();
         let launch_definition = original_launch_for_save.clone();
         let display_name = fields.name.trim().to_string();
-        let (env, keychain) = pasted_env
-            .as_ref()
-            .map(PastedEnvSection::collect)
-            .unwrap_or_default();
+        let env = pasted_env.collect();
         let env_edits = plain_env.as_ref().map(collect_plain_env);
+        let mut snapshot = editor_snapshot(secrets_generation, &pasted_env);
+        snapshot.retry_reference_approval = retry_reference_approval;
         let page = page.clone();
         let busy = busy_for_save.clone();
         let validate = validate_for_save.clone();
         let feedback = feedback.clone();
-        let editor = editor_for_save.clone();
+        let Some(editor) = editor_for_save.upgrade() else {
+            return;
+        };
         gtk::glib::spawn_future_local(async move {
+            let reopen_id = server_id.clone();
             let update = gtk::gio::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(error) = editor_gate::hold() {
@@ -13388,50 +16885,85 @@ fn open_server_editor_prefilled(
                 }
                 match server_id {
                     Some(server_id) => {
-                        let mut registry =
-                            crate::registry_controller::update_server_fields_and_env(
-                                &server_id, fields, env_edits,
-                            )?;
-                        if !binding_changed {
-                            registry = save_launch_entries(&server_id, &launch_values, registry)?;
+                        if snapshot.secrets_generation.is_none() {
+                            return Err(crate::i18n::lookup(
+                                crate::registry_controller::EDITOR_SAVE_RACE,
+                            ));
                         }
-                        Ok((registry, Vec::new(), Vec::new()))
+                        let save = crate::registry_controller::commit_server_edit_outcome(
+                            &server_id,
+                            &snapshot,
+                            |before| {
+                                let mut entry = crate::registry_controller::draft_editor_rows(
+                                    before, fields, env_edits, env, &snapshot,
+                                )?;
+                                if !binding_changed {
+                                    entry.launch = entry
+                                        .launch
+                                        .map(|launch| launch_with_values(launch, &launch_values));
+                                }
+                                Ok(entry)
+                            },
+                            |edit| Ok(crate::registry::update(edit)?.0),
+                        )?;
+                        Ok((save.registry, Vec::new(), Vec::new(), save.approval_error))
                     }
-                    None if env.is_empty() => {
-                        let mut registry = if !binding_changed {
-                            match launch_definition {
-                                Some(launch) => crate::registry_controller::add_server_with_launch(
-                                    fields, launch,
-                                )?,
-                                None => crate::registry_controller::add_server(fields)?,
-                            }
-                        } else {
-                            crate::registry_controller::add_server(fields)?
-                        };
-                        if !binding_changed {
-                            if let Some(id) =
-                                registry.servers.last().map(|server| server.id.clone())
-                            {
-                                registry = save_launch_entries(&id, &launch_values, registry)?;
-                            }
-                        }
-                        Ok((registry, Vec::new(), Vec::new()))
+                    None if plain_add(
+                        env.is_empty(),
+                        binding_changed,
+                        launch_definition.is_some(),
+                    ) =>
+                    {
+                        let registry = crate::registry_controller::add_server(fields)?;
+                        Ok((registry, Vec::new(), Vec::new(), None))
                     }
                     None => {
-                        let outcome = crate::registry_controller::add_snippet_server_choices(
-                            fields, env, &keychain,
+                        // All or nothing: a failure leaves the editor open with its values.
+                        // A preset's or a Duplicate's launch inputs stay when the paste
+                        // left the command alone, saved in the same step as the rows.
+                        let launch = launch_definition
+                            .filter(|_| !binding_changed)
+                            .map(|launch| launch_with_values(launch, &launch_values));
+                        let outcome = crate::registry_controller::add_server_with_values(
+                            fields,
+                            env,
+                            crate::registry_controller::EntryExtras {
+                                launch,
+                                ..Default::default()
+                            },
                         )?;
                         Ok::<_, String>((
                             outcome.registry,
                             outcome.declared_without_value,
-                            outcome.failed,
+                            Vec::new(),
+                            None,
                         ))
                     }
                 }
             })
             .await;
             match update {
-                Ok(Ok((registry, declared_without_value, failed_env))) => {
+                Ok(Ok((registry, _, _, Some(error)))) => {
+                    let retry = reopen_id.as_ref().and_then(|id| {
+                        registry
+                            .servers
+                            .iter()
+                            .find(|entry| &entry.id == id)
+                            .map(|entry| {
+                                (registry.secrets_generation, entry.clone(), error.clone())
+                            })
+                    });
+                    page.render(state::RegistryState::Ready(
+                        state::RegistrySnapshot::from_registry(registry),
+                    ));
+                    if editor.is_visible() {
+                        editor.close();
+                        open_server_editor_with_approval_retry(None, reopen_id, page, None, retry);
+                    } else {
+                        page.show_feedback(&error, true);
+                    }
+                }
+                Ok(Ok((registry, declared_without_value, failed_env, None))) => {
                     page.render(state::RegistryState::Ready(
                         state::RegistrySnapshot::from_registry(registry),
                     ));
@@ -13448,18 +16980,48 @@ fn open_server_editor_prefilled(
                     }
                     editor.close();
                 }
+                // Closed while the save ran: a window toast says it on whatever
+                // page shows (a server's Overview hides the Servers list), as
+                // React's toast does.
+                Ok(Err(error)) if !editor.is_visible() => {
+                    closed_save_failed(&page, &display_name, &error);
+                }
+                Err(_) if !editor.is_visible() => {
+                    closed_save_failed(
+                        &page,
+                        &display_name,
+                        &crate::i18n::tr("the operation stopped"),
+                    );
+                }
+                // The same wording as the React dialog's error.
                 Ok(Err(error)) => {
                     l10n::bind_formatted_label(
                         &feedback,
-                        "Could not save: {value0}",
-                        &[("value0", &error.to_string())],
+                        "Couldn't save {value1}: {value2}",
+                        &[("value1", &display_name), ("value2", &error.to_string())],
                     );
+                    // The paste result may have left this label styled as a success.
+                    feedback.remove_css_class("success");
+                    feedback.add_css_class("error");
                     busy.set(false);
                     validate();
                     feedback.set_visible(true);
                 }
                 Err(_) => {
-                    l10n::bind_text(&feedback, "Could not save: the operation stopped");
+                    l10n::bind_label_with(&feedback, {
+                        let name = display_name.clone();
+                        move || {
+                            crate::i18n::trf(
+                                "Couldn't save {value1}: {value2}",
+                                &[
+                                    ("value1", &name),
+                                    ("value2", &crate::i18n::tr("the operation stopped")),
+                                ],
+                            )
+                        }
+                    });
+                    feedback.remove_css_class("success");
+                    feedback.add_css_class("error");
                     busy.set(false);
                     validate();
                     feedback.set_visible(true);
@@ -13467,8 +17029,21 @@ fn open_server_editor_prefilled(
             }
         });
     });
+    editor_handlers.keep(&save, id);
     editor.present();
     Some(editor)
+}
+
+/// A save whose editor closed before it failed. Only a window without its
+/// toast overlay falls back to the Servers page's own line.
+fn closed_save_failed(page: &ServerPage, name: &str, error: &str) {
+    let message = crate::i18n::trf(
+        "Couldn't save {value1}: {value2}",
+        &[("value1", name), ("value2", error)],
+    );
+    if !show_toast(&page.list, &message) {
+        page.show_feedback(&message, true);
+    }
 }
 
 fn apply_launch_probe_value(input: &mut crate::registry::LaunchInput, value: &str) {
@@ -13477,6 +17052,30 @@ fn apply_launch_probe_value(input: &mut crate::registry::LaunchInput, value: &st
     if !input.secret || !value.is_empty() {
         input.value = (!value.is_empty()).then(|| value.to_string());
     }
+}
+
+/// `launch` with the editor's values in its inputs, as React's dialog sends it:
+/// a typed value in the input (a secret one moves to the keychain on save), a
+/// password manager reference in its source.
+/// Whether a new server has nothing to save beside its fields. Pasted rows or
+/// kept launch inputs go through `add_server_with_values` instead, so their
+/// keychain writes and the server land together or not at all: a separate
+/// second step that failed left a half-saved server, and the retry added `name-2`.
+fn plain_add(no_rows: bool, binding_changed: bool, has_launch: bool) -> bool {
+    no_rows && (binding_changed || !has_launch)
+}
+
+fn launch_with_values(
+    mut launch: crate::registry::LaunchConfig,
+    values: &[(crate::registry::LaunchInput, String)],
+) -> crate::registry::LaunchConfig {
+    for input in &mut launch.inputs {
+        if let Some((edited, value)) = values.iter().find(|(edited, _)| edited.key == input.key) {
+            *input = edited.clone();
+            input.value = (!value.is_empty()).then(|| value.clone());
+        }
+    }
+    launch
 }
 
 fn launch_editor_value(
@@ -13564,11 +17163,15 @@ fn open_sync_settings(server_id: &str, page: &ServerPage) {
             .collect();
         gtk::glib::spawn_future_local(async move {
             let result = gtk::gio::spawn_blocking(move || {
-                if personal {
-                    crate::personal_sync::set_local_only(&id, local)?;
+                // Lock first, unlock last: if a mark fails to save, the server
+                // stays on this machine instead of syncing a value it excludes.
+                if personal && local {
+                    crate::personal_sync::set_local_only(&id, true)?;
                 }
-                for (kind, key, enabled) in marks {
-                    crate::personal_sync::set_portable(&id, &kind, &key, enabled)?;
+                // One write for every mark: a refused mark saves none of them.
+                crate::personal_sync::set_portable_many(&id, &marks)?;
+                if personal && !local {
+                    crate::personal_sync::set_local_only(&id, false)?;
                 }
                 crate::registry::load()
             })
@@ -13585,40 +17188,6 @@ fn open_sync_settings(server_id: &str, page: &ServerPage) {
         });
     });
     dialog.present();
-}
-
-fn save_launch_entries(
-    server_id: &str,
-    values: &[(crate::registry::LaunchInput, String)],
-    mut registry: crate::registry::Registry,
-) -> Result<crate::registry::Registry, String> {
-    for (input, value) in values {
-        if let Some(reference) =
-            crate::secret_refs::source(&input.unknown_fields).map_err(|e| e.to_string())?
-        {
-            registry =
-                crate::registry_controller::set_secret_reference(server_id, &input.key, reference)?;
-        } else if input.secret {
-            if value.is_empty() {
-                registry = crate::registry::update(|reg| {
-                    crate::registry_controller::apply_launch_secret_generation(
-                        reg, server_id, &input.key,
-                    )
-                })?
-                .0;
-            } else {
-                registry =
-                    crate::registry_controller::set_launch_secret(server_id, &input.key, value)?;
-            }
-        } else if input.value.as_deref().unwrap_or("") != value {
-            registry = crate::registry_controller::set_launch_input_value(
-                server_id,
-                &input.key,
-                (!value.is_empty()).then_some(value.clone()),
-            )?;
-        }
-    }
-    Ok(registry)
 }
 
 fn editor_field_data(label: &str, child: &impl IsA<gtk::Widget>) -> gtk::Box {
@@ -13832,6 +17401,7 @@ fn collect_server_fields(
         cwd: Some(cwd.text().to_string()),
         inherit_env: Some(inherit_env.is_active()),
         hide_prompts: None,
+        prefer_modern: None,
     }
 }
 
@@ -13864,6 +17434,44 @@ fn hide_prompts_field(active: bool) -> (gtk::Box, gtk::Switch) {
             .css_classes(["toolport-muted", "caption"])
             .build();
         l10n::bind_label(&widget, "Keeps this server's prompts out of your AI clients, where they often show up as slash commands. Its tools stay available.");
+        widget
+    });
+    switch.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+    row.append(&copy);
+    row.append(&switch);
+    (row, switch)
+}
+
+/// The "Prefer modern MCP" row of the server editor, matching the web dialog's
+/// switch (#1438).
+fn prefer_modern_field(active: bool) -> (gtk::Box, gtk::Switch) {
+    let switch = gtk::Switch::builder()
+        .active(active)
+        .valign(gtk::Align::Center)
+        .build();
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.set_margin_top(6);
+    let copy = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    copy.set_hexpand(true);
+    let label = {
+        let widget = gtk::Label::builder()
+            .label(crate::i18n::tr("Prefer modern MCP (2026-07-28)"))
+            .halign(gtk::Align::Start)
+            .css_classes(["toolport-field-label"])
+            .build();
+        l10n::bind_label(&widget, "Prefer modern MCP (2026-07-28)");
+        widget
+    };
+    copy.append(&label);
+    copy.append(&{
+        let widget = gtk::Label::builder()
+            .label(crate::i18n::tr("Probes the 2026-07-28 server/discover handshake before the legacy initialize, so a server that speaks both gets per-request metadata and tasks. Falls back to initialize if the server refuses discovery."))
+            .halign(gtk::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["toolport-muted", "caption"])
+            .build();
+        l10n::bind_label(&widget, "Probes the 2026-07-28 server/discover handshake before the legacy initialize, so a server that speaks both gets per-request metadata and tasks. Falls back to initialize if the server refuses discovery.");
         widget
     });
     switch.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
@@ -13932,20 +17540,22 @@ fn section_heading(title: &'static str, subtitle: &'static str) -> gtk::Box {
 }
 
 /// The environment values a paste brought into Add server, laid out like the
-/// React dialog's rows: name, value and Keychain, plus the same notice for values
-/// the paste left out (a `$TOKEN` it could not read, or a key with no value).
-/// Pasted values to save: each key, and its value when one was given.
-type PastedEnv = Vec<(String, Option<String>)>;
+/// React dialog's rows: name, key source, value or password manager reference,
+/// Keychain and "Same on every machine", plus the same notice for values the
+/// paste left out (a `$TOKEN` it could not read, or a key with no value).
 
 #[derive(Clone)]
 struct PastedEnvSection {
     section: gtk::Box,
+    heading: gtk::Box,
     list: gtk::Box,
     notice: gtk::Label,
     rows: std::rc::Rc<std::cell::RefCell<Vec<PastedEnvRow>>>,
     /// Names the paste gave no value. The notice names a row while its name is
     /// one of these and its value is empty, the same rule as the React dialog.
     missing: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<String>>>,
+    /// The editor's edit handling, run when the user changes a row.
+    edited: LateAction,
 }
 
 /// What a row's own signal handlers hold. Strong references there would form
@@ -13953,33 +17563,117 @@ struct PastedEnvSection {
 /// dialog would leave the widgets and the pasted values alive.
 struct WeakPastedEnvSection {
     section: gtk::glib::WeakRef<gtk::Box>,
+    heading: gtk::glib::WeakRef<gtk::Box>,
     list: gtk::glib::WeakRef<gtk::Box>,
     notice: gtk::glib::WeakRef<gtk::Label>,
     rows: std::rc::Weak<std::cell::RefCell<Vec<PastedEnvRow>>>,
     missing: std::rc::Weak<std::cell::RefCell<std::collections::BTreeSet<String>>>,
+    /// Emptied when the editor is destroyed, so it keeps nothing alive.
+    edited: LateAction,
 }
 
 impl WeakPastedEnvSection {
     fn upgrade(&self) -> Option<PastedEnvSection> {
         Some(PastedEnvSection {
             section: self.section.upgrade()?,
+            heading: self.heading.upgrade()?,
             list: self.list.upgrade()?,
             notice: self.notice.upgrade()?,
             rows: self.rows.upgrade()?,
             missing: self.missing.upgrade()?,
+            edited: self.edited.clone(),
         })
+    }
+
+    fn edited(&self) {
+        run_late(&self.edited);
+    }
+}
+
+/// Runs a late action once it is set.
+fn run_late(action: &LateAction) {
+    // Cloned out first: the action may set or read the cell.
+    let action = action.borrow().clone();
+    if let Some(action) = action {
+        action();
     }
 }
 
 #[derive(Clone)]
 struct PastedEnvRow {
+    stored_as: Option<String>,
     row: gtk::Box,
     key: gtk::Entry,
     value: gtk::Entry,
     keychain: gtk::CheckButton,
+    problem: gtk::Label,
+    /// "Paste a key" or "From a password manager", for a keychain value.
+    source: gtk::DropDown,
+    reference: gtk::Entry,
+    /// "Same on every machine", for a plain value.
+    sync: gtk::CheckButton,
+    /// The sync choice once the user makes one; until then sync's default shows.
+    portable: std::rc::Rc<std::cell::Cell<Option<bool>>>,
 }
 
-fn pasted_env_section() -> PastedEnvSection {
+impl PastedEnvRow {
+    fn uses_reference(&self) -> bool {
+        self.keychain.is_active() && self.source.selected() == 1
+    }
+
+    /// The password manager reference to save, once one is entered.
+    fn reference(&self) -> Option<String> {
+        let reference = self.reference.text().trim().to_string();
+        (self.uses_reference() && !reference.is_empty()).then_some(reference)
+    }
+
+    /// What "Same on every machine" shows, the React dialog's rule for a new server.
+    fn syncs(&self) -> bool {
+        let key = self.key.text();
+        if crate::personal_sync::risky_sync_env(key.trim()) {
+            return false;
+        }
+        self.portable.get().unwrap_or_else(|| {
+            !crate::personal_sync::looks_machine_local(key.trim(), &self.value.text())
+        })
+    }
+
+    fn refresh_placeholder(&self) {
+        l10n::bind_placeholder(
+            &self.value,
+            if self.keychain.is_active() && self.stored_as.is_some() {
+                "•••• (saved)"
+            } else {
+                "value"
+            },
+        );
+    }
+
+    /// Show the controls that apply to the row's current choices, as React does.
+    fn refresh_controls(&self) {
+        let secret = self.keychain.is_active();
+        self.source.set_visible(secret);
+        self.value.set_visible(!self.uses_reference());
+        self.value.set_visibility(!secret);
+        self.sync.set_visible(!secret);
+        let risky = crate::personal_sync::risky_sync_env(self.key.text().trim());
+        self.sync.set_sensitive(!risky);
+        if risky {
+            l10n::bind_tooltip(
+                &self.sync,
+                "This variable changes how programs run, so it always stays on this machine.",
+            );
+        } else {
+            l10n::unbind(&self.sync, "tooltip-text");
+            self.sync.set_tooltip_text(None);
+        }
+        // Shown, not chosen: the toggled handler records only a change the
+        // user makes, one that differs from what the row would show.
+        self.sync.set_active(self.syncs());
+    }
+}
+
+fn pasted_env_section(edited: LateAction) -> PastedEnvSection {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.add_css_class("toolport-form-section");
     section.set_visible(false);
@@ -14019,10 +17713,12 @@ fn pasted_env_section() -> PastedEnvSection {
     section.append(&list);
     PastedEnvSection {
         section,
+        heading,
         list,
         notice,
         rows: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         missing: std::rc::Rc::new(std::cell::RefCell::new(Default::default())),
+        edited,
     }
 }
 
@@ -14030,10 +17726,12 @@ impl PastedEnvSection {
     fn downgrade(&self) -> WeakPastedEnvSection {
         WeakPastedEnvSection {
             section: self.section.downgrade(),
+            heading: self.heading.downgrade(),
             list: self.list.downgrade(),
             notice: self.notice.downgrade(),
             rows: std::rc::Rc::downgrade(&self.rows),
             missing: std::rc::Rc::downgrade(&self.missing),
+            edited: self.edited.clone(),
         }
     }
 
@@ -14079,7 +17777,19 @@ impl PastedEnvSection {
     }
 
     fn add_row(&self, key_text: &str, value_text: Option<&str>, secret: bool) {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        self.add_editor_row(key_text, value_text, secret, None, "");
+    }
+
+    fn add_editor_row(
+        &self,
+        key_text: &str,
+        value_text: Option<&str>,
+        secret: bool,
+        stored: Option<&crate::registry::EnvVar>,
+        server_id: &str,
+    ) {
+        // The name and value lines; a password manager reference opens under them.
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let key = {
             let widget = gtk::Entry::builder()
                 .text(key_text)
@@ -14089,42 +17799,96 @@ impl PastedEnvSection {
             l10n::bind_placeholder(&widget, "ENV_NAME");
             widget
         };
-        let value = {
-            let widget = gtk::Entry::builder()
-                .text(value_text.unwrap_or(""))
-                .hexpand(true)
-                .visibility(!secret)
-                .input_purpose(if secret {
-                    gtk::InputPurpose::Password
-                } else {
-                    gtk::InputPurpose::FreeForm
-                })
-                .css_classes(["toolport-input"])
-                .build();
-            l10n::bind_placeholder(&widget, "value");
-            widget
-        };
+        let value = gtk::Entry::builder()
+            .text(value_text.unwrap_or(""))
+            .hexpand(true)
+            .visibility(!secret)
+            .input_purpose(if secret {
+                gtk::InputPurpose::Password
+            } else {
+                gtk::InputPurpose::FreeForm
+            })
+            .css_classes(["toolport-input"])
+            .build();
         let keychain = l10n::check_button("Keychain");
         keychain.set_active(secret);
         keychain.set_valign(gtk::Align::Center);
+        let feedback = gtk::Label::builder()
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .css_classes(["toolport-muted", "caption"])
+            .build();
+        let saved_reference = stored.and_then(|row| {
+            crate::secret_refs::source(&row.unknown_fields)
+                .ok()
+                .flatten()
+        });
+        let (source, reference_box, reference) =
+            secret_reference_fields(server_id, saved_reference, &feedback);
+        source.set_valign(gtk::Align::Center);
+        let sync = l10n::check_button("Same on every machine");
+        sync.set_valign(gtk::Align::Center);
         let remove = gtk::Button::builder()
             .icon_name("user-trash-symbolic")
             .valign(gtk::Align::Center)
             .css_classes(["flat", "toolport-destructive-icon"])
             .build();
         l10n::bind_tooltip(&remove, "Remove this value");
+        // React's order, wrapped as React's narrow dialog wraps it: the value
+        // (or the password manager reference) on its own line, then its choices.
+        key.set_hexpand(true);
+        let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        // The bearer slot's own name is internal. A saved one is shown by what
+        // it is, and keeps its name.
+        if stored.is_some_and(|row| row.key == crate::secrets::HTTP_AUTH_KEY) {
+            let label = gtk::Label::new(None);
+            l10n::bind_label(&label, crate::i18n::msg("Bearer token"));
+            label.set_hexpand(true);
+            label.set_xalign(0.0);
+            name_line.append(&label);
+            key.set_visible(false);
+        }
+        name_line.append(&key);
+        name_line.append(&source);
+        let choices_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        choices_line.append(&keychain);
+        choices_line.append(&sync);
+        choices_line.append(&remove);
+        row.append(&name_line);
+        row.append(&value);
+        row.append(&reference_box);
+        row.append(&choices_line);
+        row.append(&feedback);
+        let problem = editor_row_problem_label();
+        row.append(&problem);
+        let entry = PastedEnvRow {
+            stored_as: stored.map(|row| row.key.clone()),
+            row: row.clone(),
+            key: key.clone(),
+            value: value.clone(),
+            keychain: keychain.clone(),
+            problem,
+            source: source.clone(),
+            reference,
+            sync: sync.clone(),
+            portable: Default::default(),
+        };
         let name_accessible = {
-            let (key, value, keychain, remove) = (
+            let (key, value, keychain, source, remove) = (
                 key.downgrade(),
                 value.downgrade(),
                 keychain.downgrade(),
+                source.downgrade(),
                 remove.downgrade(),
             );
             move || {
-                let (Some(key), Some(value), Some(keychain), Some(remove)) = (
+                let (Some(key), Some(value), Some(keychain), Some(source), Some(remove)) = (
                     key.upgrade(),
                     value.upgrade(),
                     keychain.upgrade(),
+                    source.upgrade(),
                     remove.upgrade(),
                 ) else {
                     return;
@@ -14140,45 +17904,80 @@ impl PastedEnvSection {
                     "Keep {value1} in keychain",
                     &[("value1", &name)],
                 ))]);
+                source.update_property(&[gtk::accessible::Property::Label(&crate::i18n::trf(
+                    "Key source for {value1}",
+                    &[("value1", &name)],
+                ))]);
                 remove.update_property(&[gtk::accessible::Property::Label(&crate::i18n::tr(
                     "Remove this value",
                 ))]);
             }
         };
         name_accessible();
+        self.list.append(&row);
+        entry.refresh_placeholder();
+        self.rows.borrow_mut().push(entry);
+        entry_refresh(&self.downgrade(), &row.downgrade());
         {
-            let section = self.downgrade();
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
             key.connect_changed(move |_| {
                 name_accessible();
-                if let Some(section) = section.upgrade() {
-                    section.refresh_notice();
-                }
+                entry_refresh(&section, &row_ref);
+                section.edited();
             });
         }
         {
-            let value = value.downgrade();
-            keychain.connect_toggled(move |check| {
-                if let Some(value) = value.upgrade() {
-                    value.set_visibility(!check.is_active());
-                }
-            });
-        }
-        row.append(&key);
-        row.append(&value);
-        row.append(&keychain);
-        row.append(&remove);
-        self.list.append(&row);
-        self.rows.borrow_mut().push(PastedEnvRow {
-            row: row.clone(),
-            key,
-            value: value.clone(),
-            keychain,
-        });
-        {
-            let section = self.downgrade();
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
             value.connect_changed(move |_| {
-                if let Some(section) = section.upgrade() {
-                    section.refresh_notice();
+                entry_refresh(&section, &row_ref);
+                section.edited();
+            });
+        }
+        if let Some(reference) =
+            with_row(&self.downgrade(), &row.downgrade(), |r| r.reference.clone())
+        {
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
+            reference.connect_changed(move |_| {
+                entry_refresh(&section, &row_ref);
+                section.edited();
+            });
+        }
+        {
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
+            keychain.connect_toggled(move |check| {
+                // A plain value cannot come from a password manager.
+                if !check.is_active() {
+                    if let Some(source) = with_row(&section, &row_ref, |r| r.source.clone()) {
+                        source.set_selected(0);
+                    }
+                }
+                with_row(&section, &row_ref, PastedEnvRow::refresh_placeholder);
+                entry_refresh(&section, &row_ref);
+                section.edited();
+            });
+        }
+        {
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
+            source.connect_selected_notify(move |_| {
+                // Switching the source starts the value over, as in React.
+                if let Some(value) = with_row(&section, &row_ref, |r| r.value.clone()) {
+                    value.set_text("");
+                }
+                entry_refresh(&section, &row_ref);
+                section.edited();
+            });
+        }
+        {
+            let (section, row_ref) = (self.downgrade(), row.downgrade());
+            sync.connect_toggled(move |check| {
+                let Some(portable) = with_row(&section, &row_ref, |r| r.portable.clone()) else {
+                    return;
+                };
+                let shown = with_row(&section, &row_ref, PastedEnvRow::syncs);
+                // Only the user's choice; the default following the name is not an edit.
+                if shown != Some(check.is_active()) {
+                    portable.set(Some(check.is_active()));
+                    section.edited();
                 }
             });
         }
@@ -14193,6 +17992,7 @@ impl PastedEnvSection {
             section
                 .section
                 .set_visible(!section.rows.borrow().is_empty());
+            run_late(&section.edited);
         });
     }
 
@@ -14203,7 +18003,15 @@ impl PastedEnvSection {
             .rows
             .borrow()
             .iter()
-            .map(|r| (r.key.text().trim().to_string(), r.value.text().is_empty()))
+            .map(|r| {
+                // A shown value box that is empty, or a reference not entered yet.
+                let empty = if r.uses_reference() {
+                    r.reference().is_none()
+                } else {
+                    r.value.text().is_empty()
+                };
+                (r.key.text().trim().to_string(), empty)
+            })
             .filter(|(key, empty)| *empty && names.contains(key))
             .map(|(key, _)| key)
             .collect();
@@ -14220,20 +18028,108 @@ impl PastedEnvSection {
         }
     }
 
-    /// The values to save and each key's Keychain choice.
-    fn collect(&self) -> (PastedEnv, std::collections::BTreeMap<String, bool>) {
-        let mut env = Vec::new();
-        let mut keychain = std::collections::BTreeMap::new();
+    fn show_editor_problems(&self, launch: Option<&crate::registry::LaunchConfig>) -> bool {
+        let mut invalid = false;
         for row in self.rows.borrow().iter() {
-            let key = row.key.text().trim().to_string();
-            if key.is_empty() {
-                continue;
-            }
-            let value = row.value.text().to_string();
-            keychain.insert(key.clone(), row.keychain.is_active());
-            env.push((key, (!value.is_empty()).then_some(value)));
+            let key = row.key.text();
+            let key = key.trim();
+            let problem = row
+                .stored_as
+                .as_ref()
+                .and_then(|_| {
+                    crate::registry_controller::stored_row_problem(
+                        key,
+                        !row.keychain.is_active() && row.value.text().trim().is_empty(),
+                    )
+                })
+                .or_else(|| launch_name_problem(launch, key));
+            invalid |= show_editor_row_problem(&row.problem, problem);
         }
-        (env, keychain)
+        invalid
+    }
+
+    /// The rows to save, as the React dialog collects them.
+    fn collect(&self) -> Vec<crate::registry_controller::ValueRow> {
+        self.rows
+            .borrow()
+            .iter()
+            .map(|row| crate::registry_controller::ValueRow {
+                key: row.key.text().trim().to_string(),
+                value: if row.uses_reference() {
+                    String::new()
+                } else {
+                    row.value.text().to_string()
+                },
+                secret: row.keychain.is_active(),
+                reference: row.reference(),
+                portable: row.portable.get(),
+            })
+            .collect()
+    }
+}
+
+fn editor_row_problem_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["error", "caption"])
+        .build()
+}
+
+fn show_editor_row_problem(label: &gtk::Label, problem: Option<&'static str>) -> bool {
+    if let Some(problem) = problem {
+        l10n::bind_text(label, problem);
+    }
+    label.set_visible(problem.is_some());
+    problem.is_some()
+}
+
+fn launch_name_problem(
+    launch: Option<&crate::registry::LaunchConfig>,
+    key: &str,
+) -> Option<&'static str> {
+    launch
+        .filter(|launch| launch.inputs.iter().any(|input| input.key == key))
+        .map(|_| crate::registry_controller::NAME_USED_BY_ARGUMENT)
+}
+
+fn editor_snapshot(
+    secrets_generation: Option<u64>,
+    section: &PastedEnvSection,
+) -> crate::registry_controller::EditorSnapshot {
+    let stored_rows = section
+        .rows
+        .borrow()
+        .iter()
+        .filter_map(|row| Some((row.stored_as.clone()?, row.key.text().trim().to_string())))
+        .collect();
+    crate::registry_controller::EditorSnapshot {
+        secrets_generation,
+        stored_rows,
+        ..Default::default()
+    }
+}
+
+/// Run `f` on the row whose box is `row`, if the section and row still exist.
+fn with_row<T>(
+    section: &WeakPastedEnvSection,
+    row: &gtk::glib::WeakRef<gtk::Box>,
+    f: impl FnOnce(&PastedEnvRow) -> T,
+) -> Option<T> {
+    let (section, row) = (section.upgrade()?, row.upgrade()?);
+    let rows = section.rows.borrow();
+    rows.iter().find(|r| r.row == row).map(f)
+}
+
+/// Bring a row's controls and the section's notice up to date.
+fn entry_refresh(section: &WeakPastedEnvSection, row: &gtk::glib::WeakRef<gtk::Box>) {
+    // Cloned out first: refreshing changes widgets whose handlers read the rows.
+    if let Some(entry) = with_row(section, row, PastedEnvRow::clone) {
+        entry.refresh_controls();
+    }
+    if let Some(section) = section.upgrade() {
+        section.refresh_notice();
     }
 }
 
@@ -14243,6 +18139,7 @@ struct PlainEnvRow {
     row: gtk::Box,
     key: gtk::Entry,
     value: gtk::Entry,
+    problem: gtk::Label,
     local: Option<gtk::CheckButton>,
     /// Set once the user flips "This machine only"; until then the box follows
     /// the saved choice, or sync's default for a new name.
@@ -14251,24 +18148,63 @@ struct PlainEnvRow {
 
 type PlainEnvRows = std::rc::Rc<std::cell::RefCell<Vec<PlainEnvRow>>>;
 
-fn plain_env_section(values: &[state::PlainEnvView], personal: bool) -> (gtk::Box, PlainEnvRows) {
+fn plain_env_section(
+    values: &[state::PlainEnvView],
+    personal: bool,
+    transport: gtk::DropDown,
+    edited: LateAction,
+) -> (gtk::Box, PlainEnvRows) {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.add_css_class("toolport-form-section");
-    section.append(&section_heading(crate::i18n::msg("Environment"), crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.")));
+    let local_heading = section_heading(
+        crate::i18n::msg("Environment"),
+        crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag."),
+    );
+    let remote_heading = section_heading(crate::i18n::msg("Bearer token"), crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."));
+    section.append(&local_heading);
+    section.append(&remote_heading);
+    let update_heading = move |transport: &gtk::DropDown| {
+        local_heading.set_visible(transport.selected() == 0);
+        remote_heading.set_visible(transport.selected() != 0);
+    };
+    update_heading(&transport);
+    transport.connect_selected_notify(update_heading);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&list);
     let rows: PlainEnvRows = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for saved in values {
-        add_plain_env_row(&list, &rows, Some(saved.clone()), personal);
+        add_plain_env_row(
+            &list,
+            &rows,
+            Some(saved.clone()),
+            personal,
+            &transport,
+            &edited,
+        );
     }
     let add = l10n::button("Add value");
     add.add_css_class("toolport-secondary-action");
     add.set_halign(gtk::Align::Start);
     let list_for_add = list.clone();
     let rows_for_add = rows.clone();
+    let transport = transport.downgrade();
     add.connect_clicked(move |_| {
-        let key = add_plain_env_row(&list_for_add, &rows_for_add, None, personal);
+        let Some(transport) = transport.upgrade() else {
+            return;
+        };
+        let key = add_plain_env_row(
+            &list_for_add,
+            &rows_for_add,
+            None,
+            personal,
+            &transport,
+            &edited,
+        );
+        if transport.selected() != 0 {
+            key.set_text("Authorization");
+        }
         key.grab_focus();
+        run_late(&edited);
     });
     section.append(&add);
     (section, rows)
@@ -14279,6 +18215,8 @@ fn add_plain_env_row(
     rows: &PlainEnvRows,
     saved: Option<state::PlainEnvView>,
     personal: bool,
+    transport: &gtk::DropDown,
+    edited: &LateAction,
 ) -> gtk::Entry {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -14298,6 +18236,30 @@ fn add_plain_env_row(
         l10n::bind_placeholder(&widget, "Value");
         widget
     };
+    let visibility = {
+        let (key, value, transport) = (key.downgrade(), value.downgrade(), transport.downgrade());
+        move || {
+            if let (Some(key), Some(value), Some(transport)) =
+                (key.upgrade(), value.upgrade(), transport.upgrade())
+            {
+                let name = key.text();
+                let bearer = name.trim().eq_ignore_ascii_case("authorization")
+                    || name.trim() == crate::secrets::HTTP_AUTH_KEY;
+                value.set_visibility(transport.selected() == 0 || !bearer);
+            }
+        }
+    };
+    visibility();
+    let visibility_for_key = visibility.clone();
+    key.connect_changed(move |_| visibility_for_key());
+    let handler = transport.connect_selected_notify(move |_| visibility());
+    let transport = transport.downgrade();
+    let handler = std::cell::Cell::new(Some(handler));
+    row.connect_destroy(move |_| {
+        if let (Some(transport), Some(handler)) = (transport.upgrade(), handler.take()) {
+            transport.disconnect(handler);
+        }
+    });
     let remove = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .tooltip_text(crate::i18n::tr("Remove this value"))
@@ -14313,15 +18275,22 @@ fn add_plain_env_row(
         let check = l10n::check_button("This machine only");
         row.append(&check);
         let setting = std::rc::Rc::new(std::cell::Cell::new(false));
+        // Weak: these run from the key and value fields' own handlers, which
+        // would otherwise keep the row alive after the editor closes.
         let refresh = {
             let (key, value, check, touched, setting) = (
-                key.clone(),
-                value.clone(),
-                check.clone(),
+                key.downgrade(),
+                value.downgrade(),
+                check.downgrade(),
                 touched.clone(),
                 setting.clone(),
             );
             move || {
+                let (Some(key), Some(value), Some(check)) =
+                    (key.upgrade(), value.upgrade(), check.upgrade())
+                else {
+                    return;
+                };
                 let name = key.text();
                 let name = name.trim();
                 let risky = crate::personal_sync::risky_sync_env(name);
@@ -14352,26 +18321,46 @@ fn add_plain_env_row(
         key.connect_changed(move |_| on_key());
         value.connect_changed(move |_| refresh());
         let touched = touched.clone();
+        let edited = edited.clone();
         check.connect_toggled(move |_| {
             if !setting.get() {
                 touched.set(true);
+                run_late(&edited);
             }
         });
         check
     });
+    for entry in [&key, &value] {
+        let edited = edited.clone();
+        entry.connect_changed(move |_| run_late(&edited));
+    }
+    let problem = editor_row_problem_label();
+    row.append(&problem);
     list.append(&row);
     rows.borrow_mut().push(PlainEnvRow {
         row: row.clone(),
         key: key.clone(),
         value,
+        problem,
         local,
         touched,
     });
-    let list = list.clone();
-    let rows_for_remove = rows.clone();
+    // Weak: the button is inside the row it removes.
+    let (list, row, rows_for_remove) = (
+        list.downgrade(),
+        row.downgrade(),
+        std::rc::Rc::downgrade(rows),
+    );
+    let edited = edited.clone();
     remove.connect_clicked(move |_| {
+        let (Some(list), Some(row)) = (list.upgrade(), row.upgrade()) else {
+            return;
+        };
         list.remove(&row);
-        rows_for_remove.borrow_mut().retain(|r| r.row != row);
+        if let Some(rows) = rows_for_remove.upgrade() {
+            rows.borrow_mut().retain(|r| r.row != row);
+        }
+        run_late(&edited);
     });
     key
 }
@@ -14686,6 +18675,7 @@ pub(super) enum StatusTone {
     Info,
     Success,
     Warning,
+    Danger,
 }
 
 impl StatusTone {
@@ -14695,6 +18685,7 @@ impl StatusTone {
             Self::Info => "status-info",
             Self::Success => "status-success",
             Self::Warning => "status-warning",
+            Self::Danger => "status-danger",
         }
     }
 
@@ -14703,6 +18694,7 @@ impl StatusTone {
             Self::Info => "dialog-information-symbolic",
             Self::Success => "object-select-symbolic",
             Self::Warning => "dialog-warning-symbolic",
+            Self::Danger => "dialog-error-symbolic",
         }
     }
 }
@@ -14788,11 +18780,21 @@ impl StatusCard {
 
     /// Shows `title` and `detail` (hidden when empty) in `tone`.
     pub(super) fn show(&self, tone: StatusTone, title: &str, detail: &str) {
-        for other in [StatusTone::Info, StatusTone::Success, StatusTone::Warning] {
+        self.show_with_icon(tone, tone.icon(), title, detail);
+    }
+
+    /// [`Self::show`] with React's icon for this message instead of the tone's.
+    pub(super) fn show_with_icon(&self, tone: StatusTone, icon: &str, title: &str, detail: &str) {
+        for other in [
+            StatusTone::Info,
+            StatusTone::Success,
+            StatusTone::Warning,
+            StatusTone::Danger,
+        ] {
             self.root.remove_css_class(other.class());
         }
         self.root.add_css_class(tone.class());
-        self.tile.set_icon_name(Some(tone.icon()));
+        self.tile.set_icon_name(Some(icon));
         self.title.set_label(title);
         self.detail.set_label(detail);
         self.detail.set_visible(!detail.is_empty());
@@ -14800,6 +18802,26 @@ impl StatusCard {
             gtk::accessible::Property::Label(title),
             gtk::accessible::Property::Description(detail),
         ]);
+    }
+
+    /// The card whose title is `title`, if it is one. Lets a page keep its
+    /// card as the title label it always had.
+    fn from_title(title: &gtk::Label) -> Option<Self> {
+        let copy = title.parent()?;
+        let mut root = copy.parent();
+        while let Some(widget) = root.as_ref() {
+            if widget.has_css_class("toolport-status-card") {
+                break;
+            }
+            root = widget.parent();
+        }
+        Some(Self {
+            root: root?.downcast().ok()?,
+            tile: copy.prev_sibling()?.downcast().ok()?,
+            title: title.clone(),
+            detail: title.next_sibling()?.downcast().ok()?,
+            actions: gtk::Box::new(gtk::Orientation::Horizontal, 0),
+        })
     }
 }
 
@@ -14861,6 +18883,21 @@ fn state_card_formatted(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn approval_countdown_rounds_up_like_react() {
+        let seconds = super::countdown_seconds;
+        assert_eq!(seconds(120_000, 0), 120);
+        assert_eq!(seconds(120_000, 1), 120);
+        assert_eq!(seconds(120_000, 119_001), 1, "the last second reads 1s");
+        assert_eq!(seconds(120_000, 119_999), 1);
+        assert_eq!(seconds(120_000, 120_000), 0);
+        assert_eq!(
+            seconds(120_000, 130_000),
+            0,
+            "an expired prompt stays at 0s"
+        );
+    }
+
+    #[test]
     fn t3_settings_watch_polls_only_while_t3_code_settings_exist() {
         let mut watch = super::T3SettingsWatch::default();
         assert!(!watch.polls(), "nothing checked yet");
@@ -14895,6 +18932,23 @@ mod tests {
         );
     }
 
+    /// A disconnect's notice reads as React's: "Still connected until restart", then the
+    /// restart line, what was put back and the other warnings.
+    #[test]
+    fn disconnect_notice_matches_react() {
+        let (title, text) = super::removal_notice(
+            "Cursor",
+            "Disconnected Toolport from Cursor and put back 2 servers.".into(),
+            vec!["could not remove the revoked keychain token: locked".into()],
+        );
+        assert_eq!(title, "Still connected until restart");
+        assert_eq!(
+            text,
+            "Restart Cursor so it stops loading Toolport. Disconnected Toolport from Cursor \
+             and put back 2 servers. could not remove the revoked keychain token: locked"
+        );
+    }
+
     /// A pasted command's arguments reach GTK's save path exactly, including an
     /// empty and a padded one the one-per-line box cannot show.
     #[test]
@@ -14918,6 +18972,7 @@ mod tests {
                 cwd: None,
                 inherit_env: None,
                 hide_prompts: None,
+                prefer_modern: None,
             };
             crate::registry_controller::add_snippet_server_choices(
                 fields,
@@ -14943,7 +18998,7 @@ mod tests {
         use super::*;
         gtk::init().expect("this regression runs inside omabox");
         let window = gtk::Window::new();
-        let section = pasted_env_section();
+        let section = pasted_env_section(Default::default());
         let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
         shell.append(&section.section);
         // Like the editor's Cancel button, a handler that keeps its window alive.
@@ -14987,6 +19042,10 @@ mod tests {
             .upgrade()
             .unwrap()
             .last_child()
+            // The problem label ends the row; the feedback caption and choices line come before it.
+            .and_then(|problem| problem.prev_sibling())
+            .and_then(|feedback| feedback.prev_sibling())
+            .and_then(|line| line.last_child())
             .and_downcast::<gtk::Button>()
             .unwrap();
         remove.emit_clicked();
@@ -15014,6 +19073,259 @@ mod tests {
             removed.upgrade().is_none(),
             "a removed row outlived the dialog"
         );
+    }
+
+    /// Every change the user makes to a value row runs the editor's edit
+    /// handling, which hides a stale save error, as React's rows clear theirs.
+    #[test]
+    #[ignore = "requires GTK; explicitly run in the isolated omabox session"]
+    fn value_row_edits_run_the_editor_edit_handling() {
+        use super::*;
+        gtk::init().expect("this regression runs inside omabox");
+        let counter = || {
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let action: LateAction = Default::default();
+            let seen = count.clone();
+            *action.borrow_mut() = Some(std::rc::Rc::new(move || seen.set(seen.get() + 1)));
+            (action, count)
+        };
+        // A button by its label or tooltip, anywhere under `root`.
+        fn button(root: &gtk::Widget, label: &str) -> gtk::Button {
+            let mut stack = vec![root.clone()];
+            while let Some(widget) = stack.pop() {
+                if let Some(b) = widget.downcast_ref::<gtk::Button>() {
+                    if b.label().as_deref() == Some(label)
+                        || b.tooltip_text().as_deref() == Some(label)
+                    {
+                        return b.clone();
+                    }
+                }
+                let mut child = widget.first_child();
+                while let Some(node) = child {
+                    child = node.next_sibling();
+                    stack.push(node);
+                }
+            }
+            panic!("no {label} button");
+        }
+        let window = gtk::Window::new();
+        let (edited, count) = counter();
+        let section = pasted_env_section(edited);
+        window.set_child(Some(&section.section));
+        section.fill(&[
+            crate::clients::SnippetEnvVar {
+                key: "API_KEY".into(),
+                value: Some("sk-live-SECRET42".into()),
+            },
+            crate::clients::SnippetEnvVar {
+                key: "REGION".into(),
+                value: Some("eu".into()),
+            },
+        ]);
+        window.present();
+        let rows = section.rows.borrow().clone();
+        let (api, region) = (rows[0].clone(), rows[1].clone());
+        let changed = |what: &str, change: &dyn Fn()| {
+            let before = count.get();
+            change();
+            assert!(count.get() > before, "{what} left a stale error");
+        };
+        changed("the key source", &|| api.source.set_selected(1));
+        changed("the reference", &|| {
+            api.reference.set_text("op://Private/Server/key")
+        });
+        changed("Keychain", &|| api.keychain.set_active(false));
+        changed("the value", &|| api.value.set_text("typed"));
+        changed("the name", &|| api.key.set_text("API_TOKEN"));
+        changed("Same on every machine", &|| {
+            region.sync.set_active(!region.sync.is_active())
+        });
+        let remove = button(region.row.upcast_ref(), "Remove this value");
+        changed("removing a row", &|| remove.emit_clicked());
+        window.destroy();
+
+        // Edit server's plain values do the same.
+        let window = gtk::Window::new();
+        let (edited, count) = counter();
+        let saved = state::PlainEnvView {
+            key: "REGION".into(),
+            value: "eu".into(),
+            portable: None,
+        };
+        let (plain, rows) = plain_env_section(
+            &[saved],
+            true,
+            gtk::DropDown::from_strings(&["stdio"]),
+            edited,
+        );
+        window.set_child(Some(&plain));
+        window.present();
+        let row = rows.borrow()[0].clone();
+        let changed = |what: &str, change: &dyn Fn()| {
+            let before = count.get();
+            change();
+            assert!(count.get() > before, "{what} left a stale error");
+        };
+        changed("the value", &|| row.value.set_text("us"));
+        changed("the name", &|| row.key.set_text("ZONE"));
+        let local = row.local.clone().expect("a personal sync row");
+        changed("This machine only", &|| {
+            local.set_active(!local.is_active())
+        });
+        changed("adding a value", &|| {
+            button(plain.upcast_ref(), "Add value").emit_clicked()
+        });
+        changed("removing a value", &|| {
+            button(plain.upcast_ref(), "Remove this value").emit_clicked()
+        });
+        window.destroy();
+    }
+
+    /// The pasted rows offer what the React dialog's rows do, in its order:
+    /// key source and password manager reference for a keychain value, "Same on
+    /// every machine" for a plain one, and the same defaults.
+    #[test]
+    #[ignore = "requires GTK; explicitly run in the isolated omabox session"]
+    fn pasted_rows_offer_the_react_choices() {
+        use super::*;
+        gtk::init().expect("this regression runs inside omabox");
+        let window = gtk::Window::new();
+        let section = pasted_env_section(Default::default());
+        window.set_child(Some(&section.section));
+        let var = |key: &str, value: Option<&str>| crate::clients::SnippetEnvVar {
+            key: key.into(),
+            value: value.map(Into::into),
+        };
+        section.fill(&[
+            var("API_KEY", Some("sk-live-SECRET42")),
+            var("REGION", Some("eu")),
+            var("NODE_OPTIONS", Some("--max-old-space-size=4096")),
+            var("TOKEN", None),
+        ]);
+        window.present();
+        let rows = section.rows.borrow().clone();
+        let [api, region, node, token] = [0, 1, 2, 3].map(|i| rows[i].clone());
+        // Lines flattened: a box's children in order, any other widget itself.
+        let line: Vec<gtk::Widget> = {
+            let mut children = Vec::new();
+            let mut line = api.row.first_child();
+            while let Some(current) = line {
+                line = current.next_sibling();
+                if current.is::<gtk::Box>() && current.first_child().is_some() {
+                    let mut child = current.first_child();
+                    while let Some(widget) = child {
+                        child = widget.next_sibling();
+                        children.push(widget);
+                    }
+                } else {
+                    children.push(current);
+                }
+            }
+            children
+        };
+        let reference_box = api.reference.parent().unwrap().upcast::<gtk::Widget>();
+        let position = |widget: &gtk::Widget| line.iter().position(|w| w == widget);
+        let order = [
+            api.key.clone().upcast(),
+            api.source.clone().upcast(),
+            api.value.clone().upcast(),
+            api.keychain.clone().upcast(),
+            api.sync.clone().upcast(),
+        ]
+        .map(|widget| position(&widget).expect("a row control"));
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "React's order: name, source, value, Keychain, sync, remove: {order:?}"
+        );
+        // The password manager reference comes before the row's choices too.
+        let reference_at = line
+            .iter()
+            .position(|w| w.is_ancestor(&reference_box) || *w == reference_box)
+            .expect("the reference fields");
+        assert!(order[2] < reference_at && reference_at < order[3]);
+        assert!(line[order[4] + 1].is::<gtk::Button>(), "remove comes last");
+        // A keychain value: source shown, value hidden as typed, no sync choice.
+        assert!(api.source.is_visible() && !api.sync.is_visible());
+        assert!(!EntryExt::is_visible(&api.value));
+        // Plain values: sync's default, and a variable that changes how programs
+        // run always stays on this machine.
+        assert!(region.sync.is_visible() && region.sync.is_active() && region.sync.is_sensitive());
+        assert!(!region.source.is_visible());
+        assert!(!node.sync.is_active() && !node.sync.is_sensitive());
+        assert!(node.sync.tooltip_text().is_some());
+        assert!(section.notice.is_visible());
+        // A password manager reference replaces the value and fills the gap.
+        token.source.set_selected(1);
+        assert!(!WidgetExt::is_visible(&token.value));
+        assert!(section.notice.is_visible(), "no reference entered yet");
+        token.reference.set_text("op://Private/Server/token");
+        assert!(!section.notice.is_visible());
+        api.source.set_selected(1);
+        assert_eq!(api.value.text(), "", "switching the source starts over");
+        api.source.set_selected(0);
+        api.value.set_text("typed");
+        // A choice the user makes is kept; an untouched default is left to sync.
+        region.sync.set_active(false);
+        assert!(!region.sync.is_active());
+        api.keychain.set_active(false);
+        assert_eq!(api.source.selected(), 0);
+        assert!(api.sync.is_visible() && EntryExt::is_visible(&api.value));
+        let saved = section.collect();
+        let row = |key: &str| saved.iter().find(|r| r.key == key).unwrap().clone();
+        assert_eq!(row("REGION").portable, Some(false));
+        assert_eq!(row("NODE_OPTIONS").portable, None);
+        assert_eq!(
+            row("TOKEN").reference.as_deref(),
+            Some("op://Private/Server/token")
+        );
+        assert!(row("TOKEN").secret && row("TOKEN").value.is_empty());
+        assert_eq!(
+            (row("API_KEY").secret, row("API_KEY").value.as_str()),
+            (false, "typed")
+        );
+        let stored = |key: &str| crate::registry::EnvVar {
+            key: key.into(),
+            value: None,
+            secret: true,
+            unknown_fields: Default::default(),
+        };
+        section.clear();
+        section.add_editor_row("FIRST", None, true, Some(&stored("FIRST")), "editor");
+        section.add_editor_row("SECOND", None, true, Some(&stored("SECOND")), "editor");
+        let first = section.rows.borrow()[0].clone();
+        let second = section.rows.borrow()[1].clone();
+        assert_eq!(
+            first.value.placeholder_text().as_deref(),
+            Some("•••• (saved)")
+        );
+
+        first.keychain.set_active(false);
+        second.key.set_text("");
+        assert!(section.show_editor_problems(None));
+        assert_eq!(first.value.placeholder_text().as_deref(), Some("value"));
+        assert!(first.problem.is_visible());
+        assert_eq!(
+            first.problem.label(),
+            "Enter a value, or leave it in the keychain."
+        );
+        assert!(second.problem.is_visible());
+        assert_eq!(
+            second.problem.label(),
+            "Give this variable a name, or remove it."
+        );
+
+        first.keychain.set_active(true);
+        assert_eq!(
+            first.value.placeholder_text().as_deref(),
+            Some("•••• (saved)")
+        );
+        assert!(section.show_editor_problems(None));
+        assert!(!first.problem.is_visible());
+        assert!(second.problem.is_visible());
+        second.key.set_text("SECOND");
+        assert!(!section.show_editor_problems(None));
+        assert!(!second.problem.is_visible());
+        window.destroy();
     }
 
     /// The arguments box keeps a pasted list exactly until the user edits it.
@@ -15693,6 +20005,199 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn safety_off_shows_unblocked_tool_changes_as_history_only() {
+        use super::*;
+        use crate::registry::SafetyLevel;
+        let data = crate::registry::DataDirTestEnv::new("gtk-safety-off-tool-changes");
+        adw::init().unwrap();
+        let app = adw::Application::builder().build();
+        let page = ActivityPage::new(&app);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let change = |tool: &str, blocked: bool, historical: bool| {
+            let mut event = serde_json::json!({
+                "type": "tool_drift", "server": "atlassian", "tool": format!("atlassian__{tool}"),
+                "change": "changed", "changed_fields": ["description"], "severity": "info",
+                "ts": now, "blocked": blocked, "new_fp": format!("v3:{tool}"),
+            });
+            if blocked {
+                event["blocked_profiles"] = serde_json::json!(["work"]);
+            }
+            if historical {
+                event["historical"] = serde_json::json!(true);
+            }
+            event
+        };
+        let unblocked = vec![
+            change("get_issue", false, false),
+            change("search", false, true),
+        ];
+        let mut with_blocked = unblocked.clone();
+        with_blocked.push(change("delete_issue", true, false));
+        let render = |level: SafetyLevel, floor: SafetyLevel, events: &[serde_json::Value]| {
+            let mut registry = crate::registry::Registry::default();
+            registry.set_safety_level(level);
+            registry.team_min_safety_level = floor;
+            std::fs::write(
+                data.dir.join("registry.json"),
+                serde_json::to_vec(&registry).unwrap(),
+            )
+            .unwrap();
+            let mut snapshot = state::load_activity_snapshot().unwrap();
+            assert_eq!(
+                snapshot.tool_change_reviews,
+                level.max(floor) != SafetyLevel::Off
+            );
+            snapshot.security_events = events.to_vec();
+            *page.last_snapshot.borrow_mut() = Some(snapshot);
+            page.render_security();
+            let mut labels = Vec::new();
+            collect_labels(page.security_list.upcast_ref(), &mut labels);
+            labels
+                .iter()
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let asks = |text: &str| {
+            text.contains("Accept all for this server")
+                || text.contains("Review the changes or accept them")
+                || text.contains("Open history to review them")
+        };
+
+        let off = render(SafetyLevel::Off, SafetyLevel::Off, &unblocked);
+        assert!(!asks(&off), "Off must not ask for a review:\n{off}");
+        assert!(off.contains("2 tool-change records"), "{off}");
+        assert!(off.contains("Safety is Off."), "{off}");
+        let off_card = "Toolport records tool changes but does not block them.";
+        assert!(off.contains(off_card));
+        assert!(!off.contains("Protection active."), "{off}");
+        // The state comes first, then the records.
+        assert!(
+            off.find("Safety is Off.") < off.find("2 tool-change records"),
+            "{off}"
+        );
+
+        // Tool security notices block nothing at Off: with nothing held the card
+        // stays, first, then the records, then the notices.
+        let mut with_notices = unblocked.clone();
+        with_notices.push(serde_json::json!({"ts": now, "type": "tool_poison_flag",
+            "server": "atlassian", "tool": "atlassian__poisoned", "change": "poison",
+            "severity": "high", "new_fp": "v3:poisoned"}));
+        with_notices.push(serde_json::json!({"ts": now, "type": "result_injection",
+            "server": "atlassian", "tool": "atlassian__fetch", "severity": "high"}));
+        let notices = render(SafetyLevel::Off, SafetyLevel::Off, &with_notices);
+        assert!(notices.contains(off_card), "{notices}");
+        assert!(!notices.contains("Protection active."), "{notices}");
+        let at = |text: &str| notices.find(text).unwrap();
+        assert!(
+            at("Safety is Off.") < at("2 tool-change records"),
+            "{notices}"
+        );
+        assert!(
+            at("2 tool-change records") < at("Tool security notices"),
+            "{notices}"
+        );
+
+        // Unknown status and pending definition reviews stay actionable at Off.
+        let mut unknown = change("get_issue", false, false);
+        unknown["blocked"] = serde_json::Value::Null;
+        let held = render(SafetyLevel::Off, SafetyLevel::Off, &[unknown]);
+        assert!(held.contains("Blocking status unavailable"), "{held}");
+        assert!(!held.contains("tool-change records"), "{held}");
+        assert!(!held.contains(off_card), "{held}");
+        let mut review = change("search", false, false);
+        review["review_required"] = serde_json::json!(true);
+        let held = render(SafetyLevel::Off, SafetyLevel::Off, &[review]);
+        assert!(
+            held.contains("Review the captured definition in Settings"),
+            "{held}"
+        );
+        assert!(!held.contains("tool-change records"), "{held}");
+        assert!(!held.contains(off_card), "{held}");
+        // A definition review held in the store but not on screen.
+        std::fs::write(
+            data.dir.join("quarantine.json"),
+            r#"{"atlassian__hidden":{"tool":"atlassian__hidden","change":"changed","definition_fp":"v3:hidden","review_required":true}}"#,
+        )
+        .unwrap();
+        let held = render(SafetyLevel::Off, SafetyLevel::Off, &unblocked);
+        assert!(held.contains("2 tool-change records"), "{held}");
+        assert!(!held.contains(off_card), "{held}");
+        assert!(!held.contains("Protection active."), "{held}");
+        // Notices or not, a held tool hides the card.
+        let held = render(SafetyLevel::Off, SafetyLevel::Off, &with_notices);
+        assert!(held.contains("Tool security notices"), "{held}");
+        assert!(!held.contains(off_card), "{held}");
+        std::fs::remove_file(data.dir.join("quarantine.json")).unwrap();
+        let mut blocked_notices = with_notices.clone();
+        blocked_notices.push(change("delete_issue", true, false));
+        let blocked_notices = render(SafetyLevel::Off, SafetyLevel::Off, &blocked_notices);
+        assert!(
+            blocked_notices.contains("Tool security notices"),
+            "{blocked_notices}"
+        );
+        assert!(!blocked_notices.contains(off_card), "{blocked_notices}");
+
+        let off_blocked = render(SafetyLevel::Off, SafetyLevel::Off, &with_blocked);
+        assert!(
+            off_blocked.contains("Accept all for this server"),
+            "{off_blocked}"
+        );
+        assert!(off_blocked.contains("1 tool is blocked"), "{off_blocked}");
+        assert!(!off_blocked.contains(off_card), "{off_blocked}");
+        assert!(!off_blocked.contains("Protection active."), "{off_blocked}");
+        let older_blocked = render(
+            SafetyLevel::Off,
+            SafetyLevel::Off,
+            &[change("old_tool", true, true)],
+        );
+        assert!(
+            older_blocked.contains("1 older tool-change records"),
+            "{older_blocked}"
+        );
+        assert!(!older_blocked.contains(off_card), "{older_blocked}");
+        assert!(
+            off_blocked.contains("2 tool-change records"),
+            "{off_blocked}"
+        );
+
+        let resting = render(SafetyLevel::Ask, SafetyLevel::Off, &[]);
+        assert!(resting.contains("Protection active."), "{resting}");
+        assert!(!resting.contains("Safety is Off."), "{resting}");
+        // An unreadable registry keeps reviews on but cannot claim protection.
+        std::fs::remove_file(data.dir.join("registry.json")).unwrap();
+        std::fs::create_dir(data.dir.join("registry.json")).unwrap();
+        let mut snapshot = state::load_activity_snapshot().unwrap();
+        assert!(snapshot.tool_change_reviews);
+        assert!(!snapshot.reviews_confirmed);
+        snapshot.security_events = Vec::new();
+        *page.last_snapshot.borrow_mut() = Some(snapshot);
+        page.render_security();
+        let mut labels = Vec::new();
+        collect_labels(page.security_list.upcast_ref(), &mut labels);
+        assert!(!labels
+            .iter()
+            .any(|label| label.text() == "Protection active."));
+        std::fs::remove_dir(data.dir.join("registry.json")).unwrap();
+        for (level, floor) in [
+            (SafetyLevel::Ask, SafetyLevel::Off),
+            (SafetyLevel::Off, SafetyLevel::Ask),
+        ] {
+            let shown = render(level, floor, &unblocked);
+            assert!(
+                shown.contains("Not blocked. Review the changes or accept them."),
+                "{level:?} {floor:?}:\n{shown}"
+            );
+            assert!(shown.contains("1 older tool-change records"), "{shown}");
+            assert!(!shown.contains("2 tool-change records"), "{shown}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn tool_change_history_and_details_build_only_on_expand() {
         use super::*;
         let _data = crate::registry::DataDirTestEnv::new("gtk-lazy-security-history");
@@ -16317,7 +20822,7 @@ mod tests {
             assert_eq!(recent_heading.text(), "Recent client activity · 1");
             recent.set_expanded(true);
             assert!(recent.is_expanded());
-            let activity_widget = activity_card(&activity);
+            let activity_widget = activity_card(&activity, Default::default());
             let root = gtk::Box::new(gtk::Orientation::Vertical, 18);
             root.set_margin_top(24);
             root.set_margin_bottom(24);
@@ -16377,18 +20882,29 @@ mod tests {
                     "canonical requester precedes its reported label"
                 );
             }
-            let activity_copy = activity_widget
-                .first_child()
-                .unwrap()
-                .next_sibling()
-                .unwrap();
-            let activity_detail = activity_copy
-                .first_child()
-                .unwrap()
-                .next_sibling()
-                .unwrap()
-                .downcast::<gtk::Label>()
-                .unwrap();
+            // The detail line is the label carrying the timing tooltip; a failed
+            // call's row is a button above its expandable detail, so the
+            // line is found by what it says, not by its position.
+            fn timing_label(widget: &gtk::Widget) -> Option<gtk::Label> {
+                if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                    if label
+                        .tooltip_text()
+                        .is_some_and(|tip| tip.contains("\nDispatch: "))
+                    {
+                        return Some(label.clone());
+                    }
+                }
+                let mut child = widget.first_child();
+                while let Some(next) = child {
+                    if let Some(found) = timing_label(&next) {
+                        return Some(found);
+                    }
+                    child = next.next_sibling();
+                }
+                None
+            }
+            let activity_detail =
+                timing_label(activity_widget.upcast_ref()).expect("the activity detail line");
             let identity = if reported_only {
                 displayed.to_owned()
             } else {
@@ -16459,23 +20975,175 @@ mod tests {
         }
     }
 
+    /// After a connect GTK shows React's reminder: "Not live yet", the restart line
+    /// naming the client, an info bar, and a dismiss that clears it on the list and on
+    /// the client's details, but never another client's notice.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn connect_shows_reacts_restart_reminder() {
+        use super::*;
+        fn fixture_descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+            let mut out = vec![widget.clone()];
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                out.extend(fixture_descendants(&widget));
+            }
+            out
+        }
+        adw::init().unwrap();
+        let notice = restart_notice(
+            &crate::i18n::tr("Not live yet"),
+            &crate::i18n::trf(
+                "Restart {client} so it loads Toolport.",
+                &[("client", "Cursor")],
+            ),
+            || {},
+        );
+        // Spec §10: an info status card, announced as a status, with no status bar.
+        assert!(notice.has_css_class("toolport-status-card"));
+        assert!(notice.has_css_class("info"));
+        assert!(!notice.has_css_class("toolport-feedback"));
+        assert_eq!(notice.accessible_role(), gtk::AccessibleRole::Status);
+        let tile = fixture_descendants(notice.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("toolport-status-tile"))
+            .expect("32px icon tile");
+        assert_eq!(tile.width_request(), 32);
+        let labels = fixture_descendants(notice.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(labels[0].text(), "Not live yet");
+        assert!(labels[0].has_css_class("toolport-status-title"));
+        assert_eq!(labels[1].text(), "Restart Cursor so it loads Toolport.");
+        let dismiss = fixture_descendants(notice.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .next()
+            .unwrap();
+        assert_eq!(dismiss.label().as_deref(), Some("Dismiss"));
+        assert!(dismiss.has_css_class("flat"));
+
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.RestartNoticeFixture")
+            .build();
+        let server_page = ServerPage {
+            details: Default::default(),
+            app: app.clone(),
+            share_requests: Default::default(),
+            server_count: gtk::Label::new(None),
+            section_title: gtk::Label::new(None),
+            posture: gtk::Label::new(None),
+            search: gtk::SearchEntry::new(),
+            feedback: gtk::Label::new(None),
+            list: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            last_snapshot: Default::default(),
+            feedback_timer: Default::default(),
+            health_rows: Default::default(),
+            rows: Default::default(),
+            no_matches: Default::default(),
+            off_heading: Default::default(),
+            health: Default::default(),
+            registry_reload: Default::default(),
+        };
+        let page = ClientPage::new(&app, server_page);
+        let dismiss_list = |page: &ClientPage| {
+            fixture_descendants(page.list_notice.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .next()
+                .unwrap()
+                .emit_clicked();
+        };
+        let remind = |page: &ClientPage, id: &str| {
+            let notice = (
+                id.to_string(),
+                "Not live yet".to_string(),
+                "Restart Cursor so it loads Toolport.".to_string(),
+            );
+            page.set_detail_notice(notice.clone());
+            page.show_list_notice(&notice.0, &notice.1, &notice.2);
+        };
+        let error = |id: &str| (id.to_string(), "refused".to_string(), String::new());
+
+        remind(&page, "cursor");
+        assert!(page.list_notice.is_visible());
+        let shown = fixture_descendants(page.list_notice.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            vec![
+                "Not live yet",
+                "Restart Cursor so it loads Toolport.",
+                "Dismiss"
+            ]
+        );
+        dismiss_list(&page);
+        assert!(!page.list_notice.is_visible());
+        assert!(page.detail_notice.borrow().is_none());
+
+        // Dismissing on the detail page takes the same reminder off the list.
+        remind(&page, "cursor");
+        let shown = page.detail_notice.borrow().clone().unwrap();
+        page.dismiss_notice(&shown);
+        assert!(!page.list_notice.is_visible());
+
+        // Another client's error stays when Cursor's list reminder is dismissed.
+        remind(&page, "cursor");
+        page.set_detail_notice(error("codex"));
+        assert!(page.list_notice.is_visible());
+        dismiss_list(&page);
+        assert_eq!(page.detail_notice.borrow().clone(), Some(error("codex")));
+
+        // Dismissing another client's notice keeps Cursor's list reminder.
+        remind(&page, "cursor");
+        page.set_detail_notice(error("codex"));
+        let shown = page.detail_notice.borrow().clone().unwrap();
+        page.dismiss_notice(&shown);
+        assert!(page.list_notice.is_visible());
+
+        // Cursor's details still show its list reminder under Codex's error, and
+        // dismissing it there leaves Codex's error.
+        page.set_detail_notice(error("codex"));
+        assert_eq!(
+            page.notice_for("cursor").map(|n| n.1),
+            Some("Not live yet".into())
+        );
+        assert_eq!(page.notice_for("codex"), Some(error("codex")));
+        let reminder = page.notice_for("cursor").unwrap();
+        page.dismiss_notice(&reminder);
+        assert!(!page.list_notice.is_visible());
+        assert_eq!(page.detail_notice.borrow().clone(), Some(error("codex")));
+        assert_eq!(page.notice_for("cursor"), None);
+        remind(&page, "cursor");
+
+        // A later notice for Cursor itself (a disconnect, an error) replaces the
+        // reminder on the list too.
+        page.set_detail_notice(error("cursor"));
+        assert!(!page.list_notice.is_visible());
+
+        // So does a finished Connect or Disconnect that leaves no notice behind.
+        remind(&page, "cursor");
+        page.clear_list_notice_for("codex");
+        assert!(page.list_notice.is_visible());
+        page.clear_list_notice_for("cursor");
+        assert!(!page.list_notice.is_visible());
+    }
+
     #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn connect_all_summary_stays_until_dismissed_focus_returns_and_it_waits_for_a_later_scan() {
         use super::*;
         adw::init().unwrap();
-        let _lock = crate::registry::data_dir_test_lock();
-        let root = std::env::temp_dir().join(format!(
-            "toolport-gtk-connect-all-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        let _data = crate::registry::DataDirOverride::set(root.join("data"));
-        let _home = crate::clients::TestHome::set(&root.join("home"));
+        // Holds the data-dir test lock and removes the scratch data on drop.
+        let data = crate::registry::DataDirTestEnv::new("gtk-connect-all");
+        let home = data.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = crate::clients::TestHome::set(&home);
         let app = adw::Application::builder()
             .application_id("com.tsout.Toolport.ConnectAllFixture")
             .build();
@@ -16684,7 +21352,6 @@ mod tests {
         assert!(page.lasting.is_visible(), "that scan shows the summary");
         assert_eq!(page.lasting_card.title.text(), "Connect all stopped.");
         window.close();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn fixture_descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -16704,9 +21371,8 @@ mod tests {
         // it: one line ending in "…", and no wider than before so
         // the controls move under the name at the same window widths.
         adw::init().unwrap();
-        let scratch =
-            std::env::temp_dir().join(format!("toolport-access-label-{}", std::process::id()));
-        let _data = crate::registry::DataDirOverride::set(&scratch);
+        // Holds the data-dir test lock; setting the language writes settings.
+        let _data = crate::registry::DataDirTestEnv::new("gtk-access-label");
         for language in [
             "en", "de", "es", "fr", "pt-BR", "ja", "ko", "zh-CN", "zh-TW",
         ] {
@@ -16726,6 +21392,181 @@ mod tests {
             let choice = super::details::checked_list_label();
             assert!(!choice.wraps() && choice.is_single_line_mode());
             assert_eq!(choice.ellipsize(), gtk::pango::EllipsizeMode::None);
+        }
+        crate::i18n::set_language("en").unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn client_access_label_takes_spare_room_in_every_language() {
+        use super::*;
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.AccessRoomFixture")
+            .build();
+        let server_page = ServerPage {
+            details: Default::default(),
+            app: app.clone(),
+            share_requests: Default::default(),
+            server_count: gtk::Label::new(None),
+            section_title: gtk::Label::new(None),
+            posture: gtk::Label::new(None),
+            search: gtk::SearchEntry::new(),
+            feedback: gtk::Label::new(None),
+            list: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            last_snapshot: Default::default(),
+            feedback_timer: Default::default(),
+            health_rows: Default::default(),
+            rows: Default::default(),
+            no_matches: Default::default(),
+            off_heading: Default::default(),
+            health: Default::default(),
+            registry_reload: Default::default(),
+        };
+        let page = ClientPage::new(&app, server_page);
+        let mut client = state::ClientView {
+            detected: None,
+            imported_names: Vec::new(),
+            id: "cursor".into(),
+            name: "Cursor".into(),
+            app_present: true,
+            config_exists: true,
+            uses_connectors: false,
+            server_count: 2,
+            movable_server_count: 0,
+            other_server_count: 2,
+            gateway_state: state::ClientGatewayState::Disconnected,
+            shared_http: false,
+            legacy_bearer_argv: false,
+            scope_id: None,
+            scope_name: None,
+            discovery_mode: None,
+            inherited_discovery: None,
+            config_error: false,
+            location_removable: false,
+            location_kept_by_t3_code: false,
+            claude_profile: None,
+            t3_code: Vec::new(),
+        };
+        client.gateway_state = state::ClientGatewayState::Connected;
+        client.shared_http = true;
+        client.legacy_bearer_argv = true;
+        client.shared_http = false;
+        client.legacy_bearer_argv = false;
+        // A long detail line, which wraps before the controls move, as on a
+        // real Claude profile row.
+        client.claude_profile = Some(crate::clients::ClaudeProfile {
+            command: Some("claude".into()),
+            account: None,
+            folder: "~/.claude-profile-with-a-long-folder-name".into(),
+            last_used_ms: None,
+            same_as: None,
+        });
+        // Holds the data-dir test lock; setting the language writes settings.
+        let _data = crate::registry::DataDirTestEnv::new("gtk-access-room");
+        let label_of = |row: &gtk::Box| {
+            fixture_descendants(row.upcast_ref())
+                .into_iter()
+                .find_map(|w| {
+                    w.downcast::<gtk::MenuButton>()
+                        .ok()
+                        .and_then(|menu| menu.child().and_downcast::<gtk::Label>())
+                })
+                .expect("the access menu label")
+        };
+        let lay_out = |row: &gtk::Box, width: i32| {
+            let height = row.measure(gtk::Orientation::Vertical, width).1;
+            row.size_allocate(&gtk::Allocation::new(0, 0, width, height), -1);
+            height
+        };
+        for language in [
+            "en", "de", "es", "fr", "pt-BR", "ja", "ko", "zh-CN", "zh-TW",
+        ] {
+            crate::i18n::set_language(language).unwrap();
+            let text = crate::i18n::tr("Default access (from Settings)");
+            client.scope_name = Some(text.to_string());
+            for style in [client_rows::RowStyle::Line, client_rows::RowStyle::Profile] {
+                let row = client_rows::client_row(&client, page.clone(), style);
+                let label = label_of(&row);
+                let whole = label.create_pango_layout(Some(&text)).pixel_size().0;
+                let capped = label.measure(gtk::Orientation::Horizontal, -1).1;
+                let one_line = row.measure(gtk::Orientation::Vertical, 4000).1;
+                // With room to spare, the label is whole on one line.
+                assert_eq!(lay_out(&row, 4000), one_line);
+                assert!(
+                    label.width() >= whole && !label.layout().is_ellipsized(),
+                    "{language} {style:?}: \"{text}\" got {} of {whole} px",
+                    label.width()
+                );
+                // Where the controls move under the name is decided from the
+                // capped label, as before: the same row without the label's
+                // growth (main's row) moves them at the same width.
+                let parts = |row: &gtk::Box| {
+                    let controls = fixture_descendants(row.upcast_ref())
+                        .into_iter()
+                        .find(|w| w.has_css_class("toolport-client-controls"))
+                        .expect("row controls");
+                    let lead = controls.prev_sibling().expect("the name and detail");
+                    (controls, lead)
+                };
+                let under_in = |row: &gtk::Box, width: i32| {
+                    let (controls, lead) = parts(row);
+                    lay_out(row, width);
+                    // The label never takes room the name and detail need.
+                    let needed = lead.measure(gtk::Orientation::Vertical, lead.width()).0;
+                    assert!(needed <= lead.height(), "{language} {style:?} at {width}");
+                    let top = controls
+                        .compute_bounds(&lead.parent().unwrap())
+                        .unwrap()
+                        .y();
+                    top >= lead.height() as f32
+                };
+                // The widest width whose controls are beside the name while one
+                // pixel narrower moves them under it, searched only between
+                // the row's narrowest and natural widths.
+                let breakpoint = |row: &gtk::Box| {
+                    let (row_min, row_nat, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
+                    (row_min + 1..=row_nat)
+                        .rev()
+                        .find(|&width| under_in(row, width - 1))
+                        .filter(|&width| !under_in(row, width))
+                        .unwrap_or_else(|| panic!("{language} {style:?}: no breakpoint"))
+                };
+                let baseline = client_rows::client_row(&client, page.clone(), style);
+                parts(&baseline)
+                    .0
+                    .downcast::<page_header::ActionFlow>()
+                    .expect("the row's action flow")
+                    .clear_grow();
+                lay_out(&baseline, 4000);
+                assert!(
+                    label_of(&baseline).width() <= capped,
+                    "{language} {style:?}: the baseline label still grew"
+                );
+                let beside = breakpoint(&baseline);
+                assert_eq!(
+                    breakpoint(&row),
+                    beside,
+                    "{language} {style:?}: the label's room moved where the controls drop"
+                );
+                let under = |width: i32| under_in(&row, width);
+                assert!(!under(beside));
+                assert!(label.width() >= capped.min(whole), "{language} {style:?}");
+                // One pixel narrower, the controls move under the name and the
+                // label has their line, whole when that line has room.
+                assert!(under(beside - 1), "{language} {style:?}");
+                assert!(
+                    label.width() >= whole && !label.layout().is_ellipsized(),
+                    "{language} {style:?}: under the name \"{text}\" got {} of {whole} px",
+                    label.width()
+                );
+                // At the row's narrowest it ends in "…" rather than widening it.
+                let (row_min, _, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
+                assert!(row_min <= 300, "{language} {style:?}: {row_min}");
+                lay_out(&row, row_min);
+                assert!(label.width() < whole, "{language} {style:?}");
+                assert!(label.layout().is_ellipsized(), "{language} {style:?}");
+            }
         }
         crate::i18n::set_language("en").unwrap();
     }
@@ -16785,9 +21626,8 @@ mod tests {
         client.gateway_state = state::ClientGatewayState::Connected;
         client.shared_http = true;
         client.legacy_bearer_argv = true;
-        let scratch =
-            std::env::temp_dir().join(format!("toolport-migration-row-{}", std::process::id()));
-        let _data = crate::registry::DataDirOverride::set(&scratch);
+        // Holds the data-dir test lock; setting the language writes settings.
+        let _data = crate::registry::DataDirTestEnv::new("gtk-migration-row");
         for language in [
             "en", "de", "es", "fr", "pt-BR", "ja", "ko", "zh-CN", "zh-TW",
         ] {
@@ -16956,21 +21796,24 @@ mod tests {
             }
         }
 
-        // Match React: Connect remains available so the shared backend can
-        // explain a config error rather than leaving an inert client row.
+        // A config Toolport cannot read safely is not connectable (#1249):
+        // the row says why, with React's row wording, and Connect is shown but
+        // off, as React turns off Connect to Toolport for it.
         client.gateway_state = state::ClientGatewayState::Disconnected;
         client.config_error = true;
         {
             let row = client_row(&client, page.clone(), RowStyle::Line);
-            let (_, _, controls) = parts(&row, true);
+            let (_, detail, controls) = parts(&row, true);
+            assert_eq!(detail.text(), "Configuration could not be read safely");
+            let controls = controls.expect("Connect stays in view");
+            assert!(!controls.is_sensitive());
             let button = controls
-                .unwrap()
                 .first_child()
                 .unwrap()
                 .downcast::<gtk::Button>()
                 .unwrap();
             assert_eq!(button.label().as_deref(), Some("Connect"));
-            assert!(button.is_sensitive());
+            assert!(!button.is_sensitive());
         }
         client.config_error = false;
 
@@ -16999,7 +21842,10 @@ mod tests {
             .downcast::<gtk::Label>()
             .unwrap();
         assert_eq!(account.text(), "me@home.example");
-        assert_eq!(detail.text(), "~/.claude2");
+        // Since #1342 a profile row also counts its local servers (pinned by
+        // client_rows::caption_tests); React shows the folder alone, which
+        // the planned Clients rows PR (39) settles for both shells.
+        assert_eq!(detail.text(), "~/.claude2 · 2 local MCP servers");
         // Narrower than the name and its chips: the chips wrap to a second line and the
         // name keeps its full width instead of being squeezed.
         let (_, name_width, _, _) = command.measure(gtk::Orientation::Horizontal, -1);
@@ -17039,7 +21885,8 @@ mod tests {
             .unwrap();
         assert_eq!(command.text(), "codex-work");
         assert!(command.next_sibling().is_none());
-        assert_eq!(detail.text(), "~/Codex-Work/.codex");
+        // With its local servers, as the Claude profile row above (#1342).
+        assert_eq!(detail.text(), "~/Codex-Work/.codex · 2 local MCP servers");
         let mut main = client.clone();
         main.id = "codex".into();
         main.name = "Codex".into();
@@ -17234,6 +22081,142 @@ mod tests {
         assert_eq!(pasted.value.as_deref(), Some("replacement"));
     }
 
+    /// A preset or a Duplicate opened in the editor, with a pasted row and the
+    /// command left alone, keeps its launch inputs: the typed secret goes to the
+    /// keychain with the row's value, in one save.
+    #[test]
+    fn a_pasted_row_keeps_the_launch_inputs_of_an_unchanged_command() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let entry: crate::registry::ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "", "enabled": false, "name": "demo", "transport": "stdio",
+                "command": "npx",
+                "args": ["-y", "example-server", "<launch-input>", "<launch-input>",
+                         "<launch-input>"],
+                "launch": {
+                    "inputs": [
+                        {"key": "ACCOUNT", "label": "Account", "secret": false,
+                         "required": true, "value": null},
+                        {"key": "SECRET", "label": "Secret", "secret": true,
+                         "required": true, "value": null},
+                        {"key": "REF", "label": "Reference", "secret": true,
+                         "required": true, "value": null}
+                    ],
+                    "bindings": [
+                        {"index": 2, "parts": [{"kind": "input", "key": "ACCOUNT"}]},
+                        {"index": 3, "parts": [{"kind": "input", "key": "SECRET"}]},
+                        {"index": 4, "parts": [{"kind": "input", "key": "REF"}]}
+                    ]
+                },
+                "env": [{"key": "API_KEY", "value": "pasted-row-value", "secret": true}],
+                "url": null, "source": "catalog:curated", "cwd": null,
+                "inheritEnv": true, "hidePrompts": false, "initializeTimeoutMs": 45000
+            }))
+            .unwrap();
+            let (fields, rows, mut extras) =
+                crate::registry_controller::values_from_entry(entry).unwrap();
+            let launch = extras.launch.take().unwrap();
+            let values = launch
+                .inputs
+                .iter()
+                .zip([
+                    ("AC123", None),
+                    ("typed-launch-secret", None),
+                    ("", Some("env:REF_TOKEN")),
+                ])
+                .map(|(input, (typed, reference))| {
+                    super::launch_editor_value(input, typed, reference)
+                })
+                .collect::<Vec<_>>();
+            extras.launch = Some(super::launch_with_values(launch, &values));
+            let outcome =
+                crate::registry_controller::add_server_with_values(fields, rows, extras).unwrap();
+            assert!(outcome.declared_without_value.is_empty());
+            let server = crate::registry::load().unwrap().servers.remove(0);
+            let launch = server.launch.as_ref().expect("launch inputs kept");
+            assert_eq!(launch.inputs[0].value.as_deref(), Some("AC123"));
+            assert_eq!(launch.inputs[1].value, None);
+            // A password manager reference counts as set and is kept as the source.
+            assert_eq!(
+                crate::secret_refs::source(&launch.inputs[2].unknown_fields).unwrap(),
+                Some("env:REF_TOKEN")
+            );
+            assert!(server.enabled);
+            for (key, value) in [
+                ("SECRET", "typed-launch-secret"),
+                ("API_KEY", "pasted-row-value"),
+            ] {
+                assert_eq!(
+                    crate::secrets::get_secret_result(&outcome.id, key)
+                        .unwrap()
+                        .as_deref(),
+                    Some(value),
+                    "{key}"
+                );
+            }
+            let saved = serde_json::to_string(&server).unwrap();
+            assert!(!saved.contains("typed-launch-secret") && !saved.contains("pasted-row-value"));
+        });
+    }
+
+    /// A new server with launch inputs and no pasted rows saves in one step, so
+    /// a keychain failure saves nothing and a retry adds the server once, not
+    /// beside a half-saved copy as `demo-2`.
+    #[test]
+    fn only_a_server_with_nothing_beside_its_fields_is_a_plain_add() {
+        assert!(super::plain_add(true, false, false));
+        assert!(super::plain_add(true, true, true));
+        // Kept launch inputs, or pasted rows, save in one step with the server.
+        assert!(!super::plain_add(true, false, true));
+        assert!(!super::plain_add(false, false, false));
+        assert!(!super::plain_add(false, true, true));
+    }
+
+    #[test]
+    fn launch_inputs_without_rows_save_all_or_nothing() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let entry: crate::registry::ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "", "enabled": false, "name": "demo", "transport": "stdio",
+                "command": "npx", "args": ["-y", "example-server", "<launch-input>"],
+                "launch": {
+                    "inputs": [{"key": "SECRET", "label": "Secret", "secret": true,
+                                "required": true, "value": null}],
+                    "bindings": [{"index": 2, "parts": [{"kind": "input", "key": "SECRET"}]}]
+                },
+                "env": [], "url": null, "source": "catalog:curated", "cwd": null,
+                "inheritEnv": true, "hidePrompts": false, "initializeTimeoutMs": 45000
+            }))
+            .unwrap();
+            let save = || {
+                let (fields, rows, mut extras) =
+                    crate::registry_controller::values_from_entry(entry.clone()).unwrap();
+                assert!(rows.is_empty());
+                let launch = extras.launch.take().unwrap();
+                let values = vec![super::launch_editor_value(
+                    &launch.inputs[0],
+                    "typed-launch-secret",
+                    None,
+                )];
+                extras.launch = Some(super::launch_with_values(launch, &values));
+                crate::registry_controller::add_server_with_values(fields, rows, extras)
+            };
+            let failed = crate::secrets::tests::with_failed_write("SECRET", save);
+            assert!(failed.is_err());
+            assert!(crate::registry::load().unwrap().servers.is_empty());
+            let outcome = save().unwrap();
+            let servers = crate::registry::load().unwrap().servers;
+            assert_eq!(
+                servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["demo"]
+            );
+            assert_eq!(
+                crate::secrets::get_secret_result(&outcome.id, "SECRET")
+                    .unwrap()
+                    .as_deref(),
+                Some("typed-launch-secret")
+            );
+        });
+    }
+
     #[test]
     fn star_prompt_is_spent_once_even_without_a_click() {
         let dir = preview_scratch("star-prompt");
@@ -17242,6 +22225,61 @@ mod tests {
         assert!(!spend_star_prompt(&marker));
         assert!(!spend_star_prompt(&dir.join("missing/marker")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A quiet rescan (showing Clients, a settings watcher) that reads the same
+    /// keeps the rows; any other scan, or a different read, rebuilds them.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn quiet_client_scans_keep_unchanged_rows() {
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("clients-quiet-scan");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.QuietClientScan")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+        let page = ClientPage::new(&app, servers);
+        let snapshot = |sessions_error: bool| state::ClientSnapshot {
+            clients: Vec::new(),
+            profiles: Vec::new(),
+            sessions: Vec::new(),
+            sessions_error,
+            t3_others: Vec::new(),
+        };
+        let render = |quiet: bool, sessions_error: bool| {
+            let read = snapshot(sessions_error);
+            let fingerprint = client_scan_fingerprint(&read, &Ok(Vec::new()));
+            page.quiet_scan.set(quiet);
+            page.render_scan(read, Ok(Vec::new()), Some(fingerprint), None);
+            page.list.first_child().unwrap()
+        };
+        let first = render(true, false);
+        assert_eq!(
+            render(true, false),
+            first,
+            "an unchanged quiet scan keeps the rows"
+        );
+        let explicit = render(false, false);
+        assert_ne!(explicit, first, "an explicit scan rebuilds");
+        assert_ne!(render(true, true), explicit, "a changed read rebuilds");
+        let changed = page.list.first_child().unwrap();
+        *page.pending_confirmation.borrow_mut() = Some("Connected".into());
+        assert_ne!(render(true, true), changed, "a pending message rebuilds");
+    }
+
+    #[test]
+    fn star_prompt_stops_reading_activity_at_the_second_day() {
+        let rows = [
+            serde_json::json!({"ts":86400000,"ok":true}),
+            serde_json::json!({"ts":86400001,"ok":true}),
+            serde_json::json!({"ts":172800000,"ok":true}),
+        ];
+        let rest =
+            std::iter::repeat_with(|| -> serde_json::Value { panic!("read past the second day") });
+        assert!(star_days_reached(rows.into_iter().chain(rest)));
     }
 
     #[test]
@@ -17289,11 +22327,109 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shortcuts_number_only_the_fixed_views() {
+    fn find_shortcut_goes_to_the_servers_search_from_every_page_but_skills() {
+        use super::FindTarget;
+        assert_eq!(super::find_target(Some("skills")), FindTarget::Skills);
+        for page in [
+            "servers", "clients", "activity", "catalog", "teams", "settings",
+        ] {
+            assert_eq!(
+                super::find_target(Some(page)),
+                FindTarget::Servers,
+                "{page}"
+            );
+        }
+        assert_eq!(super::find_target(None), FindTarget::Servers);
+    }
+
+    #[test]
+    fn bulk_toggles_are_guarded_like_the_react_shell() {
+        use super::BulkToggle;
+        let servers = |on: usize, off: usize, review: usize| {
+            let mut list = Vec::new();
+            for index in 0..on + off + review {
+                let mut view = server(&format!("s{index}"), "stdio");
+                view.enabled = index < on;
+                view.requires_review = index >= on + off;
+                list.push(view);
+            }
+            list
+        };
+
+        // Nothing to do in one direction.
+        let all_on = BulkToggle::of(&servers(3, 0, 0), "");
+        assert!(!all_on.can_enable() && all_on.can_disable());
+        let all_off = BulkToggle::of(&servers(0, 2, 0), "");
+        assert!(all_off.can_enable() && !all_off.can_disable());
+        let none = BulkToggle::of(&[], "");
+        assert!(!none.can_enable() && !none.can_disable());
+
+        // A search hides rows a bulk change would still reach.
+        let searching = BulkToggle::of(&servers(2, 2, 0), " git ");
+        assert!(searching.searching);
+        assert!(!searching.can_enable() && !searching.can_disable());
+        let blank = BulkToggle::of(&servers(2, 2, 0), "   ");
+        assert!(blank.can_enable() && blank.can_disable());
+
+        // More than three on asks first; three or fewer does not.
+        assert!(!BulkToggle::of(&servers(3, 0, 0), "").disable_asks_first());
+        assert!(BulkToggle::of(&servers(4, 0, 0), "").disable_asks_first());
+
+        // Team servers awaiting review stay off and are reported.
+        let only_review = BulkToggle::of(&servers(1, 0, 2), "");
+        assert!(only_review.only_review_left());
+        assert_eq!(
+            only_review.review_left_message(),
+            "2 team servers still need review in Teams."
+        );
+        assert_eq!(
+            BulkToggle::of(&servers(1, 0, 1), "").review_left_message(),
+            "That team server still needs review in Teams."
+        );
+        let mixed = BulkToggle::of(&servers(1, 2, 2), "");
+        assert!(!mixed.only_review_left());
+        assert_eq!(
+            mixed.done_message(true),
+            "Enabled servers. 2 team servers still need review."
+        );
+        assert_eq!(
+            BulkToggle::of(&servers(1, 2, 1), "").done_message(true),
+            "Enabled servers. 1 team server still needs review."
+        );
+        let plain = BulkToggle::of(&servers(1, 2, 0), "");
+        assert!(!plain.only_review_left());
+        assert_eq!(plain.done_message(true), "Enabled all servers");
+        assert_eq!(plain.done_message(false), "Disabled all servers");
+        assert_eq!(mixed.done_message(false), "Disabled all servers");
+    }
+
+    #[test]
+    fn team_managed_servers_cannot_be_edited_or_duplicated() {
+        let mut view = server("Team server", "stdio");
+        assert!(super::server_is_editable(&view));
+        view.team_managed = true;
+        assert!(!super::server_is_editable(&view));
+        let mut odd = server("Odd transport", "websocket");
+        odd.transport_id = "websocket".into();
+        assert!(!super::server_is_editable(&odd));
+        odd.team_managed = true;
+        assert!(!super::server_is_editable(&odd));
+    }
+
+    /// Skills sits third in the sidebar. It had no number key, and Ctrl+3 and
+    /// Ctrl+4 opened the rows below the ones they sat beside.
+    #[test]
+    fn sidebar_shortcuts_number_the_fixed_views_in_sidebar_order() {
         assert_eq!(
             super::NAV_SHORTCUTS,
-            ["servers", "clients", "activity", "settings"].as_slice()
+            ["servers", "clients", "skills", "activity", "settings"].as_slice()
         );
+        let sidebar = super::NAV_SECTIONS
+            .iter()
+            .map(|(target, _, _)| *target)
+            .take(super::NAV_SHORTCUTS.len())
+            .collect::<Vec<_>>();
+        assert_eq!(super::NAV_SHORTCUTS, sidebar.as_slice());
     }
 
     #[test]
@@ -17592,8 +22728,21 @@ mod tests {
             .application_id("com.tsout.ActivityRowsTest")
             .build();
         let page = ActivityPage::new(&app);
-        assert_eq!(page.security_status_title.text(), "Checking protection…");
-        assert!(!page.security_status_detail.text().contains("No changes"));
+        // A card's title is its first label: compared whole, as the titles were
+        // before the cards replaced them.
+        let texts_of = |widget: &gtk::Box| {
+            let mut labels = Vec::new();
+            collect_labels(widget.upcast_ref(), &mut labels);
+            labels
+                .iter()
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+        };
+        let title_of = |widget: &gtk::Box| texts_of(widget).first().cloned().unwrap_or_default();
+        assert_eq!(title_of(&page.security_list), "Checking protection status…");
+        assert!(!texts_of(&page.security_list)
+            .iter()
+            .any(|text| text == "Protection active."));
         std::fs::write(
             data.dir.join("audit.jsonl"),
             "{\"ts\":1,\"tool\":\"server__first\",\"server\":\"server\",\"ok\":true}\n",
@@ -17620,17 +22769,19 @@ mod tests {
         assert!(page.feedback.text().contains("Could not refresh"));
         page.set_revision_error(Some("revision read failed".into()));
         page.apply_health_notices(Vec::new());
+        assert!(page.revision_notice.is_visible());
         assert!(page
-            .telemetry_feedback
+            .revision_notice
             .text()
             .contains("Activity change checks are unavailable"));
         page.render(state::load_activity_snapshot().unwrap());
         assert!(page
-            .telemetry_feedback
-            .text()
-            .contains("revision read failed"));
+            .revision_notice
+            .tooltip_text()
+            .is_some_and(|cause| cause.contains("revision read failed")));
         page.set_revision_error(None);
         assert!(!page.telemetry_feedback.is_visible());
+        assert!(!page.revision_notice.is_visible());
         page.render(state::load_activity_snapshot().unwrap());
         assert_eq!(page.list.first_child().unwrap(), old);
         assert_eq!(page.stats_list.first_child().unwrap(), stats);
@@ -17650,12 +22801,13 @@ mod tests {
         assert!(page.recent_rows.borrow().is_empty());
         assert!(page.stat_rows.borrow().is_empty());
         assert!(page.list.first_child().is_none());
-        assert_eq!(page.security_status_title.text(), "Checking protection…");
+        assert_eq!(title_of(&page.security_list), "Checking protection status…");
         page.show_error("unreadable");
         assert_eq!(
-            page.security_status_title.text(),
-            "Protection state unavailable"
+            title_of(&page.security_list),
+            "Couldn't verify protection status."
         );
+        assert_eq!(title_of(&page.audit_state), "Couldn't load activity");
     }
 
     #[test]
@@ -17742,19 +22894,30 @@ mod tests {
         let page = ActivityPage::new(&app);
         let event = serde_json::json!({"type":"tool_drift", "server":"srv", "tool":"srv__update", "ts":100, "change":"changed", "blocked":true, "blocked_profiles":["work"], "new_fp":"v3:captured", "review_required":true});
         let group = crate::integrity::group_tool_changes(std::slice::from_ref(&event)).remove(0);
-        let card = tool_change_group_card(&group, page.clone());
+        let card = tool_change_group_card(&group, page.clone(), false);
         let window = adw::ApplicationWindow::builder()
             .application(&app)
             .content(&card)
             .build();
-        let mut child = card.first_child();
+        // The buttons sit in the card's action row, as React's do.
+        fn descendants(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                found.push(widget.clone());
+                descendants(&widget, found);
+            }
+        }
+        let mut all = Vec::new();
+        descendants(card.upcast_ref(), &mut all);
         let mut found = false;
-        while let Some(widget) = child {
-            child = widget.next_sibling();
+        for widget in all {
             if let Ok(button) = widget.downcast::<gtk::Button>() {
-                if button.label().as_deref() == Some("Accept all for this server") {
-                    assert!(!button.is_sensitive());
-                }
+                // Never usable while a review is pending, so never shown.
+                assert_ne!(
+                    button.label().as_deref(),
+                    Some("Accept all for this server")
+                );
                 if button.label().as_deref() == Some("Review in Settings") {
                     button.emit_clicked();
                     found = true;
@@ -17767,6 +22930,263 @@ mod tests {
         page.accept_security(vec![event]);
         assert_eq!(reviewed.get(), 2);
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn accept_all_shows_only_when_it_can_be_used() {
+        let _data = crate::registry::DataDirTestEnv::new("gtk-accept-all-usable");
+        adw::init().unwrap();
+        let app = adw::Application::builder().build();
+        let page = ActivityPage::new(&app);
+        let base = serde_json::json!({"type":"tool_drift", "server":"srv", "tool":"srv__update", "ts":100, "change":"changed", "blocked":true, "blocked_profiles":["work"], "new_fp":"v3:a"});
+        let card_for = |events: Vec<serde_json::Value>| {
+            let group = crate::integrity::group_tool_changes(&events).remove(0);
+            let card = tool_change_group_card(&group, page.clone(), false);
+            let mut labels = Vec::new();
+            collect_labels(card.upcast_ref(), &mut labels);
+            let text = labels
+                .iter()
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut accept = None;
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                let mut child = widget.first_child();
+                while let Some(next) = child {
+                    child = next.next_sibling();
+                    if let Some(button) = next.downcast_ref::<gtk::Button>() {
+                        if button.label().as_deref() == Some("Accept all for this server") {
+                            accept = Some(button.is_sensitive());
+                        }
+                    }
+                    stack.push(next);
+                }
+            }
+            (text, accept)
+        };
+        // Usable: shown and enabled.
+        let (_, accept) = card_for(vec![base.clone()]);
+        assert_eq!(accept, Some(true));
+        // Suspicious: hidden, and the line says to accept each tool.
+        let mut suspicious = base.clone();
+        suspicious["signatures"] = serde_json::json!(["instruction_override"]);
+        let (text, accept) = card_for(vec![suspicious]);
+        assert_eq!(accept, None);
+        assert!(
+            text.contains("Review and accept each tool separately."),
+            "{text}"
+        );
+        // Unknown status, alone or beside a blocked tool: hidden, and it says where to look.
+        let mut unknown = base.clone();
+        unknown["tool"] = serde_json::json!("srv__other");
+        unknown["blocked"] = serde_json::Value::Null;
+        for events in [vec![unknown.clone()], vec![base.clone(), unknown]] {
+            let (text, accept) = card_for(events);
+            assert_eq!(accept, None);
+            assert!(
+                text.contains(
+                    "Blocking status unavailable. Review in Settings > Quarantined tools."
+                ),
+                "{text}"
+            );
+            assert!(
+                !text.contains("Review the changes or accept them"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn a_tool_awaiting_capture_waits_without_a_settings_review() {
+        let _data = crate::registry::DataDirTestEnv::new("gtk-pending-capture");
+        adw::init().unwrap();
+        let app = adw::Application::builder().build();
+        let page = ActivityPage::new(&app);
+        let held = serde_json::json!({"type":"tool_drift", "server":"srv", "tool":"srv__update", "ts":100, "change":"changed", "blocked":true, "blocked_profiles":[""], "new_fp":"v3:a", "review_required":true});
+        let card_for = |event: &serde_json::Value| {
+            let group = crate::integrity::group_tool_changes(std::slice::from_ref(event)).remove(0);
+            let card = tool_change_group_card(&group, page.clone(), false);
+            let mut labels = Vec::new();
+            collect_labels(card.upcast_ref(), &mut labels);
+            let text = labels
+                .iter()
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut review = false;
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                let mut child = widget.first_child();
+                while let Some(next) = child {
+                    child = next.next_sibling();
+                    if let Some(button) = next.downcast_ref::<gtk::Button>() {
+                        review |= button.label().as_deref() == Some("Review in Settings")
+                            && button.is_visible();
+                    }
+                    stack.push(next);
+                }
+            }
+            (text, review)
+        };
+        let capturing_line =
+            "Toolport is capturing this tool's new definition. It stays blocked until then.";
+        let mut pending = held.clone();
+        pending["pending_capture"] = serde_json::json!(true);
+        let (text, review) = card_for(&pending);
+        assert!(text.contains(capturing_line), "{text}");
+        assert!(!text.contains("Review the captured definition"), "{text}");
+        assert!(!review, "nothing to review in Settings yet");
+        assert!(security_review_lines(&pending)
+            .iter()
+            .any(|line| line == capturing_line));
+        // Once captured, the normal review card returns.
+        let (text, review) = card_for(&held);
+        assert!(
+            text.contains("Review the captured definition in Settings before accepting it."),
+            "{text}"
+        );
+        assert!(review);
+        // A mixed group keeps the Settings route for its captured tool; the
+        // capturing tool says so on its own row and neither can be accepted here.
+        let mut other = pending.clone();
+        other["tool"] = serde_json::json!("srv__other");
+        let group = crate::integrity::group_tool_changes(&[held.clone(), other.clone()]).remove(0);
+        assert_eq!(group.tools.len(), 2);
+        assert!(!group_can_be_accepted(&group));
+        let card = tool_change_group_card(&group, page.clone(), false);
+        let mut labels = Vec::new();
+        collect_labels(card.upcast_ref(), &mut labels);
+        let text = labels
+            .iter()
+            .map(|label| label.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Review the captured definition in Settings before accepting it."),
+            "{text}"
+        );
+        assert!(!text.contains(capturing_line), "{text}");
+        let mut review = false;
+        let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+        while let Some(widget) = stack.pop() {
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                child = next.next_sibling();
+                if let Some(button) = next.downcast_ref::<gtk::Button>() {
+                    review |= button.label().as_deref() == Some("Review in Settings");
+                    assert_ne!(
+                        button.label().as_deref(),
+                        Some("Accept all for this server")
+                    );
+                }
+                stack.push(next);
+            }
+        }
+        assert!(review, "the captured tool keeps Review in Settings");
+        assert!(security_review_lines(&other)
+            .iter()
+            .any(|line| line == capturing_line));
+        assert!(!security_review_lines(&held)
+            .iter()
+            .any(|line| line == capturing_line));
+        // Nothing to accept yet, so no line asks the user to accept it.
+        assert!(!security_review_lines(&other)
+            .iter()
+            .any(|line| line.contains("until you accept")));
+    }
+
+    #[test]
+    fn a_hold_in_another_store_does_not_silence_a_new_finding() {
+        let _data = crate::registry::DataDirTestEnv::new("gtk-other-store-finding");
+        let held = serde_json::json!({"server":"srv", "tool":"srv__read", "change":"changed",
+            "profile":"@default-access:", "definition_fp":"v3:held", "review_required":true});
+        let finding = |profile: &str, fp: &str| {
+            serde_json::json!({"ts":1000, "type":"tool_poison_flag", "server":"srv",
+                "tool":"srv__read", "severity":"high", "profile":profile, "new_fp":fp})
+        };
+        let alerts = |event: serde_json::Value| {
+            newly_observed_security_events(
+                Some(&std::collections::HashSet::new()),
+                &[event],
+                std::slice::from_ref(&held),
+                false,
+            )
+            .1
+            .len()
+        };
+        // Store B, or the global store, or a new fingerprint in store A: alert.
+        assert_eq!(alerts(finding("work", "v3:new")), 1);
+        assert_eq!(alerts(finding("", "v3:held")), 1);
+        assert_eq!(alerts(finding("@default-access:", "v3:new")), 1);
+        // The same incident in the same store, including its alias: covered.
+        assert_eq!(alerts(finding("@default-access:", "v3:held")), 0);
+        assert_eq!(alerts(finding("@all-enabled:", "v3:held")), 0);
+    }
+
+    #[test]
+    fn duplicate_alerts_need_every_recorded_store_and_the_same_incident() {
+        let _data = crate::registry::DataDirTestEnv::new("gtk-duplicate-stores");
+        let hold = |profile: &str, fp: Option<&str>| {
+            let mut record = serde_json::json!({"server":"srv", "tool":"srv__read",
+                "change":"changed", "profile":profile});
+            if let Some(fp) = fp {
+                record["definition_fp"] = serde_json::json!(fp);
+            }
+            record
+        };
+        // Persisted form: definition events carry a `profiles` array.
+        let finding = |profiles: serde_json::Value, fp: Option<&str>| {
+            let mut event = serde_json::json!({"ts":1000, "type":"tool_poison_flag",
+                "server":"srv", "tool":"srv__read", "severity":"high", "profiles":profiles});
+            if let Some(fp) = fp {
+                event["new_fp"] = serde_json::json!(fp);
+            }
+            event
+        };
+        let covered = |event: serde_json::Value, holds: &[serde_json::Value]| {
+            security_event_covered_by_quarantine(&event, holds)
+        };
+        let f = Some("v3:f");
+        // A scoped hold covers its own persisted event, and an alias of its store.
+        assert!(covered(
+            finding(serde_json::json!(["work"]), f),
+            &[hold("work", f)]
+        ));
+        assert!(covered(
+            finding(serde_json::json!(["@all-enabled:"]), f),
+            &[hold("@default-access:", f)]
+        ));
+        // A global hold does not cover a scoped event, nor the reverse.
+        assert!(!covered(
+            finding(serde_json::json!(["work"]), f),
+            &[hold("", f)]
+        ));
+        assert!(!covered(
+            finding(serde_json::json!([""]), f),
+            &[hold("work", f)]
+        ));
+        // An event recorded in two stores needs a hold in each.
+        let both = finding(serde_json::json!(["", "work"]), f);
+        assert!(!covered(both.clone(), &[hold("", f)]));
+        assert!(covered(both, &[hold("", f), hold("work", f)]));
+        // No fingerprint on either side cannot establish the same incident.
+        assert!(!covered(
+            finding(serde_json::json!([""]), f),
+            &[hold("", None)]
+        ));
+        assert!(!covered(
+            finding(serde_json::json!([""]), None),
+            &[hold("", f)]
+        ));
+        // A legacy scalar-profile event without a fingerprint, against a hold in
+        // the access store the watcher now reads: alert, as before this change.
+        let legacy = serde_json::json!({"ts":1000, "type":"tool_drift", "server":"srv",
+            "tool":"srv__read", "change":"changed", "severity":"high",
+            "profile":"@default-access:"});
+        assert!(!covered(legacy, &[hold("@default-access:", None)]));
     }
 
     #[test]
@@ -17903,6 +23323,68 @@ mod tests {
     }
 
     #[test]
+    fn activity_reads_and_lists_the_latest_200_entries_like_react() {
+        let data = crate::registry::DataDirTestEnv::new("gtk-activity-row-limit");
+        let lines = (0..250)
+            .map(|index| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "ts": index, "server": "files", "tool": format!("read_{index}"),
+                        "ok": true, "durationMs": 5
+                    })
+                )
+            })
+            .collect::<String>();
+        std::fs::write(data.dir.join("audit.jsonl"), lines).unwrap();
+        let snapshot = state::load_activity_snapshot().unwrap();
+        assert_eq!(snapshot.call_count, 250, "the total counts the whole log");
+        assert_eq!(snapshot.recent.len(), 200);
+        assert_eq!(snapshot.recent[0].tool, "read_249");
+        // React lists what `get_audit_log(200)` returns: the same rows.
+        let react = crate::audit::read_activity(200).unwrap();
+        assert_eq!(react.len(), snapshot.recent.len());
+        assert_eq!(react[199]["tool"], snapshot.recent[199].tool);
+        assert_eq!(
+            activity_count_summary(
+                Some(snapshot.call_count),
+                snapshot.recent.len(),
+                snapshot.recent.len(),
+                false
+            ),
+            "250 calls recorded on this computer. Latest 200 entries available."
+        );
+    }
+
+    #[test]
+    fn an_unreadable_audit_log_leaves_the_other_panels_loaded() {
+        let data = crate::registry::DataDirTestEnv::new("gtk-activity-unreadable-log");
+        // A directory where the log should be: every read fails.
+        std::fs::create_dir_all(data.dir.join("audit.jsonl")).unwrap();
+        let event = serde_json::json!({
+            "type": "tool_poison_flag", "server": "srv", "tool": "srv__read",
+            "ts": 1, "severity": "high"
+        });
+        std::fs::write(data.dir.join("security.jsonl"), format!("{event}\n")).unwrap();
+        let snapshot = state::load_activity_snapshot().expect("the other panels still load");
+        // The same cause the Tauri command gives React.
+        let react = crate::audit::read_activity(200)
+            .map_err(|error| format!("Couldn't read the activity log: {error}"))
+            .unwrap_err();
+        assert_eq!(snapshot.audit_error.as_deref(), Some(react.as_str()));
+        assert!(snapshot.recent.is_empty());
+        assert_eq!(snapshot.call_count, 0);
+        assert!(snapshot.security_error.is_none());
+        assert_eq!(
+            snapshot.security_events.len(),
+            1,
+            "protection keeps its real state"
+        );
+        assert!(snapshot.search_traces_error.is_none());
+        assert!(snapshot.tool_identities_error.is_none());
+    }
+
+    #[test]
     fn p08b_r1_hyphenated_activity_filter_uses_one_server() {
         let _env = crate::registry::DataDirTestEnv::new("p08b-r1-gtk-filter");
         crate::audit::record_routed_call(
@@ -18001,6 +23483,144 @@ mod tests {
         assert_eq!(filter_tool_identities(&identities, "search").len(), 1);
         assert_eq!(filter_tool_identities(&identities, "jira").len(), 1);
         assert_eq!(filter_tool_identities(&identities, "nothing").len(), 0);
+    }
+
+    /// Cancel and close dispose the Add and Edit windows: their own handlers
+    /// do not keep them, or the widgets they hold, alive.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn closed_server_editors_are_freed() {
+        use super::*;
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("gtk-editor-freed");
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.EditorFreed")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let parent = adw::ApplicationWindow::builder().application(&app).build();
+        let (content, page, _) = build_content(&app, crate::approval_broker::start_native());
+        parent.set_content(Some(&content));
+        parent.present();
+        let server = state::ServerView {
+            id: "local".into(),
+            name: "Local tool".into(),
+            origin_label: "Personal".into(),
+            transport: "stdio".into(),
+            transport_id: "stdio".into(),
+            command: Some("npx".into()),
+            args: vec![],
+            launch: None,
+            url: None,
+            cwd: None,
+            inherit_env: false,
+            hide_prompts: false,
+            prefer_modern: false,
+            secret_keys: vec![],
+            plain_env: vec![state::PlainEnvView {
+                key: "REGION".into(),
+                value: "eu".into(),
+                portable: None,
+            }],
+            secret_references: Default::default(),
+            client_credentials: None,
+            enabled: false,
+            requires_review: false,
+            team_route_removed: false,
+            team_managed: false,
+            probe_fingerprint: 1,
+        };
+        let pump = || {
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..50 {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        fn widgets(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+            out.push(widget.clone());
+            let mut child = widget.first_child();
+            while let Some(node) = child {
+                child = node.next_sibling();
+                widgets(&node, out);
+            }
+        }
+        for (label, editing, by_cancel, personal) in [
+            ("add, Cancel", false, true, false),
+            ("add, closed", false, false, false),
+            ("edit, Cancel", true, true, false),
+            ("edit, closed", true, false, false),
+            // With personal sync on, each plain value row gets its "This
+            // machine only" box and the handlers that keep it current.
+            ("edit with sync, Cancel", true, true, true),
+            ("edit with sync, closed", true, false, true),
+        ] {
+            *page.last_snapshot.borrow_mut() = Some(state::RegistrySnapshot {
+                servers: vec![server.clone()],
+                profiles: Vec::new(),
+                enabled_count: 0,
+                profile_count: 1,
+                active_profile_id: "default".into(),
+                paired: false,
+                personal_sync: personal,
+            });
+            let editor = if editing {
+                open_server_editor_prefilled(
+                    Some(server.clone()),
+                    Some("local".into()),
+                    page.clone(),
+                    None,
+                )
+            } else {
+                open_server_editor_prefilled(None, None, page.clone(), None)
+            }
+            .unwrap();
+            pump();
+            let weak = editor.downgrade();
+            let every: Vec<_> = {
+                let mut all = Vec::new();
+                widgets(editor.upcast_ref(), &mut all);
+                all.iter()
+                    .map(|w| (w.type_().name().to_string(), w.downgrade()))
+                    .collect()
+            };
+            if personal {
+                let mut all = Vec::new();
+                widgets(editor.upcast_ref(), &mut all);
+                assert!(
+                    all.iter()
+                        .filter_map(|w| w.downcast_ref::<gtk::CheckButton>())
+                        .any(|c| c.label().as_deref() == Some("This machine only")),
+                    "{label}: the plain value row has no \"This machine only\" box"
+                );
+            }
+            if by_cancel {
+                let mut all = Vec::new();
+                widgets(editor.upcast_ref(), &mut all);
+                all.into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                    .find(|b| b.label().as_deref() == Some("Cancel"))
+                    .unwrap()
+                    .emit_clicked();
+            } else {
+                editor.close();
+            }
+            drop(editor);
+            pump();
+            assert!(
+                weak.upgrade().is_none(),
+                "{label}: the editor window is still alive"
+            );
+            let alive: Vec<_> = every
+                .iter()
+                .filter(|(_, w)| w.upgrade().is_some())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert!(alive.is_empty(), "{label}: widgets still alive: {alive:?}");
+        }
+        parent.close();
     }
 
     /// A refused paste leaves Add server as it was before that paste and shows
@@ -18123,7 +23743,158 @@ mod tests {
         assert_eq!(name.text(), "first");
         assert_eq!(command.text(), "npx");
         assert!(!name_error.is_visible());
+
+        // Editing the snippet makes the refusal stale, as in React.
+        snippet.buffer().insert_at_cursor(" ");
+        assert!(!feedback.is_visible(), "a stale refusal stayed");
+
+        // So does a change to a pasted value row, after a failed save.
+        paste(
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["a"],"env":{"API_KEY":"sk-live-SECRET42"}}}}"#,
+        );
+        assert_eq!(name.text(), "demo");
+        let mut now = Vec::new();
+        widgets(editor.upcast_ref(), &mut now);
+        let keychain = now
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::CheckButton>())
+            .find(|c| c.label().as_deref() == Some("Keychain"))
+            .unwrap()
+            .clone();
+        feedback.set_label("Couldn't save demo: synthetic keychain failure");
+        feedback.set_visible(true);
+        keychain.set_active(false);
+        assert!(!feedback.is_visible(), "a stale save error stayed");
         drop(editor);
+    }
+
+    /// Removing a saved bearer in Edit server and saving takes it out of the
+    /// keychain too, so the server stops sending it. The row is labeled, not
+    /// shown by its internal slot name.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn removing_a_saved_bearer_clears_it_from_the_keychain() {
+        use super::*;
+        adw::init().unwrap();
+        crate::secrets::tests::with_isolated_vault(|| {
+            let bearer = crate::secrets::HTTP_AUTH_KEY;
+            let added =
+                crate::registry_controller::add_server(crate::registry_controller::ServerFields {
+                    name: "remote".into(),
+                    transport: "http".into(),
+                    command: None,
+                    args: Vec::new(),
+                    url: Some("https://example.com/mcp".into()),
+                    cwd: None,
+                    inherit_env: None,
+                    hide_prompts: None,
+                    prefer_modern: None,
+                    sync_local_only: false,
+                    initialize_timeout_ms: None,
+                })
+                .unwrap();
+            let id = added.servers[0].id.clone();
+            crate::registry_controller::set_server_secret(&id, "Authorization", "Bearer typed")
+                .unwrap();
+            // An older remote row keeps its own name.
+            crate::registry::update(|registry| {
+                registry.servers[0].env.push(crate::registry::EnvVar {
+                    key: "LEGACY_TOKEN".into(),
+                    value: None,
+                    secret: true,
+                    unknown_fields: Default::default(),
+                });
+                Ok(())
+            })
+            .unwrap();
+            let saved = crate::registry::load().unwrap();
+            assert_eq!(saved.servers[0].env[0].key, bearer);
+            let view = state::RegistrySnapshot::from_registry(saved)
+                .servers
+                .remove(0);
+            let app = adw::Application::builder()
+                .application_id("com.tsout.Toolport.RemoveBearerRegression")
+                .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(gtk::gio::Cancellable::NONE).unwrap();
+            let parent = adw::ApplicationWindow::builder().application(&app).build();
+            let (content, page, _) = build_content(&app, crate::approval_broker::start_native());
+            parent.set_content(Some(&content));
+            parent.present();
+            let editor =
+                open_server_editor_prefilled(Some(view), Some(id.clone()), page, None).unwrap();
+            fn widgets(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+                out.push(widget.clone());
+                let mut child = widget.first_child();
+                while let Some(node) = child {
+                    child = node.next_sibling();
+                    widgets(&node, out);
+                }
+            }
+            let mut all = Vec::new();
+            widgets(editor.upcast_ref(), &mut all);
+            let labels = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .map(|l| l.label().to_string())
+                .collect::<Vec<_>>();
+            assert!(!labels.iter().any(|l| l == bearer), "{labels:?}");
+            // The slot's name stays in its row, hidden behind the label.
+            let name = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .find(|e| e.text() == bearer)
+                .unwrap()
+                .clone();
+            assert!(!gtk::prelude::WidgetExt::is_visible(&name));
+            let row_label = name.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+            assert_eq!(row_label.label(), "Bearer token");
+            assert!(row_label.is_visible());
+            let mut in_row = Vec::new();
+            widgets(&name.parent().unwrap().parent().unwrap(), &mut in_row);
+            let remove = in_row
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.tooltip_text().as_deref() == Some("Remove this value"))
+                .unwrap()
+                .clone();
+            assert!(!row_label.has_css_class("monospace"));
+            let legacy = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .find(|e| e.text() == "LEGACY_TOKEN")
+                .unwrap();
+            assert!(gtk::prelude::WidgetExt::is_visible(legacy));
+            assert!(legacy.has_css_class("monospace"));
+            let save = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.label().as_deref() == Some("Save"))
+                .unwrap()
+                .clone();
+            remove.emit_clicked();
+            save.emit_clicked();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::registry::load().unwrap().servers[0]
+                .env
+                .iter()
+                .any(|row| row.key == bearer)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the save did not finish"
+                );
+                gtk::glib::MainContext::default().iteration(false);
+            }
+            assert_eq!(
+                crate::secrets::get_secret_result(&id, bearer).unwrap(),
+                None
+            );
+            let kept = crate::registry::load().unwrap().servers[0].env.clone();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].key, "LEGACY_TOKEN");
+            drop(editor);
+        });
     }
 
     #[test]
@@ -18139,8 +23910,13 @@ mod tests {
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         let parent = adw::ApplicationWindow::builder().application(&app).build();
         let (content, page, _) = build_content(&app, crate::approval_broker::start_native());
-        parent.set_content(Some(&content));
+        // The app window's toast overlay, as `build_ui` sets it up.
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&content));
+        parent.set_content(Some(&toasts));
         parent.present();
+        let page_feedback = page.feedback.clone();
+        let details = page.details.clone();
         let editor = open_server_editor_prefilled(None, None, page, None).unwrap();
         fn widgets(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
             out.push(widget.clone());
@@ -18322,6 +24098,52 @@ mod tests {
         held(&test, &|| {}, "synthetic test failure");
         assert!(feedback.is_visible());
         assert_eq!(feedback.label(), "Could not test: synthetic test failure");
+        // The paste box is not a connection setting: a Test result stays when
+        // only the snippet changes, as in React.
+        let mut paste_box = Vec::new();
+        let expander = all
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk::Expander>())
+            .unwrap();
+        widgets(&expander.child().unwrap(), &mut paste_box);
+        let snippet = paste_box
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk::TextView>())
+            .unwrap()
+            .clone();
+        snippet.buffer().set_text("claude mcp add");
+        assert!(
+            feedback.is_visible(),
+            "a snippet edit cleared a Test result"
+        );
+        // A paste refused while a Test runs is replaced by the Test result,
+        // which then stays when the snippet changes again.
+        let fill = paste_box
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Button>())
+            .find(|b| b.label().as_deref() == Some("Fill from snippet"))
+            .unwrap()
+            .clone();
+        let (release, gate) = std::sync::mpsc::channel::<String>();
+        *editor_gate::GATE.lock().unwrap() = Some(gate);
+        test.emit_clicked();
+        snippet
+            .buffer()
+            .set_text("claude mcp add -t http demo https://example.com/mcp -H 'X-API-Key: abc'");
+        fill.emit_clicked();
+        assert!(
+            feedback.label().contains("Authorization: Bearer"),
+            "{}",
+            feedback.label()
+        );
+        release.send("synthetic test failure".into()).unwrap();
+        settle(&|| save.is_sensitive());
+        assert_eq!(feedback.label(), "Could not test: synthetic test failure");
+        snippet.buffer().set_text("claude mcp add");
+        assert!(
+            feedback.is_visible(),
+            "a snippet edit hid the Test result that replaced a refusal"
+        );
         inherit_env.set_active(!inherit_env.is_active());
         assert!(!feedback.is_visible(), "a probe setting changed");
 
@@ -18340,10 +24162,35 @@ mod tests {
         );
         held(&save, &edit, "synthetic save failure");
         assert!(feedback.is_visible());
-        assert_eq!(feedback.label(), "Could not save: synthetic save failure");
+        assert_eq!(
+            feedback.label(),
+            "Couldn't save edited while busy: synthetic save failure"
+        );
         assert!(editor.is_visible(), "a failed save keeps the editor open");
         assert!(crate::registry::load().unwrap().servers.is_empty());
+
+        // An editor closed while its save runs says the failure in a window
+        // toast, seen on a server's Overview, which hides the Servers list.
+        let (release, gate) = std::sync::mpsc::channel::<String>();
+        *editor_gate::GATE.lock().unwrap() = Some(gate);
+        save.emit_clicked();
         editor.close();
+        details.push("fixture", &gtk::Box::new(gtk::Orientation::Vertical, 0));
+        release.send("synthetic save failure".into()).unwrap();
+        let message = "Couldn't save edited while busy: synthetic save failure";
+        let toast_shown = || {
+            let mut all = Vec::new();
+            widgets(toasts.upcast_ref(), &mut all);
+            all.iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .any(|l| l.label() == message && l.is_drawable())
+        };
+        settle(&toast_shown);
+        assert!(
+            !page_feedback.is_visible(),
+            "the hidden Servers list took it"
+        );
+        assert!(crate::registry::load().unwrap().servers.is_empty());
         parent.close();
     }
 
@@ -18428,50 +24275,70 @@ mod tests {
     }
 
     #[test]
-    fn recorded_call_summary_uses_plain_counts() {
-        // Approvals and searches are rows but not calls: 4 calls can show 6 entries.
+    fn recorded_call_summary_uses_react_sentences() {
+        // Approvals and searches are rows but not calls: 4 calls can show 6
+        // entries, so the total shows only when it is more than the list holds.
         assert_eq!(
-            activity_count_summary(4, 6, 6, false),
-            "4 calls recorded on this computer. Showing the latest 6 entries."
+            activity_count_summary(Some(4), 6, 6, true),
+            "Showing the latest 6 entries."
         );
         assert_eq!(
-            activity_count_summary(1, 2, 2, false),
-            "1 call recorded on this computer. Showing the latest 2 entries."
+            activity_count_summary(Some(2), 2, 2, true),
+            "Showing the latest 2 entries."
         );
         assert_eq!(
-            activity_count_summary(1, 1, 1, false),
-            "1 call recorded on this computer. Showing the latest entry."
+            activity_count_summary(Some(1), 1, 1, true),
+            "Showing the latest entry."
         );
         assert_eq!(
-            activity_count_summary(5225, 5, 5, false),
-            "5,225 calls recorded on this computer. Showing the latest 5 entries."
-        );
-        assert_eq!(
-            activity_count_summary(5225, 10, 100, false),
-            "5,225 calls recorded on this computer. Showing 10 of the latest 100 entries."
-        );
-        assert_eq!(
-            activity_count_summary(5225, 2, 5, true),
+            activity_count_summary(Some(5225), 2, 5, true),
             "5,225 calls recorded on this computer. Showing 2 matching entries from the latest 5."
         );
         assert_eq!(
-            activity_count_summary(5225, 1, 5, true),
+            activity_count_summary(Some(5225), 1, 5, true),
             "5,225 calls recorded on this computer. Showing 1 matching entry from the latest 5."
         );
         assert_eq!(
-            activity_count_summary(5225, 0, 5, true),
+            activity_count_summary(Some(5225), 0, 5, true),
             "5,225 calls recorded on this computer. Showing 0 matching entries from the latest 5."
+        );
+        // Closed, the line says how many entries the list holds.
+        assert_eq!(
+            activity_count_summary(Some(90), 150, 150, false),
+            "Latest 150 entries available."
+        );
+        assert_eq!(
+            activity_count_summary(Some(250), 200, 200, false),
+            "250 calls recorded on this computer. Latest 200 entries available."
+        );
+        assert_eq!(
+            activity_count_summary(Some(0), 1, 1, false),
+            "Latest entry available."
+        );
+        // Without stats (a stale read), only the list part.
+        assert_eq!(
+            activity_count_summary(None, 200, 200, true),
+            "Showing the latest 200 entries."
         );
         // Grouped as the current language groups digits, as React's toLocaleString does.
         let german = |value| crate::i18n::group_digits_for("de", value);
         assert_eq!(
-            activity_count_summary_in(german, 5225, 1500, 2000, false),
-            "5.225 calls recorded on this computer. Showing 1.500 of the latest 2.000 entries."
+            activity_count_summary_in(german, Some(5225), 1500, 2000, true),
+            "5.225 calls recorded on this computer. Showing 1.500 matching entries from the latest 2.000."
         );
         assert_eq!(
-            activity_count_summary(5225, 1_000, 1_000, false),
+            activity_count_summary(Some(5225), 1_000, 1_000, true),
             "5,225 calls recorded on this computer. Showing the latest 1,000 entries."
         );
+    }
+
+    #[test]
+    fn error_rates_read_like_react() {
+        assert_eq!(format_percent(0.0, false), "0%");
+        assert_eq!(format_percent(1.0, true), "100%");
+        assert_eq!(format_percent(1.0 / 3.0, true), "33%");
+        assert_eq!(format_percent(0.05, true), "5.0%");
+        assert_eq!(format_percent(0.0004, true), "<0.1%");
     }
 
     #[test]
@@ -18789,16 +24656,90 @@ mod tests {
             "severity": "high"
         });
         let (baseline, startup) =
-            newly_observed_security_events(None, std::slice::from_ref(&injection), &[]);
+            newly_observed_security_events(None, std::slice::from_ref(&injection), &[], true);
         assert!(startup.is_empty());
-        let (_, unchanged) =
-            newly_observed_security_events(Some(&baseline), std::slice::from_ref(&injection), &[]);
+        let (_, unchanged) = newly_observed_security_events(
+            Some(&baseline),
+            std::slice::from_ref(&injection),
+            &[],
+            true,
+        );
         assert!(unchanged.is_empty());
 
         let mut later = injection.clone();
         later["ts"] = serde_json::json!(2000);
-        let (_, newcomers) = newly_observed_security_events(Some(&baseline), &[later], &[]);
+        let (_, newcomers) = newly_observed_security_events(Some(&baseline), &[later], &[], true);
         assert_eq!(newcomers.len(), 1);
+    }
+
+    #[test]
+    fn safety_off_alerts_only_for_blocked_tool_changes() {
+        let change = |tool: &str, blocked: bool| {
+            serde_json::json!({
+                "ts": 1000, "type": "tool_drift", "server": "srv", "tool": tool,
+                "change": "changed", "severity": "high", "blocked": blocked,
+            })
+        };
+        let events = [change("srv__open", false), change("srv__held", true)];
+        let seen = std::collections::HashSet::new();
+        let tools = |reviews| {
+            newly_observed_security_events(Some(&seen), &events, &[], reviews)
+                .1
+                .iter()
+                .map(|event| event["tool"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tools(true), ["srv__open", "srv__held"]);
+        assert_eq!(tools(false), ["srv__held"]);
+    }
+
+    #[test]
+    fn safety_off_watch_alerts_unless_the_store_verifies_unblocked() {
+        use crate::registry::SafetyLevel;
+        let data = crate::registry::DataDirTestEnv::new("gtk-safety-off-watch");
+        let raw = |tool: &str, review: bool| {
+            let mut event = serde_json::json!({
+                "ts": 1000, "type": "tool_drift", "server": "srv", "tool": tool,
+                "change": "changed", "severity": "high", "new_fp": format!("v3:{tool}"),
+            });
+            if review {
+                event["review_required"] = serde_json::json!(true);
+            }
+            event
+        };
+        let lines = [raw("srv__open", false), raw("srv__review", true)]
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>();
+        std::fs::write(data.dir.join("security.jsonl"), lines).unwrap();
+        let alerts = |level: SafetyLevel| {
+            let mut registry = crate::registry::Registry::default();
+            registry.set_safety_level(level);
+            std::fs::write(
+                data.dir.join("registry.json"),
+                serde_json::to_vec(&registry).unwrap(),
+            )
+            .unwrap();
+            let (events, quarantined, reviews) = read_security_watch_snapshot().unwrap();
+            let mut tools = newly_observed_security_events(
+                Some(&std::collections::HashSet::new()),
+                &events,
+                quarantined.as_deref().unwrap_or_default(),
+                reviews,
+            )
+            .1
+            .iter()
+            .map(|event| event["tool"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+            tools.sort();
+            tools
+        };
+        // No quarantine store: the open change is verified unblocked.
+        assert_eq!(alerts(SafetyLevel::Ask), ["srv__open", "srv__review"]);
+        assert_eq!(alerts(SafetyLevel::Off), ["srv__review"]);
+        // A damaged store cannot verify anything, so Off alerts as before.
+        std::fs::write(data.dir.join("quarantine.json"), "{ not json").unwrap();
+        assert_eq!(alerts(SafetyLevel::Off), ["srv__open", "srv__review"]);
     }
 
     #[test]
@@ -18832,7 +24773,7 @@ mod tests {
         std::fs::write(dir.join("security.jsonl"), format!("{event}\n")).unwrap();
         std::fs::write(dir.join("quarantine.json"), "{ not json").unwrap();
 
-        let (events, quarantined) =
+        let (events, quarantined, tool_change_reviews) =
             read_security_watch_snapshot().expect("the security feed remains readable");
         assert_eq!(events, vec![event]);
         assert!(quarantined.is_err(), "quarantine state remains unknown");
@@ -18840,6 +24781,7 @@ mod tests {
             Some(&std::collections::HashSet::new()),
             &events,
             quarantined.as_deref().unwrap_or_default(),
+            tool_change_reviews,
         );
         assert_eq!(newcomers.len(), 1, "a new finding must still alert");
 
@@ -18874,10 +24816,13 @@ mod tests {
 
     #[test]
     fn quarantine_suppresses_duplicate_drift_alerts_but_not_injection_alerts() {
+        let _data = crate::registry::DataDirTestEnv::new("gtk-duplicate-drift");
         let quarantine = serde_json::json!({
             "server": "linear",
             "tool": "linear__save_issue",
-            "change": "changed"
+            "change": "changed",
+            "profile": "",
+            "definition_fp": "v3:held"
         });
         let drift = serde_json::json!({
             "ts": 1000,
@@ -18885,7 +24830,9 @@ mod tests {
             "server": "linear",
             "tool": "linear__save_issue",
             "change": "changed",
-            "severity": "high"
+            "severity": "high",
+            "profiles": [""],
+            "new_fp": "v3:held"
         });
         let injection = serde_json::json!({
             "ts": 1001,
@@ -18932,27 +24879,6 @@ mod tests {
                 "Toolport blocked an injected tool result. Review the retained details in Activity."
                     .to_string()
             )
-        );
-    }
-
-    #[test]
-    fn security_status_copy_uses_only_tool_changes_for_blocking_wording() {
-        for ty in [
-            "result_injection_blocked",
-            "sync_change_refused",
-            "tool_poison_flag",
-        ] {
-            let event = serde_json::json!({"type":ty, "blocked":false});
-            assert_eq!(
-                security_status_detail(&[event]),
-                "Security findings need review. Open Protection history for details."
-            );
-        }
-        let drift = serde_json::json!({"type":"tool_drift", "blocked":false});
-        let injection = serde_json::json!({"type":"result_injection_blocked", "blocked":true});
-        assert_eq!(
-            security_status_detail(&[drift, injection]),
-            "Not blocked. Review the changes or accept them."
         );
     }
 
@@ -19029,69 +24955,102 @@ mod tests {
     }
 
     #[test]
-    fn posture_lines_cover_checking_healthy_and_mixed_states() {
+    fn server_summary_matches_react_for_checking_healthy_and_attention_states() {
+        let probe = |ok: bool, auth: bool, locked: bool| crate::server_runtime::ProbeResult {
+            server_id: String::new(),
+            ok,
+            tool_count: 3,
+            error: (!ok && !auth && !locked).then(|| "Connection refused".to_string()),
+            auth_required: auth,
+            failure: None,
+            auth_target: None,
+            keyring_locked: locked,
+        };
+        let (ready, auth, error, locked) = (
+            probe(true, false, false),
+            probe(false, true, false),
+            probe(false, false, false),
+            probe(false, false, true),
+        );
+        let server = |name, result, checking| PostureServer {
+            name,
+            result,
+            checking,
+        };
+        let text = |copy: PostureCopy| (copy.tone, copy.title, copy.detail);
+        assert_eq!(
+            text(server_posture_copy(
+                &[
+                    server("A", Some(&ready), false),
+                    server("B", Some(&ready), false)
+                ],
+                0
+            )),
+            (
+                StatusTone::Success,
+                "2 enabled servers reachable".into(),
+                "Every enabled server is ready.".into()
+            )
+        );
+        assert_eq!(
+            text(server_posture_copy(&[server("A", None, true)], 1)),
+            (
+                StatusTone::Info,
+                "Checking server reachability".into(),
+                "0 of 1 checked so far.".into()
+            )
+        );
+        assert_eq!(
+            text(server_posture_copy(&[], 2)),
+            (
+                StatusTone::Info,
+                "No servers enabled".into(),
+                "2 servers turned off.".into()
+            )
+        );
         // A locked keyring is not a failure: those servers were not checked.
         assert_eq!(
-            posture_line(
-                health::Tally {
-                    locked: 9,
-                    ..health::Tally::default()
-                },
-                9
-            ),
-            "0 ready · 9 waiting for the keyring"
+            text(server_posture_copy(&[server("A", Some(&locked), false)], 0)),
+            (
+                StatusTone::Warning,
+                "Keyring locked".into(),
+                "Unlock your keyring, then choose Retry.".into()
+            )
         );
         assert_eq!(
-            posture_line(
-                health::Tally {
-                    ready: 0,
-                    auth: 0,
-                    errors: 0,
-                    locked: 0,
-                    pending: 3,
-                },
-                3
-            ),
-            "Checking 3 of 3 enabled servers…"
+            text(server_posture_copy(
+                &[
+                    server("A", Some(&auth), false),
+                    server("B", Some(&error), false),
+                    server("C", Some(&locked), false),
+                    server("D", Some(&ready), false),
+                ],
+                0
+            )),
+            (
+                StatusTone::Danger,
+                "3 servers need a quick check".into(),
+                "1 needs sign-in · 1 failing · 1 waiting for the keyring".into()
+            )
         );
         assert_eq!(
-            posture_line(
-                health::Tally {
-                    ready: 4,
-                    auth: 0,
-                    errors: 0,
-                    locked: 0,
-                    pending: 0,
-                },
-                4
-            ),
-            "All 4 enabled servers are ready."
+            text(server_posture_copy(
+                &[server("Linear", Some(&auth), false)],
+                0
+            ))
+            .1,
+            "Sign in to Linear"
         );
         assert_eq!(
-            posture_line(
-                health::Tally {
-                    ready: 1,
-                    auth: 0,
-                    errors: 0,
-                    locked: 0,
-                    pending: 0,
-                },
-                1
-            ),
-            "All 1 enabled server is ready."
-        );
-        assert_eq!(
-            posture_line(
-                health::Tally {
-                    ready: 2,
-                    auth: 1,
-                    errors: 1,
-                    locked: 0,
-                    pending: 0,
-                },
-                4
-            ),
-            "2 ready · 1 needs sign-in · 1 failing"
+            text(server_posture_copy(
+                &[server("Stripe", Some(&error), false)],
+                0
+            )),
+            (
+                StatusTone::Danger,
+                "Stripe couldn't start".into(),
+                "Open the affected rows below for the error and recovery details.".into()
+            )
         );
     }
 
@@ -19221,16 +25180,13 @@ mod tests {
     }
 
     #[test]
-    fn stat_lines_only_promise_latency_the_log_actually_carried() {
+    fn stat_cells_only_promise_latency_the_log_actually_carried() {
         let with_latency = serde_json::json!({
-            "calls": 12, "errors": 1, "avgMs": 40, "p95Ms": 90
+            "calls": 12, "errors": 1, "errorRate": 1.0 / 12.0, "avgMs": 40, "p95Ms": 90
         });
-        assert_eq!(
-            stat_metrics_line(&with_latency),
-            "12 calls · 1 error · avg 40 ms · p95 90 ms"
-        );
+        assert_eq!(stat_cells(&with_latency), ["12", "8.3%", "40 ms", "90 ms"]);
         let without_latency = serde_json::json!({ "calls": 1, "errors": 0 });
-        assert_eq!(stat_metrics_line(&without_latency), "1 call · 0 errors");
+        assert_eq!(stat_cells(&without_latency), ["1", "0%", "-", "-"]);
         assert_eq!(
             stat_server_name(&serde_json::json!({ "server": "" })),
             "Unknown server"
@@ -19319,6 +25275,7 @@ mod tests {
             cwd: None,
             inherit_env: false,
             hide_prompts: false,
+            prefer_modern: false,
             secret_keys: Vec::new(),
             plain_env: Vec::new(),
             secret_references: Default::default(),
@@ -19326,6 +25283,7 @@ mod tests {
             enabled: true,
             requires_review: false,
             team_route_removed: false,
+            team_managed: false,
             probe_fingerprint: 0,
         }
     }
@@ -19543,9 +25501,8 @@ mod tests {
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn server_status_chips_keep_whole_words_on_one_line_in_narrow_windows() {
         adw::init().unwrap();
-        let scratch =
-            std::env::temp_dir().join(format!("toolport-status-chips-{}", std::process::id()));
-        let _data = crate::registry::DataDirOverride::set(&scratch);
+        // Holds the data-dir test lock; setting the language writes settings.
+        let _data = crate::registry::DataDirTestEnv::new("gtk-status-chips");
         let app = adw::Application::builder()
             .application_id("com.tsout.Toolport.StatusChips")
             .build();
@@ -20165,6 +26122,32 @@ mod tests {
             assert_eq!(row.last_child().as_ref(), Some(switch.upcast_ref()));
         }
     }
+
+    #[test]
+    #[ignore = "requires GTK; explicitly run in the isolated omabox session"]
+    fn prefer_modern_switch_starts_from_the_saved_choice_and_is_labelled() {
+        gtk::init().expect("this regression runs inside omabox");
+        for saved in [false, true] {
+            let (row, switch) = prefer_modern_field(saved);
+            assert_eq!(switch.is_active(), saved);
+            switch.set_active(!saved);
+            assert_eq!(switch.is_active(), !saved);
+            let copy = row.first_child().expect("the label column comes first");
+            let label = copy
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .expect("the switch has a visible label");
+            assert_eq!(label.text(), "Prefer modern MCP (2026-07-28)");
+            assert!(label.has_css_class("toolport-field-label"));
+            let note = label
+                .next_sibling()
+                .and_downcast::<gtk::Label>()
+                .expect("the switch explains itself");
+            assert!(note.text().contains("server/discover"));
+            assert!(note.has_css_class("caption"));
+            assert_eq!(row.last_child().as_ref(), Some(switch.upcast_ref()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -20243,7 +26226,8 @@ mod p10c_r1_presentation_tests {
                 format!("T3 Code thread {thread}")
             ))
         );
-        // Codex under T3 Code has no thread; unknown hosts get nothing extra.
+        // A session via T3 Code without a thread id shows no thread chip;
+        // unknown hosts get nothing extra.
         assert_eq!(host_thread_text(Some("t3-code"), None), None);
         assert_eq!(host_thread_text(Some("t3-code"), Some("bad id")), None);
         assert_eq!(
@@ -20344,57 +26328,70 @@ mod p10c_r1_presentation_tests {
     }
 }
 
-fn secret_reference_controls(
-    server_id: &str,
-    key: &str,
-    existing: Option<&str>,
-    page: &ServerPage,
-    editor: &adw::Window,
-    feedback: &gtk::Label,
-) -> (gtk::DropDown, gtk::Box) {
-    let key = gtk::Entry::builder().text(key).build();
-    secret_reference_controls_dynamic(server_id, key, existing, page, editor, feedback)
-}
+/// The password manager choice for one credential. `added` is the Add section,
+/// whose saved reference becomes a stored row.
 fn secret_reference_controls_dynamic(
-    server_id: &str,
+    ui: &CredentialsUi,
     key: gtk::Entry,
     existing: Option<&str>,
-    page: &ServerPage,
-    editor: &adw::Window,
-    feedback: &gtk::Label,
+    added: bool,
 ) -> (gtk::DropDown, gtk::Box) {
-    let (choice, container, reference) = secret_reference_fields(server_id, existing, feedback);
+    let (choice, container, reference) =
+        secret_reference_fields(&ui.server_id, existing, &ui.status);
     let save = l10n::button("Save reference");
     container.append(&save);
-    let id = server_id.to_string();
-    let page = page.clone();
-    let editor = editor.clone();
-    let feedback = feedback.clone();
-    save.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        let id = id.clone();
-        let reprobe_id = id.clone();
-        let key = key.text().to_string();
-        let reference = reference.text().to_string();
-        let page = page.clone();
-        let editor = editor.clone();
-        let feedback = feedback.clone();
-        let button = button.clone();
-        gtk::glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                crate::registry_controller::set_secret_reference(&id, &key, &reference)
-            })
-            .await;
-            finish_credential_update(
-                result,
-                &reprobe_id,
-                &page,
-                &editor,
-                &feedback,
-                &button,
-                &crate::i18n::tr("Reference saved"),
-            );
+    if added {
+        choice.set_widget_name("credential-add-source");
+        reference.set_widget_name("credential-add-reference");
+        save.set_widget_name("credential-add-save-reference");
+    }
+    {
+        let key = key.downgrade();
+        let reference = reference.downgrade();
+        ui.form.watch(&save, move || {
+            let filled = |field: Option<gtk::Entry>| {
+                field.is_some_and(|field| !field.text().trim().is_empty())
+            };
+            (filled(key.upgrade()) && filled(reference.upgrade()))
+                .then_some(())
+                .ok_or(None)
         });
+    }
+    ui.refresh_on_edit(&key);
+    ui.refresh_on_edit(&reference);
+    let ui = ui.clone();
+    save.connect_clicked(move |button| {
+        let id = ui.server_id.clone();
+        let name = key.text().trim().to_string();
+        let submitted = reference.text().to_string();
+        if name.is_empty() || submitted.trim().is_empty() {
+            return;
+        }
+        let (key_for_write, reference_for_write) = (name.clone(), submitted.clone());
+        let after = ui.clone();
+        let (key, reference, button_for_focus) = (key.clone(), reference.clone(), button.clone());
+        ui.write(
+            button,
+            crate::i18n::tr("Reference saved"),
+            move || {
+                crate::registry_controller::set_secret_reference(
+                    &id,
+                    &key_for_write,
+                    &reference_for_write,
+                )
+            },
+            move |server| {
+                if !added {
+                    return button_for_focus.upcast();
+                }
+                after.sync_rows(server, Some(&name));
+                if key.text().trim() == name && reference.text() == submitted {
+                    key.set_text("");
+                    reference.set_text("");
+                }
+                key.upcast()
+            },
+        );
     });
     (choice, container)
 }
@@ -20479,12 +26476,13 @@ fn secret_reference_fields(
             button.set_sensitive(true);
             reference_field.set_sensitive(true);
             provider_field.set_sensitive(true);
-            feedback.set_visible(true);
-            feedback.set_label(&match result {
+            feedback.set_label(&match &result {
                 Ok(Ok(())) => crate::i18n::tr("Success in the desktop app environment. The MCP client gateway may use different environment variables or PATH."),
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => crate::i18n::tr("Reference test stopped"),
             });
+            // The label is shared with saves, so its style follows this result.
+            credential_feedback(&feedback, !matches!(result, Ok(Ok(()))));
         });
     });
     (choice, container, reference)
@@ -20527,5 +26525,394 @@ mod client_hints_ui_tests {
             .iter()
             .any(|t| t == "startup_timeout_sec = 75\ntool_timeout_sec = 600"));
         assert!(client_reset_settings_card("Cursor", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod setup_import_share_tests {
+    use super::*;
+
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut out = vec![widget.clone()];
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            out.extend(descendants(&next));
+            child = next.next_sibling();
+        }
+        out
+    }
+
+    fn toplevel(title: &str) -> gtk::Window {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        #[allow(deprecated)]
+        let heading = |w: &gtk::Window| {
+            w.downcast_ref::<adw::MessageDialog>()
+                .and_then(|dialog| dialog.heading())
+                .is_some_and(|heading| heading == title)
+        };
+        loop {
+            if let Some(window) = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| (w.title().as_deref() == Some(title) || heading(w)) && w.is_visible())
+            {
+                return window;
+            }
+            assert!(std::time::Instant::now() < deadline, "{title} never opened");
+            context.iteration(false);
+        }
+    }
+
+    /// The Servers page in a presented window, so dialogs have a parent.
+    fn server_page(label: &str) -> (crate::registry::DataDirTestEnv, ServerPage) {
+        let data = crate::registry::DataDirTestEnv::new(label);
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let (servers, page, _) = build_content(&app, crate::approval_broker::start_native());
+        let window = adw::ApplicationWindow::builder()
+            .application(&app)
+            .content(&servers)
+            .build();
+        window.present();
+        (data, page)
+    }
+
+    fn item(name: &str, is_new: bool) -> crate::sharing_controller::SetupImportItem {
+        crate::sharing_controller::SetupImportItem {
+            name: name.into(),
+            transport: "stdio".into(),
+            command: Some("npx".into()),
+            args: vec![name.to_lowercase()],
+            url: None,
+            is_new,
+            reference_review: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn share_rows_with_the_same_name_show_their_ids() {
+        let servers = vec![
+            ("stripe".to_string(), "Stripe".to_string()),
+            ("stripe-2".to_string(), "Stripe".to_string()),
+            ("github".to_string(), "GitHub".to_string()),
+        ];
+        assert_eq!(
+            share_check_labels(&servers),
+            vec!["Stripe (stripe)", "Stripe (stripe-2)", "GitHub"]
+        );
+    }
+
+    #[test]
+    fn a_failed_paste_says_what_to_do_before_the_parser_detail() {
+        let reason = serde_json::from_str::<serde_json::Value>("not a setup").unwrap_err();
+        let message = paste_import_failure(&crate::sharing_controller::not_a_setup(&reason));
+        assert_eq!(
+            message,
+            "Couldn't read the pasted setup. Check that you copied all of it, then try again.\n\n\
+             That doesn't look like a Toolport setup. The text isn't JSON."
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn import_selection_count_tracks_zero_one_and_many() {
+        adw::init().unwrap();
+        #[allow(deprecated)]
+        let dialog = adw::MessageDialog::builder().build();
+        dialog.add_response("import", "Import");
+        let selections = vec![
+            (
+                "one".into(),
+                gtk::CheckButton::builder().active(true).build(),
+            ),
+            (
+                "two".into(),
+                gtk::CheckButton::builder().active(true).build(),
+            ),
+        ];
+        let reason = gtk::Label::new(None);
+        update_setup_import_selection(&dialog, &selections, &reason);
+        assert_eq!(dialog.response_label("import"), "Import 2 servers");
+        assert!(dialog.is_response_enabled("import"));
+        selections[1].1.set_active(false);
+        update_setup_import_selection(&dialog, &selections, &reason);
+        assert_eq!(dialog.response_label("import"), "Import 1 server");
+        selections[0].1.set_active(false);
+        update_setup_import_selection(&dialog, &selections, &reason);
+        assert_eq!(dialog.response_label("import"), "Select a server");
+        assert!(!dialog.is_response_enabled("import"));
+        assert!(!reason.get_visible());
+        update_setup_import_selection(&dialog, &[], &reason);
+        assert_eq!(dialog.response_label("import"), "Nothing new to import");
+        assert!(!dialog.is_response_enabled("import"));
+        assert!(reason.get_visible());
+        assert_eq!(
+            reason.text(),
+            "Every server in this setup is already present, so there is nothing to import."
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn setup_import_review_names_checks_follows_toggles_and_clears_progress() {
+        let (_data, page) = server_page("setup-import-review");
+        page.show_feedback("Reading setup for review…", false);
+        show_setup_import_review(
+            "{\"servers\":[]}".into(),
+            vec![
+                item("Linear", true),
+                item("GitHub", true),
+                item("Stripe", false),
+            ],
+            page.clone(),
+        );
+        assert!(!page.feedback.is_visible(), "the progress line is gone");
+        let window = toplevel("Import this Toolport setup?");
+        #[allow(deprecated)]
+        let dialog = window.clone().downcast::<adw::MessageDialog>().unwrap();
+        let checks = descendants(window.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+            .collect::<Vec<_>>();
+        let names = checks
+            .iter()
+            .map(|check| l10n::accessible_text(check).map(|(name, _)| name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                Some("Linear".to_string()),
+                Some("GitHub".to_string()),
+                Some("Stripe · already present".to_string()),
+            ]
+        );
+        assert_eq!(dialog.response_label("import"), "Import 2 servers");
+        checks[0].set_active(false);
+        assert_eq!(dialog.response_label("import"), "Import 1 server");
+        checks[1].set_active(false);
+        assert_eq!(dialog.response_label("import"), "Select a server");
+        assert!(!dialog.is_response_enabled("import"));
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn client_import_review_clears_the_scan_line() {
+        let data = crate::registry::DataDirTestEnv::new("client-import-review");
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let (_, server_page, _) = build_content(&app, crate::approval_broker::start_native());
+        let clients = ClientPage::new(&app, server_page);
+        let window = adw::ApplicationWindow::builder()
+            .application(&app)
+            .content(&clients.root)
+            .build();
+        window.present();
+        clients.show_progress("Looking for servers in client configurations…");
+        clients.show_import_review(vec![crate::registry_controller::ClientImportCandidate {
+            client_id: "cursor".into(),
+            key: "cursor:linear".into(),
+            name: "Linear".into(),
+            transport: "stdio".into(),
+            command: Some("npx".into()),
+            args: vec!["linear".into()],
+            url: None,
+            credentials: Vec::new(),
+            skipped_env: Vec::new(),
+            unsupported: None,
+            source_name: None,
+            connection: "linear".into(),
+        }]);
+        assert!(!clients.feedback.is_visible(), "the scan line is gone");
+        toplevel("Review servers to import").close();
+        window.close();
+        drop(data);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn paste_import_starts_in_the_editor_and_needs_text() {
+        let (_data, page) = server_page("paste-import");
+        open_paste_import(page);
+        let window = toplevel("Import pasted setup");
+        let widgets = descendants(window.upcast_ref());
+        let editor = widgets
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk::TextView>().cloned())
+            .unwrap();
+        let review = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Button>().cloned())
+            .find(|b| b.label().as_deref() == Some("Review and import"))
+            .unwrap();
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&window),
+            Some(editor.clone().upcast::<gtk::Widget>())
+        );
+        assert!(!editor.accepts_tab());
+        assert!(editor.left_margin() > 0 && editor.top_margin() > 0);
+        assert_eq!(
+            l10n::accessible_text(&editor)
+                .map(|(name, _)| name)
+                .as_deref(),
+            Some("Paste a Toolport setup")
+        );
+        assert!(!review.is_sensitive());
+        assert_eq!(
+            review.tooltip_text().as_deref(),
+            Some("Paste a setup to review it.")
+        );
+        editor.buffer().set_text("  \n");
+        assert!(!review.is_sensitive());
+        editor.buffer().set_text("{");
+        assert!(review.is_sensitive());
+        assert_eq!(review.tooltip_text(), None);
+        // A setup that cannot be read is an error under the field, not a card
+        // above it, and it goes once the text changes.
+        review.emit_clicked();
+        let error = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>().cloned())
+            .find(|l| l.has_css_class("toolport-inline-error"))
+            .expect("an inline error label");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !error.is_visible() {
+            assert!(std::time::Instant::now() < deadline, "no paste error");
+            gtk::glib::MainContext::default().iteration(true);
+        }
+        assert!(error.label().starts_with(
+            "Couldn't read the pasted setup. Check that you copied all of it, then try again."
+        ));
+        let field = editor.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
+        assert_eq!(
+            error.prev_sibling(),
+            Some(field),
+            "the error sits under the field"
+        );
+        assert!(!widgets
+            .iter()
+            .any(|w| w.has_css_class("toolport-feedback") && w.is_visible()));
+        editor.buffer().set_text("{}");
+        assert!(!error.is_visible());
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn share_actions_stay_pinned_and_need_a_server() {
+        let (_data, page) = server_page("share-actions");
+        share_setup_loaded(
+            page,
+            vec![
+                ("stripe".into(), "Stripe".into()),
+                ("stripe-2".into(), "Stripe".into()),
+            ],
+        );
+        let window = toplevel("Share this setup");
+        let widgets = descendants(window.upcast_ref());
+        let checks = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::CheckButton>().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checks
+                .iter()
+                .map(|c| c.label().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["Stripe (stripe)", "Stripe (stripe-2)"]
+        );
+        let footer = widgets
+            .iter()
+            .find(|w| w.widget_name() == "toolport-share-actions")
+            .unwrap();
+        assert!(
+            footer
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .is_none(),
+            "the actions sit outside the scroller"
+        );
+        assert!(footer.has_css_class("toolport-dialog-footer"));
+        // One right-aligned footer: Done, then the exports, then the primary.
+        let all = descendants(footer)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .filter(|b| b.label().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            all.iter()
+                .map(|b| b.label().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["Done", "Copy JSON", "Save to file…", "Copy share link"]
+        );
+        assert!(all[0].has_css_class("flat"));
+        assert!(all[1..3]
+            .iter()
+            .all(|b| b.has_css_class("toolport-secondary-action")));
+        assert!(all[3].has_css_class("suggested-action"));
+        let buttons = &all[1..];
+        let reason = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>().cloned())
+            .find(|l| l.has_css_class("toolport-inline-reason"))
+            .unwrap();
+        assert!(buttons.iter().all(|b| b.is_sensitive()));
+        assert!(!reason.is_visible());
+        for check in &checks {
+            check.set_active(false);
+        }
+        for button in buttons {
+            assert!(!button.is_sensitive());
+            assert_eq!(
+                button.tooltip_text().as_deref(),
+                Some("Select at least one server to share.")
+            );
+        }
+        // The reason shows by the buttons too, not only in a tooltip.
+        assert!(reason.is_visible());
+        assert_eq!(reason.label(), "Select at least one server to share.");
+        assert!(reason
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .is_none());
+        checks[1].set_active(true);
+        assert!(buttons
+            .iter()
+            .all(|b| b.is_sensitive() && b.tooltip_text().is_none()));
+        assert!(!reason.is_visible());
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn setup_file_dialogs_start_in_downloads_and_list_setups_first() {
+        adw::init().unwrap();
+        let dialog = gtk::FileDialog::new();
+        set_setup_file_dialog(&dialog);
+        let expected = dirs::download_dir()
+            .filter(|folder| folder.is_dir())
+            .or_else(dirs::home_dir);
+        assert_eq!(
+            dialog.initial_folder().and_then(|folder| folder.path()),
+            expected
+        );
+        let filters = dialog.filters().unwrap();
+        let names = (0..filters.n_items())
+            .filter_map(|index| filters.item(index).and_downcast::<gtk::FileFilter>())
+            .map(|filter| filter.name().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["Toolport setup", "All files"]);
+        assert_eq!(
+            dialog
+                .default_filter()
+                .and_then(|filter| filter.name())
+                .as_deref(),
+            Some("Toolport setup")
+        );
     }
 }

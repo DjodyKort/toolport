@@ -1,6 +1,7 @@
 import { translate, useI18n, Trans } from "@/lib/i18n";
 import { envRowSyncs } from "@/lib/envRowSyncs";
 import { errorHeadline } from "@/lib/errors";
+import { editorSnapshot, secretRowProblem } from "@/lib/secretKeyChanges";
 import { secretReferenceReview } from "@/lib/secretRefs";
 import { SecretReferenceField } from "@/components/SecretReferenceField";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -17,16 +18,14 @@ import {
 import { toast } from "sonner";
 import { toastError } from "@/lib/toast";
 import {
-  addServer,
+  addServerWithRows,
   addSnippetServers,
-  setServerEnabled,
   parseServerSnippet,
-  setSecret,
-  setLaunchSecret,
   testServer,
   updateServer,
 } from "@/lib/api";
 import { ImportReviewDialog } from "@/components/ImportReviewDialog";
+import { Callout } from "@/components/Callout";
 import { formatArgs, parseArgs } from "@/lib/args";
 import { isDownloadLauncher } from "@/lib/launcher";
 import { riskySyncEnv } from "@/lib/personalSync";
@@ -64,6 +63,7 @@ interface Props {
   onSaved: (registry: Registry) => void;
   /** When set, the dialog edits this server (vs. adding a new one). */
   editId?: string;
+  secretsGeneration?: number;
   /** Pre-fill values (for edit, or duplicating an existing server). */
   initial?: ServerEntry;
   /** Names of servers that already exist, to warn on a duplicate name. */
@@ -108,11 +108,26 @@ function emptyFieldErrorIds(form: {
   return ids;
 }
 
+function savedWithApprovalError(
+  error: unknown,
+): error is { registry: Registry; approvalError: string } {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "approvalError" in error &&
+    typeof error.approvalError === "string" &&
+    "registry" in error &&
+    typeof error.registry === "object" &&
+    error.registry !== null
+  );
+}
+
 export function ServerDialog({
   trigger,
   onSaved,
   editId,
-  initial,
+  secretsGeneration,
+  initial: candidate,
   existingNames,
   autoOpen,
   onClose,
@@ -120,6 +135,12 @@ export function ServerDialog({
 }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(autoOpen ?? false);
+  const [opened, setOpened] = useState({
+    initial: candidate,
+    secretsGeneration,
+    retryReferenceApproval: false,
+  });
+  const initial = open ? opened.initial : candidate;
   const [form, setForm] = useState({
     name: initial?.name ?? "",
     transport: (initial?.transport ?? "stdio") as Transport,
@@ -129,6 +150,7 @@ export function ServerDialog({
     cwd: initial?.cwd ?? "",
     inheritEnv: initial?.inheritEnv ?? false,
     hidePrompts: initial?.hidePrompts ?? false,
+    preferModern: initial?.preferModern ?? false,
     initializeTimeoutSeconds:
       initial?.initializeTimeoutMs == null
         ? ""
@@ -143,14 +165,16 @@ export function ServerDialog({
       secret?: boolean;
       portable?: boolean;
       source?: { ref: string };
+      storedAs?: string;
     }[]
   >(
     initial?.env.map((e) => ({
       key: e.key,
-      value: e.secret ? "" : (e.value ?? ""),
-      secret: e.secret,
+      value: e.secret || e.source ? "" : (e.value ?? ""),
+      secret: e.secret || !!e.source,
       source: e.source,
       portable: e.portable,
+      storedAs: editId && (e.secret || e.source) ? e.key : undefined,
     })) ?? [],
   );
   // Keys a paste brought in without a value (a `$TOKEN` it could not read, or a
@@ -175,15 +199,31 @@ export function ServerDialog({
   const [reviewText, setReviewText] = useState("");
   const [busy, setBusy] = useState(false);
   const [test, setTest] = useState<TestState>(IDLE_TEST);
+  // A failed save or a refused paste, shown in the footer above the buttons
+  // as GTK's editor does, so no toast covers them.
+  const [footerError, setFooterError] = useState("");
+  // Whether the dialog is on screen, read when a save or paste settles: one
+  // that closed meanwhile has no footer to show its failure, so a toast says it.
+  const shown = useRef(open);
+  useEffect(() => {
+    shown.current = open;
+    return () => {
+      shown.current = false;
+    };
+  }, [open]);
+  // Counts each opening and closing, so a save or paste that settles knows
+  // whether the dialog on screen is still the one it started in.
+  const session = useRef(0);
+  function showFailure(message: string, started: number) {
+    if (shown.current && session.current === started) setFooterError(message);
+    else toastError(message);
+  }
   const testRequestId = useRef(0);
   const formRef = useRef(form);
   useEffect(() => {
     formRef.current = form;
   });
-  const [partialEdit, setPartialEdit] = useState<{ id: string; name: string } | null>(
-    null,
-  );
-  const currentEditId = editId ?? partialEdit?.id;
+  const currentEditId = editId;
   const isStdio = form.transport === "stdio";
   const initialUsesLocalCommand = initial?.transport === "stdio" || !!initial?.command;
   const editing = currentEditId !== undefined;
@@ -196,6 +236,8 @@ export function ServerDialog({
   // A completed result clears immediately when the connection details change. An in-flight
   // test stays visibly busy until it settles, but its result is then discarded as stale.
   function clearTest() {
+    // An edit makes a failed save stale too, as in GTK.
+    setFooterError("");
     setTest((current) => {
       if (current.status === "idle") return current;
       if (current.status === "testing") {
@@ -209,54 +251,67 @@ export function ServerDialog({
   // button), so reset the form each time it opens - otherwise it keeps the last
   // entry's values instead of starting blank (or re-deriving from `initial`).
   function onOpenChange(next: boolean) {
+    shown.current = next;
+    session.current += 1;
+    // A paste still parsing belongs to the dialog as it was; its result is dropped.
+    setParsing(false);
     if (!next) setTest(IDLE_TEST);
+    setFooterError("");
     if (!next && onClose) {
       onClose();
       return;
     }
-    if (next) {
-      setPartialEdit(null);
-      setLocalOnly(initial?.syncLocalOnly === true);
-      setForm({
-        name: initial?.name ?? "",
-        transport: (initial?.transport ?? "stdio") as Transport,
-        command: initial?.command ?? "",
-        args: formatArgs(initial?.args ?? []),
-        url: initial?.url ?? "",
-        cwd: initial?.cwd ?? "",
-        inheritEnv: initial?.inheritEnv ?? false,
-        hidePrompts: initial?.hidePrompts ?? false,
-        initializeTimeoutSeconds:
-          initial?.initializeTimeoutMs == null
-            ? ""
-            : String(initial.initializeTimeoutMs / 1000),
-      });
-      setEnvRows(
-        initial?.env.map((e) => ({
-          key: e.key,
-          value: e.secret ? "" : (e.value ?? ""),
-          secret: e.secret,
-          source: e.source,
-          portable: e.portable,
-        })) ?? [],
-      );
-      setLaunch(initial?.launch ?? null);
-      setLaunchValues(
-        Object.fromEntries(
-          initial?.launch?.inputs.map((input) => [
-            input.key,
-            input.secret ? "" : (input.value ?? ""),
-          ]) ?? [],
-        ),
-      );
-      setBindingCleared(false);
-      setTest(IDLE_TEST);
-      setShowPaste(false);
-      setPasteText("");
-      setPastedMissing(new Set());
-    }
+    if (next) loadDraft(candidate, secretsGeneration);
     setOpen(next);
     if (!next) setTouched(new Set());
+  }
+
+  function loadDraft(
+    initial: ServerEntry | undefined,
+    secretsGeneration: number | undefined,
+    retryReferenceApproval = false,
+  ) {
+    setOpened({ initial, secretsGeneration, retryReferenceApproval });
+    setLocalOnly(initial?.syncLocalOnly === true);
+    setForm({
+      name: initial?.name ?? "",
+      transport: (initial?.transport ?? "stdio") as Transport,
+      command: initial?.command ?? "",
+      args: formatArgs(initial?.args ?? []),
+      url: initial?.url ?? "",
+      cwd: initial?.cwd ?? "",
+      inheritEnv: initial?.inheritEnv ?? false,
+      hidePrompts: initial?.hidePrompts ?? false,
+      preferModern: initial?.preferModern ?? false,
+      initializeTimeoutSeconds:
+        initial?.initializeTimeoutMs == null
+          ? ""
+          : String(initial.initializeTimeoutMs / 1000),
+    });
+    setEnvRows(
+      initial?.env.map((e) => ({
+        key: e.key,
+        value: e.secret || e.source ? "" : (e.value ?? ""),
+        secret: e.secret || !!e.source,
+        source: e.source,
+        portable: e.portable,
+        storedAs: editId && (e.secret || e.source) ? e.key : undefined,
+      })) ?? [],
+    );
+    setLaunch(initial?.launch ?? null);
+    setLaunchValues(
+      Object.fromEntries(
+        initial?.launch?.inputs.map((input) => [
+          input.key,
+          input.secret ? "" : (input.value ?? ""),
+        ]) ?? [],
+      ),
+    );
+    setBindingCleared(false);
+    setTest(IDLE_TEST);
+    setShowPaste(false);
+    setPasteText("");
+    setPastedMissing(new Set());
   }
 
   function set<K extends keyof typeof form>(key: K, value: (typeof form)[K]) {
@@ -273,7 +328,7 @@ export function ServerDialog({
     clearTest();
   }
   function addEnvRow() {
-    setEnvRows((rows) => [...rows, { key: "", value: "" }]);
+    setEnvRows((rows) => [...rows, { key: isStdio ? "" : "Authorization", value: "" }]);
     clearTest();
   }
   function removeEnvRow(i: number) {
@@ -283,11 +338,14 @@ export function ServerDialog({
 
   async function handleParse() {
     if (!pasteText.trim()) return;
+    setFooterError("");
     setParsing(true);
+    const started = session.current;
     try {
       const servers = await parseServerSnippet(pasteText);
+      if (session.current !== started) return;
       if (servers.length === 0) {
-        toast.error(t("No servers found in the pasted config"));
+        setFooterError(t("No servers found in the pasted config."));
         return;
       }
       if (servers.length > 1) {
@@ -305,6 +363,7 @@ export function ServerDialog({
         cwd: "",
         inheritEnv: false,
         hidePrompts: false,
+        preferModern: false,
         initializeTimeoutSeconds: "",
       });
       setEnvRows(
@@ -324,8 +383,9 @@ export function ServerDialog({
       setPasteText("");
     } catch (e) {
       // The backend message is already in the user's language and never holds
-      // pasted text; GTK shows the same sentence.
-      toastError(String(e));
+      // pasted text; GTK shows the same sentence in the same place.
+      if (session.current !== started) return;
+      setFooterError(String(e));
       // The form stays as it was before this paste, and the refusal is its only
       // message: an empty field it left the user in shows no error yet.
       // Read the form as it is now: the user may have edited it while the
@@ -333,14 +393,25 @@ export function ServerDialog({
       const quiet = emptyFieldErrorIds(formRef.current);
       setTouched((previous) => new Set([...previous].filter((id) => !quiet.has(id))));
     } finally {
-      setParsing(false);
+      if (session.current === started) setParsing(false);
     }
   }
 
-  // Build the entry from the form. For a real save the secret values are vaulted
-  // separately (never written to the registry); for a connection test they ride
-  // along on `env` so the probe can actually launch/authenticate the server.
-  function buildEntry(withSecretValues: boolean): ServerEntry {
+  const headerRow = (key: string) =>
+    initial?.headerKeys?.some((header) => header.key === key || header.env === key);
+  const bearerRow = (key: string) =>
+    !isStdio &&
+    !headerRow(key) &&
+    (key.toLowerCase() === "authorization" || key === "__http_auth__");
+  // The bearer slot's own name is internal. A saved one is shown by what it is.
+  const savedBearerSlot = (row: (typeof envRows)[number]) =>
+    editing && row.storedAs === "__http_auth__" && row.key === "__http_auth__";
+  const rowName = (row: (typeof envRows)[number]) =>
+    savedBearerSlot(row) ? t("Bearer token") : row.key;
+
+  // The same draft rides over IPC for a probe, an edit, or a transactional add.
+  // The backend keeps pasted secrets out of the registry.
+  function buildEntry(): ServerEntry {
     const declared = envRows.filter((r) => r.key.trim());
     return {
       // Saving replaces the whole entry, so an edit starts from the saved one
@@ -359,37 +430,35 @@ export function ServerDialog({
               ...launch,
               inputs: launch.inputs.map((input) => ({
                 ...input,
-                value: input.source
-                  ? null
-                  : input.secret
-                    ? withSecretValues
-                      ? launchValues[input.key] || null
-                      : null
-                    : launchValues[input.key] || null,
+                value: input.source ? null : launchValues[input.key] || null,
               })),
             }
           : null,
       headerKeys: initial?.headerKeys,
       secretSources: initial?.secretSources,
-      env: declared.map((r) => ({
-        key: r.key.trim(),
-        value:
-          !r.source && (withSecretValues || r.secret === false) && r.value
-            ? r.value
-            : null,
-        secret: r.source ? true : r.secret !== false,
-        ...(r.source ? { source: r.source } : {}),
-        // Left out unless saved or chosen, so sync's default for a new
-        // value applies (the box shows that default).
-        ...(!r.source && r.secret === false && r.portable !== undefined
-          ? { portable: r.portable && !riskySyncEnv(r.key) }
-          : {}),
-      })),
+      env: declared.map((r) => {
+        const previous = editing
+          ? initial?.env.find((row) => row.key === (r.storedAs ?? r.key.trim()))
+          : undefined;
+        const row = {
+          ...previous,
+          key: r.key.trim(),
+          value: !r.source && r.value ? r.value : null,
+          secret: r.source ? true : r.secret !== false,
+        };
+        if (r.source) row.source = r.source;
+        else delete row.source;
+        if (!r.source && r.secret === false && r.portable !== undefined)
+          row.portable = r.portable && !riskySyncEnv(r.key);
+        else delete row.portable;
+        return row;
+      }),
       url: isStdio ? null : form.url.trim() || null,
       source: bindingCleared ? "manual" : (initial?.source ?? "manual"),
       cwd: isStdio ? form.cwd.trim() || null : null,
       inheritEnv: isStdio && form.inheritEnv,
       hidePrompts: form.hidePrompts,
+      preferModern: form.preferModern,
       requestTimeoutMs:
         isStdio || initialUsesLocalCommand ? null : initial?.requestTimeoutMs,
       initializeTimeoutMs: form.initializeTimeoutSeconds.trim()
@@ -449,9 +518,39 @@ export function ServerDialog({
     errors.push(message);
     visibleErrors.push(message);
   }
-  const ownName = editing
-    ? (initial?.name ?? partialEdit?.name)?.trim().toLowerCase()
-    : undefined;
+  const launchKeys = launch?.inputs.map((input) => input.key) ?? [];
+  const rowProblems = envRows.map((row) => secretRowProblem(row, launchKeys));
+  for (const problem of rowProblems) {
+    if (problem) errors.push(t(problem));
+  }
+  const ownName = editing ? initial?.name?.trim().toLowerCase() : undefined;
+  let remoteEnvError = "";
+  if (!isStdio) {
+    const refused = envRows.find((row) => {
+      const key = row.key.trim();
+      if (
+        !key ||
+        bearerRow(key) ||
+        headerRow(key) ||
+        (key === "__imported_endpoint_url__" && !row.source)
+      ) {
+        return false;
+      }
+      return editing && !initialUsesLocalCommand
+        ? !initial?.env.some(
+            (old) =>
+              old.key === key && (old.secret || old.source || row.secret === false),
+          )
+        : true;
+    });
+    if (refused) {
+      remoteEnvError = t(
+        "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.",
+        { value0: refused.key.trim() },
+      );
+      errors.push(remoteEnvError);
+    }
+  }
   const duplicateName =
     !!nameTrim &&
     nameTrim.toLowerCase() !== ownName &&
@@ -469,7 +568,19 @@ export function ServerDialog({
     const requestId = ++testRequestId.current;
     setTest({ status: "testing", message: "", requestId, stale: false });
     try {
-      const r = await testServer(buildEntry(true));
+      const entry = buildEntry();
+      const snapshot = editorSnapshot(opened.secretsGeneration, envRows);
+      const changedIdentity =
+        editing &&
+        (snapshot.storedRows.some(([from, to]) => from !== to) ||
+          initial?.env.some(
+            (row) =>
+              (row.secret || row.source) &&
+              !snapshot.storedRows.some(([from]) => from === row.key),
+          ));
+      const r = changedIdentity
+        ? await testServer(entry, snapshot)
+        : await testServer(entry);
       if (r.ok) {
         finishTest(requestId, {
           status: "ok",
@@ -499,67 +610,67 @@ export function ServerDialog({
 
   async function handleSave() {
     if (errors.length > 0) return;
-    const entry = buildEntry(false);
-    const declared = envRows.filter((r) => r.key.trim());
-    const wasEditing = editing;
+    if (!editing) {
+      await handleAdd();
+      return;
+    }
+    const entry = buildEntry();
+    const started = session.current;
+    setFooterError("");
     setBusy(true);
     try {
-      let result = wasEditing ? await updateServer(entry) : await addServer(entry);
-      // Vault any values the user entered now. setSecret keys by server id. For a
-      // new server, add_server appends it, so it's the last entry - resolving by
-      // name would pick the wrong one if two servers share a name.
-      const id = wasEditing
-        ? currentEditId
-        : result.servers[result.servers.length - 1]?.id;
-      const failedKeys: string[] = [];
-      if (id) {
-        for (const r of declared) {
-          if (r.source || !r.value || r.secret === false) continue;
-          const key = r.key.trim();
-          try {
-            result = await setSecret(id, key, r.value);
-          } catch {
-            failedKeys.push(key);
-          }
-        }
-        for (const input of launch?.inputs ?? []) {
-          if (input.source || !input.secret || !launchValues[input.key]) continue;
-          try {
-            result = await setLaunchSecret(id, input.key, launchValues[input.key]);
-          } catch {
-            failedKeys.push(input.label);
-          }
-        }
-      }
+      const snapshot = editorSnapshot(opened.secretsGeneration, envRows);
+      if (opened.retryReferenceApproval) snapshot.retryReferenceApproval = true;
+      const result = await updateServer(entry, snapshot);
       onSaved(result);
-      if (failedKeys.length > 0) {
-        if (!wasEditing && id) setPartialEdit({ id, name: entry.name });
-        toast.warning(
-          t(
-            wasEditing
-              ? "Saved {value2}, but couldn't save: {value3}"
-              : "Added {value2}, but couldn't save: {value3}",
-            { value2: entry.name, value3: failedKeys.join(", ") },
-          ),
+      toast.success(translate("Saved {name}", { name: entry.name }));
+      onOpenChange(false);
+    } catch (e) {
+      if (savedWithApprovalError(e)) {
+        const saved = e.registry.servers.find((server) => server.id === entry.id);
+        onSaved(e.registry);
+        if (saved && shown.current && session.current === started) {
+          loadDraft(saved, e.registry.secretsGeneration, true);
+        }
+        showFailure(e.approvalError, started);
+      } else {
+        showFailure(
+          t("Couldn't save {value1}: {value2}", {
+            value1: entry.name,
+            value2: String(e),
+          }),
+          started,
         );
-        return;
       }
-      if (!wasEditing && id && declared.every((r) => r.value.trim()))
-        result = await setServerEnabled(
-          result.defaultAccessContextId ?? result.activeProfileId ?? "",
-          id,
-          true,
-        );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // A new server is saved in one step with its values and launch inputs, or not
+  // at all: on an error the dialog stays open with what was typed.
+  async function handleAdd() {
+    const entry = buildEntry();
+    const started = session.current;
+    setFooterError("");
+    setBusy(true);
+    try {
+      const { registry: result, declaredWithoutValue } = await addServerWithRows(entry);
       onSaved(result);
+      const added = translate("Added {name}", { name: entry.name });
       toast.success(
-        wasEditing
-          ? translate("Saved {name}", { name: entry.name })
-          : translate("Added {name}", { name: entry.name }),
+        declaredWithoutValue.length > 0
+          ? added +
+              t(". Add a value for {value0} in Credentials", {
+                value0: declaredWithoutValue.join(", "),
+              })
+          : added,
       );
       onOpenChange(false);
     } catch (e) {
-      toastError(
+      showFailure(
         t("Couldn't save {value1}: {value2}", { value1: entry.name, value2: String(e) }),
+        started,
       );
     } finally {
       setBusy(false);
@@ -576,7 +687,7 @@ export function ServerDialog({
           envKeys: s.env.map((e) => e.key),
           credentials: s.env.map((e) => ({
             key: e.key,
-            secret: e.secret ?? true,
+            secret: s.bearerEnv === e.key || (e.secret ?? true),
             present: !!e.value && !/^\$\{[^}]+\}$/.test(e.value),
             // Snippets have no launch metadata; Import::prepare requires every env key.
             required: true,
@@ -663,7 +774,11 @@ export function ServerDialog({
                     'Paste a config snippet from any client:\n\n• Claude Code: claude mcp add ... / claude mcp add-json ...\n• Cursor/Devin/Antigravity: {"mcpServers": ...}\n• VS Code: {"servers": ...}\n• Codex: [mcp_servers.name]\n• Zed: {"context_servers": ...}',
                   )}
                   value={pasteText}
-                  onChange={(e) => setPasteText(e.target.value)}
+                  onChange={(e) => {
+                    setPasteText(e.target.value);
+                    // A refused paste is stale once the snippet changes, as in GTK.
+                    setFooterError("");
+                  }}
                 />
                 <Button
                   variant="secondary"
@@ -952,18 +1067,44 @@ export function ServerDialog({
             />
           </div>
 
+          {/* Dual-era servers answer the legacy initialize, which would pin them
+              to the legacy era. This tries server/discover first (#1438). */}
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="srv-prefer-modern">
+                {t("Prefer modern MCP (2026-07-28)")}
+              </Label>
+              <p className="text-meta text-muted-foreground">
+                {t(
+                  "Probes the 2026-07-28 server/discover handshake before the legacy initialize, so a server that speaks both gets per-request metadata and tasks. Falls back to initialize if the server refuses discovery.",
+                )}
+              </p>
+            </div>
+            <Switch
+              id="srv-prefer-modern"
+              checked={form.preferModern}
+              onCheckedChange={(checked) => set("preferModern", checked)}
+            />
+          </div>
+
           <div className="flex flex-col gap-2">
-            <Label>{t("Environment variables")}</Label>
+            <Label>{isStdio ? t("Environment variables") : t("Bearer token")}</Label>
             <p className="-mt-1 text-meta text-muted-foreground">
-              <Trans
-                message={
-                  "API keys and other secrets the server needs (e.g.{value1}{value2}). Values are stored in your OS keychain, never in the config."
-                }
-                values={{
-                  value1: " ",
-                  value2: <code className="font-mono">{t("RESEND_API_KEY")}</code>,
-                }}
-              />
+              {isStdio ? (
+                <Trans
+                  message={
+                    "API keys and other secrets the server needs (e.g.{value1}{value2}). Values are stored in your OS keychain, never in the config."
+                  }
+                  values={{
+                    value1: " ",
+                    value2: <code className="font-mono">{t("RESEND_API_KEY")}</code>,
+                  }}
+                />
+              ) : (
+                t(
+                  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.",
+                )
+              )}
             </p>
             {missingPasted.length > 0 && (
               <p role="status" className="text-meta text-warning">
@@ -977,18 +1118,19 @@ export function ServerDialog({
               <div key={i} className="flex flex-wrap items-center gap-2">
                 <Input
                   placeholder={t("ENV_NAME")}
-                  className="font-mono"
-                  value={row.key}
+                  className={savedBearerSlot(row) ? undefined : "font-mono"}
+                  value={rowName(row)}
+                  readOnly={savedBearerSlot(row)}
                   onChange={(e) => setEnvRow(i, "key", e.target.value)}
                 />
                 {row.secret !== false && (
                   <select
                     aria-label={t("Key source for {value1}", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     className="rounded border bg-background p-1 text-xs"
                     value={row.source ? "reference" : "paste"}
-                    onChange={(e) =>
+                    onChange={(e) => {
                       setEnvRows((rows) =>
                         rows.map((r, j) =>
                           j === i
@@ -1002,8 +1144,9 @@ export function ServerDialog({
                               }
                             : r,
                         ),
-                      )
-                    }
+                      );
+                      clearTest();
+                    }}
                   >
                     <option value="paste">{t("Paste a key")}</option>
                     <option value="reference">{t("From a password manager")}</option>
@@ -1013,17 +1156,24 @@ export function ServerDialog({
                   <SecretReferenceField
                     serverId={currentEditId ?? ""}
                     value={row.source.ref}
-                    onChange={(ref) =>
+                    onChange={(ref) => {
                       setEnvRows((rows) =>
                         rows.map((r, j) => (j === i ? { ...r, source: { ref } } : r)),
-                      )
-                    }
+                      );
+                      clearTest();
+                    }}
                   />
                 ) : (
                   <Input
-                    type={row.secret === false ? "text" : "password"}
+                    type={
+                      row.secret === false && !bearerRow(row.key.trim())
+                        ? "text"
+                        : "password"
+                    }
                     placeholder={
-                      initial?.env.some((e) => e.key === row.key)
+                      row.secret !== false &&
+                      (row.storedAs ||
+                        (!editing && initial?.env.some((env) => env.key === row.key)))
                         ? t("•••• (saved)")
                         : t("value")
                     }
@@ -1035,10 +1185,10 @@ export function ServerDialog({
                   <input
                     type="checkbox"
                     aria-label={t("Keep {value1} in keychain", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     checked={row.secret !== false}
-                    onChange={(e) =>
+                    onChange={(e) => {
                       setEnvRows((rows) =>
                         rows.map((r, j) =>
                           j === i
@@ -1049,8 +1199,9 @@ export function ServerDialog({
                               }
                             : r,
                         ),
-                      )
-                    }
+                      );
+                      clearTest();
+                    }}
                   />
                   {t("Keychain")}
                 </label>
@@ -1069,13 +1220,14 @@ export function ServerDialog({
                       type="checkbox"
                       disabled={riskySyncEnv(row.key)}
                       checked={envRowSyncs(row, editing ? (initial?.env ?? []) : [])}
-                      onChange={(e) =>
+                      onChange={(e) => {
                         setEnvRows((rows) =>
                           rows.map((r, j) =>
                             j === i ? { ...r, portable: e.target.checked } : r,
                           ),
-                        )
-                      }
+                        );
+                        clearTest();
+                      }}
                     />{" "}
                     {t("Same on every machine")}
                   </label>
@@ -1089,6 +1241,11 @@ export function ServerDialog({
                 >
                   <X className="size-4" />
                 </Button>
+                {rowProblems[i] && (
+                  <p className="basis-full text-meta text-destructive" role="alert">
+                    {t(rowProblems[i])}
+                  </p>
+                )}
               </div>
             ))}
             <Button
@@ -1097,10 +1254,17 @@ export function ServerDialog({
               className="self-start"
               onClick={addEnvRow}
             >
-              <Trans
-                message={"{value1}Add variable"}
-                values={{ value1: <Plus className="size-4" /> }}
-              />
+              {isStdio ? (
+                <Trans
+                  message={"{value1}Add variable"}
+                  values={{ value1: <Plus className="size-4" /> }}
+                />
+              ) : (
+                <>
+                  <Plus className="size-4" />
+                  {t("Bearer token")}
+                </>
+              )}
             </Button>
           </div>
 
@@ -1143,6 +1307,17 @@ export function ServerDialog({
           )}
         </div>
         <DialogFooter className="sm:justify-between">
+          {(footerError || remoteEnvError) && (
+            // GTK's editor feedback (`.toolport-feedback.error`): the same danger
+            // callout, 3px bar, tint and radius.
+            <Callout
+              variant="danger"
+              role="alert"
+              className="w-full [overflow-wrap:anywhere]"
+            >
+              {remoteEnvError || footerError}
+            </Callout>
+          )}
           <Button
             variant="ghost"
             onClick={handleTest}

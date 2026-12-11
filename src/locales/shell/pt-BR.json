@@ -286,5 +286,11 @@
   "Context": "Contexto",
   "Tasks": "Tarefas",
   "Toolport+": "Toolport+",
-  "Self-management, installation checks and every toolportctl command.": "Autogerenciamento, verificações da instalação e todos os comandos do toolportctl."
+  "Self-management, installation checks and every toolportctl command.": "Autogerenciamento, verificações da instalação e todos os comandos do toolportctl.",
+  "Check servers again": "Verificar os servidores novamente",
+  "Connect a local command or a remote endpoint once; every client gets it.": "Conecte um comando local ou um endpoint remoto uma vez; todos os clientes o recebem.",
+  "Per-server breakdown": "Detalhamento por servidor",
+  "Delete {value1}?": "Excluir {value1}?",
+  "No client or project folder uses it. This can't be undone.": "Nenhum cliente ou pasta de projeto usa este conjunto. Não é possível desfazer.",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "Usado por {value1}. Eles não verão nenhum servidor até você escolher outro conjunto de acesso para eles. Não é possível desfazer."
 }

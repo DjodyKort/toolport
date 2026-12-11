@@ -45,11 +45,6 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-/// Matches `integrity`'s scan cap, so a huge result cannot turn one pass into a
-/// denial of service. Text past this point is left untouched, which is a fail-open
-/// path and is reported through [`Pseudonymized::complete`].
-const MAX_SCAN_BYTES: usize = 512 * 1024;
-
 /// Default ceiling on distinct values held per session. Once reached, new values
 /// pass through in the clear rather than being tokenized: silently dropping data
 /// would be worse, and silently claiming redaction would be worse still.
@@ -205,30 +200,65 @@ fn scan(text: &str) -> Vec<Detection> {
             }
         }
     }
-    found.sort_by(|a, b| {
-        (b.end - b.start)
-            .cmp(&(a.end - a.start))
-            .then(a.start.cmp(&b.start))
-            .then(a.category.cmp(&b.category))
-    });
-
-    // Kept intervals are disjoint and held sorted by start, so an overlap can only
-    // come from the neighbour on either side. Scanning all of `kept` per candidate
-    // instead would be quadratic, and this runs on every tool result: a document
-    // with thousands of matches would turn one pass into a stall.
-    let mut kept: Vec<Detection> = Vec::new();
-    for d in found {
-        let at = kept.partition_point(|k| k.start < d.start);
-        let overlaps_next = kept.get(at).is_some_and(|k| d.end > k.start);
-        let overlaps_prev = at
-            .checked_sub(1)
-            .and_then(|i| kept.get(i))
-            .is_some_and(|k| k.end > d.start);
-        if !overlaps_next && !overlaps_prev {
-            kept.insert(at, d);
-        }
+    sort_detections(&mut found, |d| d.start);
+    if found.windows(2).all(|pair| pair[0].end <= pair[1].start) {
+        return found;
     }
-    kept
+
+    // Stable ordering preserves earlier starts and detector order for ties.
+    let longest = found.iter().map(|d| d.end - d.start).max().unwrap_or(0);
+    sort_detections(&mut found, |d| longest - (d.end - d.start));
+
+    // Matches within a detector are disjoint. Across all detectors, inspecting
+    // each candidate's range touches each byte at most once per detector.
+    let mut occupied = vec![false; text.len()];
+    found.retain(|d| {
+        let span = &mut occupied[d.start..d.end];
+        if span.contains(&true) {
+            return false;
+        }
+        span.fill(true);
+        true
+    });
+    sort_detections(&mut found, |d| d.start);
+    found
+}
+
+/// Stable integer sort over offsets or lengths. At most one counting pass per
+/// byte of the key keeps overlap resolution linear even for dense matches.
+fn sort_detections(detections: &mut [Detection], key: impl Fn(&Detection) -> usize) {
+    if detections.len() < 2 {
+        return;
+    }
+    // For short lists a comparison sort costs less than allocating radix bins.
+    if detections.len() < 256 {
+        detections.sort_by_key(key);
+        return;
+    }
+    let mut max_key = detections.iter().map(&key).max().unwrap_or(0);
+    let mut scratch = detections.to_vec();
+    let mut shift = 0;
+    while max_key != 0 {
+        let digit = |d: &Detection| (key(d) >> shift) & 0xff;
+        let mut offsets = [0; 256];
+        for d in detections.iter() {
+            offsets[digit(d)] += 1;
+        }
+        let mut start = 0;
+        for offset in &mut offsets {
+            let count = *offset;
+            *offset = start;
+            start += count;
+        }
+        for d in detections.iter() {
+            let offset = &mut offsets[digit(d)];
+            scratch[*offset] = d.clone();
+            *offset += 1;
+        }
+        detections.clone_from_slice(&scratch);
+        shift += 8;
+        max_key >>= 8;
+    }
 }
 
 /// The bidirectional token map for one session.
@@ -283,9 +313,8 @@ pub struct Pseudonymized {
     /// How many values were replaced. Safe to log or surface in Activity; the
     /// values themselves are not.
     pub replaced: usize,
-    /// False when something was left in the clear -- the map was full, or the text
-    /// exceeded the scan cap. Callers must not describe a `false` result as
-    /// redacted.
+    /// False when something was left in the clear because the map was full.
+    /// Callers must not describe a `false` result as redacted.
     pub complete: bool,
 }
 
@@ -357,21 +386,16 @@ impl SessionMap {
     /// Replace detected values in `text` with stable tokens, crediting `origin` as
     /// a server that has seen them.
     pub fn pseudonymize(&mut self, origin: &str, text: &str) -> Pseudonymized {
-        // Bounded like content-defense's walk. Anything past the cap is copied
-        // through untouched, which is a fail-open path the caller is told about.
-        let scanned = truncate_on_char_boundary(text, MAX_SCAN_BYTES);
-        let truncated = scanned.len() < text.len();
-
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut replaced = 0usize;
         let mut passed_through = false;
 
-        for d in scan(scanned) {
-            let raw = &scanned[d.start..d.end];
+        for d in scan(text) {
+            let raw = &text[d.start..d.end];
             match self.token_for(origin, d.category, raw) {
                 Some(token) => {
-                    out.push_str(&scanned[cursor..d.start]);
+                    out.push_str(&text[cursor..d.start]);
                     out.push_str(&token);
                     cursor = d.end;
                     replaced += 1;
@@ -380,15 +404,12 @@ impl SessionMap {
                 None => passed_through = true,
             }
         }
-        out.push_str(&scanned[cursor..]);
-        if truncated {
-            out.push_str(&text[scanned.len()..]);
-        }
+        out.push_str(&text[cursor..]);
 
         Pseudonymized {
             text: out,
             replaced,
-            complete: !passed_through && !truncated,
+            complete: !passed_through,
         }
     }
 
@@ -549,6 +570,24 @@ pub fn rehydrate_args(map: &SessionMap, target: &str, args: &mut Value) -> BTree
 /// A visitor rather than a `Vec<&mut String>`: several `get_mut` calls against the
 /// same object cannot hand out overlapping mutable borrows.
 fn for_each_result_text(result: &mut Value, f: &mut impl FnMut(&mut String)) {
+    // One content block: its own `text`, and the text of a resource embedded in
+    // it (`{"type":"resource","resource":{"uri":..,"text":..}}`). An embedded
+    // resource is read by the model like any text block. Its `uri` and `blob`
+    // are left alone.
+    fn block_text(block: &mut Value, f: &mut impl FnMut(&mut String)) {
+        let Some(block) = block.as_object_mut() else {
+            return;
+        };
+        if let Some(Value::String(text)) = block.get_mut("text") {
+            f(text);
+        }
+        if let Some(Value::String(text)) = block
+            .get_mut("resource")
+            .and_then(|resource| resource.get_mut("text"))
+        {
+            f(text);
+        }
+    }
     let Some(obj) = result.as_object_mut() else {
         return;
     };
@@ -566,25 +605,15 @@ fn for_each_result_text(result: &mut Value, f: &mut impl FnMut(&mut String)) {
             continue;
         };
         for item in items.iter_mut() {
-            let Some(item) = item.as_object_mut() else {
-                continue;
-            };
-            // `messages[].content` may be either a bare string or a nested text
-            // object. Both are model-facing MCP prompt shapes.
-            if let Some(content) = item.get_mut("content") {
-                match content {
-                    Value::String(text) => f(text),
-                    Value::Object(nested) => {
-                        if let Some(Value::String(text)) = nested.get_mut("text") {
-                            f(text);
-                        }
-                    }
-                    _ => {}
+            // `messages[].content` may be a bare string, one content block or a
+            // list of blocks. All are model-facing MCP prompt shapes.
+            match item.get_mut("content") {
+                Some(Value::String(text)) => f(text),
+                Some(Value::Array(blocks)) => {
+                    blocks.iter_mut().for_each(|block| block_text(block, f));
                 }
-                continue;
-            }
-            if let Some(Value::String(text)) = item.get_mut("text") {
-                f(text);
+                Some(block) => block_text(block, f),
+                None => block_text(item, f),
             }
         }
     }
@@ -629,18 +658,6 @@ fn walk_strings(v: &mut Value, f: &mut impl FnMut(&mut String)) {
         }
         _ => {}
     }
-}
-
-/// Largest prefix of `s` that is at most `max` bytes and ends on a char boundary.
-fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 #[cfg(test)]
@@ -804,17 +821,46 @@ mod tests {
         assert!(m.overflowed(), "overflow is sticky");
     }
 
+    /// The old 512 KiB cap left anything past it in the clear. Every value in a
+    /// large text is now tokenized, and the pass reports complete.
     #[test]
-    fn text_past_the_scan_cap_is_preserved_and_reported_incomplete() {
+    fn values_past_the_old_scan_cap_are_tokenized() {
         let mut m = map();
-        let filler = "x".repeat(MAX_SCAN_BYTES);
-        let input = format!("{filler} ada@example.com");
+        let filler = "x ".repeat(600 * 1024);
+        let input = format!("{filler} ada@example.com {filler} bob@example.com");
         let out = m.pseudonymize(SRV, &input);
         assert!(
-            out.text.ends_with("ada@example.com"),
-            "text past the cap must be preserved verbatim"
+            !out.text.contains("ada@example.com"),
+            "middle value left in the clear"
         );
-        assert!(!out.complete, "a truncated scan is not complete");
+        assert!(
+            !out.text.contains("bob@example.com"),
+            "tail value left in the clear"
+        );
+        assert_eq!(out.replaced, 2);
+        assert!(out.complete);
+        assert_eq!(m.rehydrate(SRV, &out.text).text, input);
+    }
+
+    #[test]
+    fn dense_overlapping_matches_preserve_longest_match_and_order() {
+        let record = "GB82WEST12345698765432@example.com, 4111-1111-1111-1111, 202-555-0100; ";
+        let text = record.repeat(512);
+        let detected = scan(&text);
+        assert_eq!(detected.len(), 512 * 3);
+        for (index, matches) in detected.as_chunks::<3>().0.iter().enumerate() {
+            let start = index * record.len();
+            assert_eq!(matches[0].start, start);
+            assert_eq!(matches[0].category, Category::Email);
+            assert_eq!(
+                (&text[matches[1].start..matches[1].end], matches[1].category),
+                ("4111-1111-1111-1111", Category::Card)
+            );
+            assert_eq!(
+                (&text[matches[2].start..matches[2].end], matches[2].category),
+                ("202-555-0100", Category::Phone)
+            );
+        }
     }
 
     /// The token delimiters are multi-byte, and so is plenty of real tool output.
@@ -878,6 +924,51 @@ mod tests {
         assert_eq!(args["to"], "ada@example.com");
         assert_eq!(args["cc"][0], "grace@example.com");
         assert_eq!(args["body"]["text"], "hi ada@example.com");
+    }
+
+    #[test]
+    fn pseudonymizes_embedded_resources_and_list_form_prompt_content() {
+        let mut m = map();
+        let mut result = serde_json::json!({
+            "content": [
+                { "type": "resource", "resource": {
+                    "uri": "crm://contacts/ada@example.com",
+                    "mimeType": "text/plain",
+                    "text": "owner ada@example.com"
+                } },
+                { "type": "resource", "resource": { "uri": "crm://logo", "blob": "YWJj" } }
+            ],
+            "messages": [
+                { "role": "user", "content": { "type": "resource", "resource": {
+                    "uri": "crm://note", "text": "backup grace@example.com"
+                } } },
+                { "role": "user", "content": [
+                    { "type": "text", "text": "cc alan@example.com" },
+                    { "type": "resource", "resource": {
+                        "uri": "crm://other", "text": "bcc edsger@example.com"
+                    } }
+                ] }
+            ]
+        });
+        let out = pseudonymize_result(&mut m, SRV, &mut result);
+        assert_eq!(out.replaced, 4);
+        assert!(out.complete);
+        assert_eq!(result["content"][0]["resource"]["text"], "owner ⟦EMAIL_1⟧");
+        assert_eq!(
+            result["messages"][0]["content"]["resource"]["text"],
+            "backup ⟦EMAIL_2⟧"
+        );
+        assert_eq!(result["messages"][1]["content"][0]["text"], "cc ⟦EMAIL_3⟧");
+        assert_eq!(
+            result["messages"][1]["content"][1]["resource"]["text"],
+            "bcc ⟦EMAIL_4⟧"
+        );
+        // A resource's address and bytes are plumbing: a later read depends on them.
+        assert_eq!(
+            result["content"][0]["resource"]["uri"],
+            "crm://contacts/ada@example.com"
+        );
+        assert_eq!(result["content"][1]["resource"]["blob"], "YWJj");
     }
 
     /// Ids and cursors are plumbing: a rewrite there breaks the NEXT call, so they

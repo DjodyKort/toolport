@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
-import { PendingApprovals } from "./PendingApprovals";
+import { APPROVALS_POLL_MS, PendingApprovals } from "./PendingApprovals";
 import type { PendingApproval } from "@/lib/types";
+import { toastError } from "@/lib/toast";
 
 const listPendingApprovals = vi.fn();
 const decideApproval = vi.fn();
@@ -14,6 +15,9 @@ vi.mock("@/lib/api", () => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
+
+let windowVisible = true;
+vi.mock("@/lib/windowVisible", () => ({ useWindowVisible: () => windowVisible }));
 
 vi.mock("@/lib/openUrl", () => ({ openExternal: vi.fn() }));
 vi.mock("@/lib/toast", () => ({ toastError: vi.fn() }));
@@ -46,6 +50,7 @@ const release = approval({
 });
 
 beforeEach(() => {
+  windowVisible = true;
   listPendingApprovals.mockResolvedValue([]);
 });
 
@@ -149,7 +154,7 @@ describe("PendingApprovals refresh ordering", () => {
         fireEvent.click(screen.getByRole("button", { name: /^Deny$/ }));
       });
       await act(async () => {
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(APPROVALS_POLL_MS);
       });
       expect(listPendingApprovals).toHaveBeenCalledTimes(3);
       await act(async () => settleDecision([]));
@@ -190,7 +195,7 @@ describe("PendingApprovals refresh ordering", () => {
   });
 
   it("discards a stale list that lands after a newer one", async () => {
-    // The mount refresh is still in flight when the 2s poll starts a newer one, so the
+    // The mount refresh is still in flight when the backstop poll starts a newer one, so the
     // older response can land last. Writing it would resurrect a row the newer list had
     // already dropped (or hide one that just arrived).
     vi.useFakeTimers();
@@ -204,7 +209,7 @@ describe("PendingApprovals refresh ordering", () => {
       render(<PendingApprovals />);
       await act(async () => {});
       await act(async () => {
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(APPROVALS_POLL_MS);
       });
 
       settleFresh([approval({ id: "fresh", tool: "mailer__send" })]);
@@ -218,6 +223,92 @@ describe("PendingApprovals refresh ordering", () => {
       await act(async () => {});
       expect(screen.queryByText("mailer__wipe")).not.toBeInTheDocument();
       expect(screen.getByText("mailer__send")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("PendingApprovals decisions", () => {
+  it("recovers when the decision cannot be recorded", async () => {
+    listPendingApprovals.mockResolvedValue([approval()]);
+    decideApproval.mockRejectedValue("no pending approval with that id");
+    render(<PendingApprovals />);
+    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Approve$/ }));
+    });
+
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toastError).mock.calls[0][0]).toContain(
+      "no pending approval with that id",
+    );
+    // The row is usable again, and the queue was read again to see what is true now.
+    expect(screen.getByRole("button", { name: /^Approve$/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^Deny$/ })).toBeEnabled();
+    expect(listPendingApprovals).toHaveBeenCalledTimes(2);
+  });
+
+  it("denies the oldest undecided request on Escape", async () => {
+    listPendingApprovals.mockResolvedValue([
+      approval(),
+      approval({ id: "req-2", tool: "mailer__wipe" }),
+    ]);
+    decideApproval.mockResolvedValue(null);
+    render(<PendingApprovals />);
+    await act(async () => {});
+    const dialog = screen.getByRole("alertdialog");
+
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: "Enter" });
+    });
+    expect(decideApproval).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: "Escape" });
+    });
+    expect(decideApproval).toHaveBeenCalledTimes(1);
+    expect(decideApproval).toHaveBeenCalledWith("req-1", false, "once");
+
+    // The first is now in flight, so the next Escape moves on to the second.
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: "Escape" });
+    });
+    expect(decideApproval).toHaveBeenLastCalledWith("req-2", false, "once");
+  });
+
+  it("turns off the controls of a request whose deadline has passed", async () => {
+    // The broker denies at the deadline and refuses a later decision, but the row
+    // stays until the next poll. Its buttons must not offer a choice that fails.
+    vi.useFakeTimers();
+    try {
+      listPendingApprovals.mockResolvedValue([
+        approval({ deadlineMs: Date.now() + 3000 }),
+        approval({ id: "req-2", tool: "mailer__wipe" }),
+      ]);
+      decideApproval.mockResolvedValue(null);
+      render(<PendingApprovals />);
+      await act(async () => {});
+      const buttons = (name: RegExp) => screen.getAllByRole("button", { name });
+      expect(buttons(/^Approve$/)[0]).toBeEnabled();
+      expect(buttons(/^Deny$/)[0]).toBeEnabled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(buttons(/^Approve$/)[0]).toBeDisabled();
+      expect(buttons(/^Deny$/)[0]).toBeDisabled();
+      for (const radio of screen.getAllByRole("radio").slice(0, 3)) {
+        expect(radio).toBeDisabled();
+      }
+      // The request that still has time is unaffected, and Escape skips the expired one.
+      expect(buttons(/^Approve$/)[1]).toBeEnabled();
+      expect(buttons(/^Deny$/)[1]).toBeEnabled();
+      await act(async () => {
+        fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+      });
+      expect(decideApproval).toHaveBeenCalledTimes(1);
+      expect(decideApproval).toHaveBeenCalledWith("req-2", false, "once");
     } finally {
       vi.useRealTimers();
     }
@@ -291,4 +382,30 @@ it("omits a redundant report and limits long reports with a full tooltip", async
   const report = screen.getByText(/Reports itself as:/);
   expect(report).toHaveAttribute("title", label);
   expect(report.textContent).toBe(`Reports itself as: ${"界".repeat(59)}…`);
+});
+
+it("does not poll while the window is hidden and reads the queue when it is shown", async () => {
+  vi.useFakeTimers();
+  try {
+    windowVisible = false;
+    const view = render(<PendingApprovals />);
+    await act(async () => {});
+    await act(async () => {
+      vi.advanceTimersByTime(APPROVALS_POLL_MS * 5);
+    });
+    expect(listPendingApprovals).not.toHaveBeenCalled();
+
+    listPendingApprovals.mockResolvedValue([approval()]);
+    windowVisible = true;
+    view.rerender(<PendingApprovals />);
+    await act(async () => {});
+    expect(listPendingApprovals).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(APPROVALS_POLL_MS);
+    });
+    expect(listPendingApprovals).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

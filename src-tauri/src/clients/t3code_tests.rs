@@ -143,6 +143,7 @@ fn reads_only_allow_listed_fields_and_maps_each_provider() {
     assert_eq!(
         ids,
         vec![
+            "antigravity",
             "claudeAgent",
             "claude_both",
             "claude_env",
@@ -219,6 +220,16 @@ fn reads_only_allow_listed_fields_and_maps_each_provider() {
         by_id(&instances, "codex_env").config_path,
         Some(home.join(".codex-env/config.toml"))
     );
+    // Antigravity's private profile is named by the SHA-256 of the instance id, as T3
+    // Code names it, and is off unless enabled.
+    let antigravity = by_id(&instances, "antigravity");
+    assert!(!antigravity.enabled);
+    assert_eq!(
+        antigravity.config_path,
+        Some(home.join(
+            ".t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/config/mcp_config.json"
+        ))
+    );
     // Kiro is off unless enabled, like T3 Code's default for its driver.
     let kiro = by_id(&instances, "kiro");
     assert!(!kiro.enabled);
@@ -259,14 +270,6 @@ fn instances_toolport_cannot_connect_are_listed_with_why() {
                 "Odd agent",
                 false,
                 T3CodeGap::Unsupported
-            ),
-            // T3 Code gives Antigravity a private GEMINI_HOME.
-            (
-                "antigravity",
-                "Antigravity",
-                "Antigravity",
-                false,
-                T3CodeGap::PrivateHome
             ),
             // A config that is not an object says nothing about the home.
             (
@@ -409,6 +412,7 @@ fn a_key_in_the_settings_never_reaches_any_output() {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         })
         .collect();
     // The default Claude Code and Codex rows: a home behind a hidden variable is never
@@ -435,7 +439,6 @@ fn a_key_in_the_settings_never_reaches_any_output() {
     // Every way an instance can be listed without being connected is in this output.
     for gap in [
         T3CodeGap::Unsupported,
-        T3CodeGap::PrivateHome,
         T3CodeGap::Malformed,
         T3CodeGap::HiddenHome,
         T3CodeGap::RelativeHome,
@@ -917,9 +920,9 @@ fn a_saved_t3_home_whose_folder_is_gone_reads_as_not_installed() {
 /// R2-5: an instance whose home Toolport will not use is listed on the card with why,
 /// never dropped: a home outside home or with `..` (classified by its text only), a folder
 /// that does not exist yet, and a folder or config file that is a link. An OpenCode, Grok
-/// or Pi home no row covers, existing or not, is listed to add by hand; one that is an
-/// existing row's config (here the client's default, spelled as T3 Code or as Toolport
-/// does) is not. Only the display name and provider are shown, never the path text from
+/// or Pi home that exists is a row like a Claude Code one; one that is an existing row's
+/// config (here the client's default, spelled as T3 Code or as Toolport does) is not
+/// listed. Only the display name and provider are shown, never the path text from
 /// the settings.
 #[test]
 fn every_home_toolport_will_not_use_is_listed_with_why() {
@@ -1004,16 +1007,9 @@ fn every_home_toolport_will_not_use_is_listed_with_why() {
             "Grok",
             "Missing",
             true,
-            "unlistedHome".to_string(),
+            "missingHome".to_string(),
         ),
         ("net", "Codex", "Codex", true, "outsideHome".to_string()),
-        (
-            "oc_plain",
-            "OpenCode",
-            "Plain OC",
-            true,
-            "unlistedOpenCodeHome".to_string(),
-        ),
         (
             "off_missing",
             "Claude",
@@ -1048,14 +1044,17 @@ fn every_home_toolport_will_not_use_is_listed_with_why() {
     }
     expected.sort();
     assert_eq!(summary, expected);
-    // The usable home is a row, as before, and the others still are not.
+    // The usable homes are rows, and the others still are not.
     let real = std::fs::canonicalize(&home).unwrap();
     assert_eq!(
         automatic(&[])
             .into_iter()
             .map(|row| row.config_path)
             .collect::<Vec<_>>(),
-        vec![real.join("ok/.claude.json")]
+        vec![
+            real.join("ok/.claude.json"),
+            real.join(".oc-xdg/opencode/opencode.json")
+        ]
     );
     // No path text from the settings reaches the card.
     let shown = format!("{others:?}{}", serde_json::to_string(&others).unwrap());
@@ -1180,43 +1179,6 @@ fn a_home_matches_by_the_platforms_case_rule() {
 
 /// Only Claude Code and Codex homes become rows. An OpenCode, Grok or Pi home T3 Code
 /// names, even a plain existing folder inside home, gets none.
-#[test]
-fn only_claude_code_and_codex_homes_become_rows() {
-    let _lock = crate::registry::data_dir_test_lock();
-    let root = std::env::temp_dir().join(format!(
-        "toolport-t3-kinds-{}-{}",
-        std::process::id(),
-        epoch_millis()
-    ));
-    let home = root.join("home");
-    std::fs::create_dir_all(home.join(".t3/userdata")).unwrap();
-    for folder in ["oc/opencode", "grok", "pi", "cc"] {
-        std::fs::create_dir_all(home.join(".t3/x").join(folder)).unwrap();
-    }
-    std::fs::write(
-        home.join(".t3/userdata/settings.json"),
-        r#"{"providerInstances": {
-            "oc": {"driver": "opencode", "environment": [{"name": "XDG_CONFIG_HOME", "value": "~/.t3/x/oc"}]},
-            "grok": {"driver": "grok", "environment": [{"name": "GROK_HOME", "value": "~/.t3/x/grok"}]},
-            "pi": {"driver": "pi", "environment": [{"name": "PI_CODING_AGENT_DIR", "value": "~/.t3/x/pi"}]},
-            "cc": {"driver": "claudeAgent", "config": {"homePath": "~/.t3/x/cc"}}}}"#,
-    )
-    .unwrap();
-    let _data = crate::registry::DataDirOverride::set(root.join("data"));
-    let _home = TestHome::set(&home);
-    // The three are read as instances, so the test is not passing by accident.
-    let found = instances();
-    for id in ["oc", "grok", "pi"] {
-        assert!(by_id(&found, id).config_path.is_some(), "{id}");
-    }
-    let types: Vec<String> = automatic(&[])
-        .into_iter()
-        .map(|row| row.client_type)
-        .collect();
-    assert_eq!(types, vec!["claude-code".to_string()]);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// The home text is checked as written, before `Path` drops `.` segments (S2).
 #[test]
 fn home_text_is_checked_segment_by_segment() {
@@ -1968,11 +1930,12 @@ fn an_opencode_home_with_only_jsonc_labels_its_row() {
             .collect::<Vec<_>>(),
         ["OC"]
     );
-    // A home whose only file is `opencode.jsonc`, added as a location under that name, is
-    // the location's row and not a home to add.
-    assert!(other_instances()
-        .iter()
-        .any(|other| other.instance_id == "oc2"));
+    // A home whose only file is `opencode.jsonc` is a row of its own, until it is added
+    // as a location under that name: then it is the location's row, not a second one.
+    let oc2 = std::fs::canonicalize(home.join(".oc2/opencode"))
+        .unwrap()
+        .join("opencode.json");
+    assert!(automatic(&[]).iter().any(|row| row.config_path == oc2));
     locations::remember(&locations::ClientLocation {
         id: "opencode@oc2".into(),
         manual: true,
@@ -1988,6 +1951,12 @@ fn an_opencode_home_with_only_jsonc_labels_its_row() {
         "{:?}",
         other_instances()
     );
+    let saved = locations::saved().unwrap();
+    assert!(
+        automatic(&saved).iter().all(|row| row.config_path != oc2),
+        "{:?}",
+        automatic(&saved)
+    );
     #[cfg(unix)]
     {
         let elsewhere = root.join("elsewhere.jsonc");
@@ -2001,9 +1970,9 @@ fn an_opencode_home_with_only_jsonc_labels_its_row() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The card compares a Grok, OpenCode or Pi home with the path that client's own row
-/// uses, which honors Toolport's `GROK_HOME`, `XDG_CONFIG_HOME` and
-/// `PI_CODING_AGENT_DIR`. A T3 Code instance naming that same folder has a row.
+/// A Grok, OpenCode or Pi home is compared with the path that client's own row uses,
+/// which honors Toolport's `GROK_HOME`, `XDG_CONFIG_HOME` and `PI_CODING_AGENT_DIR`. A
+/// T3 Code instance naming that same folder uses that row and gets no second one.
 #[test]
 fn a_home_that_is_the_clients_own_row_is_not_listed() {
     let _lock = crate::registry::data_dir_test_lock();
@@ -2031,11 +2000,13 @@ fn a_home_that_is_the_clients_own_row_is_not_listed() {
     .unwrap();
     let _data = crate::registry::DataDirOverride::set(root.join("data"));
     let _home = TestHome::set(&home);
-    // Without Toolport's variables each home is one to add by hand.
-    assert_eq!(other_instances().len(), 3, "{:?}", other_instances());
+    // Without Toolport's variables each home is a row of its own.
+    assert_eq!(other_instances(), Vec::new());
+    assert_eq!(automatic(&[]).len(), 3, "{:?}", automatic(&[]));
     let _grok = EnvRestore::set("GROK_HOME", &home.join(".grok-mine"));
     let _xdg = EnvRestore::set("XDG_CONFIG_HOME", &home.join(".xdg-mine"));
     let _pi = EnvRestore::set("PI_CODING_AGENT_DIR", &home.join(".pi-mine"));
+    assert!(automatic(&[]).is_empty(), "{:?}", automatic(&[]));
     assert_eq!(other_instances(), Vec::new());
     let _ = std::fs::remove_dir_all(&root);
 }

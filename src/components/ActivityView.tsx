@@ -5,13 +5,14 @@ import {
   eventSeverity,
   securityKey,
   selectSecurityEvents,
+  toolChangeAsksReview,
 } from "@/lib/securityReview";
 import { ToolChanges } from "./ToolChanges";
 import { activityClientSegments, clientIdentityTooltip } from "@/lib/clientIdentity";
 import { hostedClientName } from "@/lib/hostAttribution";
 import { HostThreadChip } from "@/components/HostThreadChip";
 import { useWindowVisible } from "@/lib/windowVisible";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -26,6 +27,8 @@ import {
   Share2,
   ShieldAlert,
   ShieldCheck,
+  Ban,
+  Check,
   ShieldX,
   Clock,
   Undo2,
@@ -65,8 +68,10 @@ import {
   getSavingsSummary,
   getSearchTraces,
   getSecurityEvents,
+  getActivitySafety,
   getToolIdentities,
   openGatewayLog,
+  type ActivitySafety,
   type SecurityEvent,
 } from "@/lib/api";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -89,6 +94,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 /** A badge describing one security event by kind. */
 function eventBadge(e: SecurityEvent): { label: string; cls: string } {
@@ -130,6 +141,23 @@ function eventBadge(e: SecurityEvent): { label: string; cls: string } {
     return { label: tr("changed"), cls: "bg-muted text-muted-foreground" };
   }
   return { label: tr("new tool"), cls: "bg-owned/15 text-owned" };
+}
+
+/** How long the first panel read waits for a revision baseline before starting. */
+const FIRST_BASELINE_WAIT_MS = 250;
+
+/**
+ * Whether a refresh returned the same security events, so an unchanged list keeps its
+ * identity and the derived views do not recompute. Length and the newest and oldest
+ * entries settle most real changes without serializing up to 2,000 events.
+ */
+function sameSecurityEvents(a: SecurityEvent[], b: SecurityEvent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  const last = a.length - 1;
+  if (a[0].ts !== b[0].ts || a[last].ts !== b[last].ts) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 const SECURITY_DISMISSED_KEY = "toolport.security.dismissed";
@@ -205,17 +233,42 @@ function addDismissed(prev: Set<string>, keys: string[]): Set<string> {
 function SecurityResting() {
   const { t: tr } = useI18n();
   return (
-    <div className="mb-4 flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-4 py-2.5 text-meta text-muted-foreground">
-      <ShieldCheck className="size-4 shrink-0 text-owned" />
-      <span>
-        <span className="block font-semibold text-foreground">
-          {tr("Protection active.")}
-        </span>{" "}
-        {tr(
-          "Toolport is watching tool definitions and results. Nothing needs your attention right now.",
-        )}
-      </span>
-    </div>
+    <StatusCard
+      variant="success"
+      icon={<Check />}
+      title={tr("Protection active.")}
+      detail={tr(
+        "Toolport is watching tool definitions and results. Nothing needs your attention right now.",
+      )}
+      className="mb-4"
+    />
+  );
+}
+
+/** Safety Off with nothing blocked or held: say the state, never claim protection.
+ * Spec §4: Off is `ban`. */
+function SafetyOffNotice() {
+  const { t: tr } = useI18n();
+  return (
+    <StatusCard
+      icon={<Ban />}
+      title={tr("Safety is Off.")}
+      detail={tr("Toolport records tool changes but does not block them.")}
+      className="mb-4"
+    />
+  );
+}
+
+/** A collapsed list of tool-change records, the same bordered panel GTK draws. */
+function ToolChangeRecords({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <details className="group mb-4 rounded-xl border border-border bg-card px-4 py-3">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+        {label}
+      </summary>
+      <div className="mt-3">{children}</div>
+    </details>
   );
 }
 
@@ -512,10 +565,16 @@ function SavingsBanner({ savings }: { savings: SavingsSummary }) {
       toastError(tr("Couldn't copy to clipboard"));
     }
   };
+  // Green only for a real saving; a net cost reads neutral, as in GTK.
+  const cost = hasCatalog && negative;
   return (
-    <div className="mb-6 toolport-alert border-success bg-success/8 p-4">
+    <div
+      className={`mb-6 toolport-alert p-4 ${cost ? "border-border bg-muted/20" : "border-success bg-success/8"}`}
+    >
       <div className="flex items-center gap-2">
-        <Sparkles className="size-4 text-success" />
+        <Sparkles
+          className={`size-4 ${cost ? "text-muted-foreground" : "text-success"}`}
+        />
         <span className="text-sm font-medium text-muted-foreground">
           {hasCatalog
             ? tr("Net tool description savings")
@@ -525,7 +584,10 @@ function SavingsBanner({ savings }: { savings: SavingsSummary }) {
         </span>
       </div>
       <div className="mt-2 flex flex-wrap items-end gap-x-6 gap-y-1">
-        <span className="text-3xl font-semibold tabular-nums text-success" title={method}>
+        <span
+          className={`text-3xl font-semibold tabular-nums ${cost ? "text-foreground" : "text-success"}`}
+          title={method}
+        >
           {hasCatalog
             ? fmtTokens(savings.tokensSaved)
             : discovered
@@ -642,7 +704,7 @@ function errCell(errors: number, errorRate: number) {
 
 /** One server row that expands to reveal its per-tool breakdown. */
 function ServerRow({ s }: { s: ServerStat }) {
-  const { t: tr } = useI18n();
+  const { t: tr, locale } = useI18n();
   const [open, setOpen] = useState(false);
   const tools = s.tools ?? [];
   const expandable = tools.length > 0;
@@ -665,11 +727,14 @@ function ServerRow({ s }: { s: ServerStat }) {
                 setOpen((o) => !o);
               }}
               aria-expanded={open}
-              className="flex min-w-0 items-center gap-1.5 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              title={s.server}
+              // Bounded so a long name truncates instead of pushing the numbers
+              // out of a narrow window; the title keeps it whole.
+              className="flex max-w-[25vw] min-w-0 items-center gap-1.5 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             >
               <ChevronRight
                 aria-hidden="true"
-                className={`size-3.5 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`}
+                className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`}
               />
               <span className="truncate">{s.server}</span>
               <span className="sr-only">
@@ -679,13 +744,18 @@ function ServerRow({ s }: { s: ServerStat }) {
               </span>
             </button>
           ) : (
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="inline-block size-3.5" />
+            <span
+              title={s.server}
+              className="flex max-w-[25vw] min-w-0 items-center gap-1.5"
+            >
+              <span className="inline-block size-3.5 shrink-0" />
               <span className="truncate">{s.server}</span>
             </span>
           )}
         </td>
-        <td className="px-3 py-2 text-right tabular-nums">{s.calls}</td>
+        <td className="px-3 py-2 text-right tabular-nums">
+          {s.calls.toLocaleString(locale)}
+        </td>
         <td
           className={`px-3 py-2 text-right tabular-nums ${
             s.errors > 0 ? "text-destructive" : "text-muted-foreground"
@@ -710,7 +780,7 @@ function ServerRow({ s }: { s: ServerStat }) {
               {t.tool}
             </td>
             <td className="px-3 py-1.5 text-right text-xs tabular-nums text-muted-foreground">
-              {t.calls}
+              {t.calls.toLocaleString(locale)}
             </td>
             <td
               className={`px-3 py-1.5 text-right text-xs tabular-nums ${
@@ -1010,10 +1080,9 @@ export function TelemetryNotice({
 
 function StatsPanel({ stats }: { stats: AuditStats }) {
   const { t: tr, locale } = useI18n();
-  // The three summary cards are the glanceable health check and stay visible; the full
-  // per-server table (can be 20+ rows) collapses by default so it stops being a wall
-  // below the security lane. It's one tap when you actually want the breakdown.
-  const [tableOpen, setTableOpen] = useState(false);
+  // The per-server table is part of the page's main content, so it starts open (as in
+  // GTK); one tap folds it away.
+  const [tableOpen, setTableOpen] = useState(true);
   if (stats.total === 0) return null;
   const errPct = fmtPercent(stats.errorRate, { floorNonZero: stats.errors > 0 });
   // Surface how many servers have errors on the collapsed toggle: the aggregate error % can
@@ -1035,7 +1104,7 @@ function StatsPanel({ stats }: { stats: AuditStats }) {
           <div
             className={`text-2xl font-semibold tabular-nums ${stats.errors > 0 ? "text-destructive" : ""}`}
           >
-            {stats.errors}
+            {stats.errors.toLocaleString(locale)}
           </div>
           <div className="text-meta text-muted-foreground">
             {tr("errors ({value1})", { value1: errPct })}
@@ -1043,7 +1112,7 @@ function StatsPanel({ stats }: { stats: AuditStats }) {
         </div>
         <div className="rounded-lg border p-3">
           <div className="text-2xl font-semibold tabular-nums">
-            {stats.servers.length}
+            {stats.servers.length.toLocaleString(locale)}
           </div>
           <div className="text-meta text-muted-foreground">{tr("servers used")}</div>
         </div>
@@ -1888,13 +1957,23 @@ export function ActivityView({
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [security, setSecurity] = useState<SecurityEvent[]>([]);
   const [securityLoadStatus, setSecurityLoadStatus] = useState<LoadStatus>("loading");
+  // Unknown keeps reviews on and claims neither Safety Off nor active protection.
+  const [safety, setSafety] = useState<ActivitySafety>({
+    toolChangeReviews: true,
+    blocksNothing: false,
+    reviewsConfirmed: false,
+  });
+  const reviewsEnabled = safety.toolChangeReviews;
   const [dismissed, setDismissed] = useState<Set<string>>(loadDismissed);
-  const [logOpen, setLogOpen] = useState(false);
+  // The call list is the page's main content: open by default, as in GTK.
+  const [logOpen, setLogOpen] = useState(true);
   // Distinguish a load FAILURE (gateway unreachable / audit log unreadable) from a
   // genuinely empty log: both leave `entries` empty, but only one is an error. Without
   // this, a first-run backend failure renders the friendly "No tool calls yet" state
   // and hides that anything is wrong.
   const [auditLoadStatus, setAuditLoadStatus] = useState<LoadStatus>("loading");
+  // The real cause of a failed audit read, shown as the error's cause line.
+  const [auditError, setAuditError] = useState<string | null>(null);
   // Local reload trigger: bumped after a "Clear retained activity" so the panels
   // refetch (they'd otherwise keep showing the just-deleted rows until the parent's
   // refreshKey next changes).
@@ -1937,10 +2016,14 @@ export function ActivityView({
   const [liveTick, setLiveTick] = useState(0);
   const [revisionUnavailable, setRevisionUnavailable] = useState(false);
   const revisionChecking = useRef(false);
+  // The last revision seen, kept across hide and show: coming back to an unchanged
+  // store must only cost this check, never a full reread of every panel.
+  const lastRevision = useRef<string | undefined>(undefined);
+  // Set once the first panel read may start without a revision baseline (see below).
+  const [baselineWaitOver, setBaselineWaitOver] = useState(false);
   useEffect(() => {
     if (!windowVisible) return;
     let alive = true;
-    let previous: string | undefined;
     async function checkRevision() {
       if (revisionChecking.current) return;
       revisionChecking.current = true;
@@ -1948,10 +2031,11 @@ export function ActivityView({
         const revision = await getActivityRevision();
         if (!alive) return;
         setRevisionUnavailable(false);
-        // Initial panel reads can precede a delayed digest. Reconcile once after
-        // the first successful baseline, then leave genuinely idle rows alone.
-        if (previous !== revision) setLiveTick((t) => t + 1);
-        previous = revision;
+        // The first baseline always ticks once: it either starts the first read or
+        // reconciles one that started before a delayed digest. After that only a
+        // real change rereads, including across hide and show.
+        if (lastRevision.current !== revision) setLiveTick((t) => t + 1);
+        lastRevision.current = revision;
       } catch {
         // Let panel readers surface an unreadable store rather than masking it
         // with a successful old revision.
@@ -1971,6 +2055,15 @@ export function ActivityView({
       void releaseActivityRevision().catch(() => {});
     };
   }, [windowVisible]);
+  // Normally the first read waits for the first baseline, so changes after the
+  // baseline are always caught and the page is read once. A slow first digest must
+  // not hold the page empty, so after a short wait the read starts anyway and the
+  // baseline then reconciles it.
+  useEffect(() => {
+    if (!windowVisible || baselineWaitOver || liveTick > 0) return;
+    const id = setTimeout(() => setBaselineWaitOver(true), FIRST_BASELINE_WAIT_MS);
+    return () => clearTimeout(id);
+  }, [windowVisible, baselineWaitOver, liveTick]);
   const [liveHealth, setLiveHealth] = useState<Pick<
     AuditStats,
     "telemetry" | "gatewayNotes"
@@ -2018,26 +2111,50 @@ export function ActivityView({
   // only increase, so the sum always changes when either does (no collisions).
   const liveKey = refreshKey + liveTick;
 
+  // What the panels last started reading, so a show with nothing new reads nothing.
+  const fetchedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!windowVisible) return;
+    if (!windowVisible || (liveTick === 0 && !baselineWaitOver)) return;
+    const key = `${liveKey}:${reloadTick}`;
+    if (fetchedKey.current === key) return;
+    fetchedKey.current = key;
     let alive = true;
+    let pending = 4;
+    let anyFailed = false;
+    const markFailed = () => {
+      anyFailed = true;
+      if (fetchedKey.current === key) fetchedKey.current = null;
+    };
+    const settled = () => {
+      pending -= 1;
+    };
     const generation = auditGeneration.current;
     getAuditLog(200)
       .then((e) => {
         if (!alive || generation !== auditGeneration.current) return;
         setEntries(e);
         setAuditLoadStatus("ready");
+        setAuditError(null);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!alive || generation !== auditGeneration.current) return;
+        markFailed();
+        // Tauri rejects with the command's message; an Error carries it in `message`.
+        setAuditError(error instanceof Error ? error.message : String(error));
         // Never replace a last-known audit trail with a false empty state.
         setAuditLoadStatus((status) =>
           status === "ready" || status === "stale" ? "stale" : "error",
         );
-      });
+      })
+      .finally(settled);
     getAuditStats()
       .then((s) => alive && setStats(s))
-      .catch(() => alive && setStats(null));
+      .catch(() => {
+        if (!alive) return;
+        markFailed();
+        setStats(null);
+      })
+      .finally(settled);
     getSavingsSummary()
       .then((s) => {
         if (!alive) return;
@@ -2046,45 +2163,60 @@ export function ActivityView({
       })
       .catch(() => {
         if (!alive) return;
+        markFailed();
         setSavingsLoadStatus((status) =>
           status === "ready" || status === "stale" ? "stale" : "error",
         );
-      });
-    getSecurityEvents(2000)
-      .then((s) => {
-        if (!alive) return;
-        setSecurity((previous) =>
-          JSON.stringify(previous) === JSON.stringify(s) ? previous : s,
-        );
-        setSecurityLoadStatus("ready");
       })
-      .catch(() => {
+      .finally(settled);
+    // Safety and security events land in one render: the Off card hides when a
+    // tool is held, so it must never pair fresh events with an older Safety
+    // answer. Rust decides from the registry on disk; any failure keeps reviews on.
+    void Promise.allSettled([getActivitySafety(), getSecurityEvents(2000)])
+      .then(([safetyResult, eventsResult]) => {
         if (!alive) return;
-        // A failed refresh must preserve prior findings and must never produce the
-        // reassuring verified-empty state.
-        setSecurityLoadStatus((status) =>
-          status === "ready" || status === "stale" ? "stale" : "error",
-        );
-      });
+        const answer = safetyResult.status === "fulfilled" ? safetyResult.value : null;
+        setSafety({
+          toolChangeReviews: answer?.toolChangeReviews !== false,
+          blocksNothing:
+            answer?.toolChangeReviews === false && answer.blocksNothing === true,
+          reviewsConfirmed:
+            answer?.toolChangeReviews === true && answer.reviewsConfirmed === true,
+        });
+        if (eventsResult.status === "fulfilled") {
+          const s = eventsResult.value;
+          setSecurity((previous) => (sameSecurityEvents(previous, s) ? previous : s));
+          setSecurityLoadStatus("ready");
+        } else {
+          markFailed();
+          // A failed refresh must preserve prior findings and must never produce
+          // the reassuring verified-empty state.
+          setSecurityLoadStatus((status) =>
+            status === "ready" || status === "stale" ? "stale" : "error",
+          );
+        }
+      })
+      .finally(settled);
     return () => {
       alive = false;
+      // Hidden before every answer landed or any read failed: read again on the next show.
+      if ((pending > 0 || anyFailed) && fetchedKey.current === key) {
+        fetchedKey.current = null;
+      }
     };
-  }, [liveKey, reloadTick, windowVisible]);
+  }, [liveKey, reloadTick, windowVisible, liveTick, baselineWaitOver]);
 
-  // Export the full retained audit log. The save dialog offers CSV and JSON; the
-  // chosen extension picks the format. CSV is formula-injection-safe in the backend.
-  async function exportLog() {
+  // Export the full retained audit log in the format picked from the Export menu;
+  // the save dialog offers that format only. CSV is formula-injection-safe in the
+  // backend.
+  async function exportLog(format: "csv" | "json") {
     try {
       const path = await save({
         title: tr("Export activity log"),
-        defaultPath: "toolport-activity.csv",
-        filters: [
-          { name: "CSV", extensions: ["csv"] },
-          { name: "JSON", extensions: ["json"] },
-        ],
+        defaultPath: `toolport-activity.${format}`,
+        filters: [{ name: format.toUpperCase(), extensions: [format] }],
       });
       if (!path) return;
-      const format = path.toLowerCase().endsWith(".json") ? "json" : "csv";
       await exportAuditToPath(path, format);
       toast.success(tr("Exported activity log"));
     } catch (e) {
@@ -2111,13 +2243,33 @@ export function ActivityView({
     e.type !== "tool_poison_flag" &&
     e.type !== "result_injection" &&
     e.type !== "result_injection_blocked";
+  // With nothing able to block, verified-unblocked tool changes are plain history.
   const toolChanges = useMemo(
-    () => liveSecurity.filter((e) => e.type === "tool_drift" && !e.historical),
-    [liveSecurity],
+    () =>
+      liveSecurity.filter(
+        (e) =>
+          e.type === "tool_drift" &&
+          !e.historical &&
+          toolChangeAsksReview(e, reviewsEnabled),
+      ),
+    [liveSecurity, reviewsEnabled],
   );
   const olderToolChanges = useMemo(
-    () => liveSecurity.filter((e) => e.type === "tool_drift" && e.historical),
-    [liveSecurity],
+    () =>
+      liveSecurity.filter(
+        (e) =>
+          e.type === "tool_drift" &&
+          e.historical &&
+          toolChangeAsksReview(e, reviewsEnabled),
+      ),
+    [liveSecurity, reviewsEnabled],
+  );
+  const recordedToolChanges = useMemo(
+    () =>
+      liveSecurity.filter(
+        (e) => e.type === "tool_drift" && !toolChangeAsksReview(e, reviewsEnabled),
+      ),
+    [liveSecurity, reviewsEnabled],
   );
   const highSecurity = liveSecurity.filter(
     (e) => e.type !== "tool_drift" && eventSeverity(e) === "high" && !isNewTool(e),
@@ -2146,6 +2298,16 @@ export function ActivityView({
       {securityLoadStatus !== "ready" ? (
         <SecurityLoadNotice status={securityLoadStatus} onRetry={retryLoads} />
       ) : null}
+      {/* Safety Off says what state you are in first, and only while nothing on this
+          screen or in the stores is blocked or held. Notices block nothing at Off,
+          so they follow the card. */}
+      {!reviewsEnabled &&
+      safety.blocksNothing &&
+      securityLoadStatus === "ready" &&
+      toolChanges.length === 0 &&
+      olderToolChanges.length === 0 ? (
+        <SafetyOffNotice />
+      ) : null}
       {toolChanges.length > 0 ? (
         <ToolChanges
           events={toolChanges}
@@ -2155,22 +2317,36 @@ export function ActivityView({
         />
       ) : null}
       {olderToolChanges.length > 0 ? (
-        <details className="mb-4 rounded-lg border border-border p-4">
-          <summary className="cursor-pointer text-sm">
-            {olderToolChanges.length}{" "}
-            {tr("older tool-change records. Open history to review them.")}
-          </summary>
+        <ToolChangeRecords
+          label={`${olderToolChanges.length} ${tr("older tool-change records. Open history to review them.")}`}
+        >
           <ToolChanges
             events={olderToolChanges}
             registry={registry}
             onAccept={dismissAllSecurity}
             onReview={onReviewQuarantine}
           />
-        </details>
+        </ToolChangeRecords>
+      ) : null}
+      {recordedToolChanges.length > 0 ? (
+        <ToolChangeRecords
+          label={tr("{value0} tool-change records", {
+            value0: recordedToolChanges.length,
+          })}
+        >
+          <ToolChanges
+            events={recordedToolChanges}
+            registry={registry}
+            onAccept={dismissAllSecurity}
+            history
+          />
+        </ToolChangeRecords>
       ) : null}
       {highSecurity.length > 0 ? (
         <SecurityNotices events={highSecurity} onDismiss={dismissSecurity} />
-      ) : securityLoadStatus === "ready" && toolChanges.length === 0 ? (
+      ) : safety.reviewsConfirmed &&
+        securityLoadStatus === "ready" &&
+        toolChanges.length === 0 ? (
         <SecurityResting />
       ) : null}
       {infoSecurity.length > 0 ? (
@@ -2197,21 +2373,65 @@ export function ActivityView({
         (savings.previousReportedTokensSaved ?? 0) !== 0) ? (
         <SavingsBanner savings={savings} />
       ) : null}
+      {/* Both count reloadTick, so Clear empties them too (both keys only grow). */}
       <DiscoveryTraces
-        refreshKey={liveKey}
+        refreshKey={liveKey + reloadTick}
         searches={
           (entries ?? []).filter((e) => e.kind === "internal" && e.tool === "search")
             .length
         }
       />
       <ToolIdentities refreshKey={liveKey} />
-      {registry?.liveInspect ? <LiveInspector refreshKey={liveKey} /> : null}
+      {registry?.liveInspect ? <LiveInspector refreshKey={liveKey + reloadTick} /> : null}
     </>
   );
 
   const servers = useMemo(
     () => [...new Set((entries ?? []).map((e) => e.server))].sort(),
     [entries],
+  );
+
+  // Export and Clear stay in the page header on every Activity state, as in GTK.
+  const headerActions = (
+    <PageHeaderActions>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="outline"
+            title={tr("Export the full activity log to a file (CSV or JSON)")}
+          >
+            <Download className="size-4" aria-hidden="true" />
+            {tr("Export")}
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem onSelect={() => void exportLog("json")}>
+            {tr("Export JSON")}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void exportLog("csv")}>
+            {tr("Export CSV")}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <ConfirmDialog
+        trigger={
+          <Button
+            variant="destructive"
+            title={tr("Delete all retained activity kept on this device")}
+          >
+            <Trash2 className="size-4" aria-hidden="true" />
+            {tr("Clear")}
+          </Button>
+        }
+        title={tr("Clear retained activity?")}
+        description={tr(
+          "Permanently deletes everything Toolport keeps on this device: the audit log, discovery search traces, live-inspection captures, and the savings tally (including its running total). Nothing is sent anywhere; each log starts fresh on the next event. This can't be undone.",
+        )}
+        confirmLabel={tr("Clear activity")}
+        destructive
+        onConfirm={clearActivity}
+      />
+    </PageHeaderActions>
   );
 
   const visible = (entries ?? []).filter(
@@ -2223,6 +2443,7 @@ export function ActivityView({
   if (entries === null && auditLoadStatus === "loading") {
     return (
       <div>
+        {headerActions}
         {banner}
         <SkeletonRows label={tr("Loading activity…")} />
       </div>
@@ -2232,12 +2453,11 @@ export function ActivityView({
   if (entries === null && auditLoadStatus === "error") {
     return (
       <div>
+        {headerActions}
         {banner}
         <ErrorCallout
           title={tr("Couldn't load activity")}
-          cause={tr(
-            "Toolport couldn't reach the gateway or read the audit log. This is not an empty log, if the gateway isn't running, start it and refresh.",
-          )}
+          cause={auditError ?? undefined}
           onRetry={retryLoads}
           retryAriaLabel={tr("Retry activity log")}
           onViewLog={() =>
@@ -2253,6 +2473,7 @@ export function ActivityView({
   if (entries === null) {
     return (
       <div>
+        {headerActions}
         {banner}
         <ErrorCallout
           title={tr("Activity status is unavailable. Retry the activity log.")}
@@ -2267,6 +2488,7 @@ export function ActivityView({
     // One card: the stale notice already says the refresh failed and offers Retry.
     return (
       <div>
+        {headerActions}
         {banner}
         <StatusCard
           role="alert"
@@ -2294,6 +2516,7 @@ export function ActivityView({
   if (entries.length === 0) {
     return (
       <div>
+        {headerActions}
         {banner}
         <EmptyState
           icon={<ScrollText />}
@@ -2313,6 +2536,7 @@ export function ActivityView({
 
   return (
     <div>
+      {headerActions}
       {banner}
       {auditLoadStatus === "stale" && <AuditStaleNotice onRetry={retryLoads} />}
       {stats && <StatsPanel stats={stats} />}
@@ -2331,38 +2555,12 @@ export function ActivityView({
             {tr("latest {count}", { count: entries.length })}
           </span>
         </button>
-        <PageHeaderActions>
-          <Button
-            variant="outline"
-            onClick={() => void exportLog()}
-            title={tr("Export the full activity log to a file (CSV or JSON)")}
-          >
-            <Download className="size-4" aria-hidden="true" />
-            {tr("Export")}
-          </Button>
-          <ConfirmDialog
-            trigger={
-              <Button
-                variant="destructive"
-                title={tr("Delete all retained activity kept on this device")}
-              >
-                <Trash2 className="size-4" aria-hidden="true" />
-                {tr("Clear")}
-              </Button>
-            }
-            title={tr("Clear retained activity?")}
-            description={tr(
-              "Permanently deletes everything Toolport keeps on this device: the audit log, discovery search traces, live-inspection captures, and the savings tally (including its running total). Nothing is sent anywhere; each log starts fresh on the next event. This can't be undone.",
-            )}
-            confirmLabel={tr("Clear activity")}
-            destructive
-            onConfirm={clearActivity}
-          />
-        </PageHeaderActions>
       </div>
 
       <p className="mb-2 text-meta text-muted-foreground">
-        {stats
+        {/* The total only when the log holds more calls than the list has entries,
+            so the two numbers never contradict (as in GTK). */}
+        {stats && stats.total > entries.length
           ? tr(
               stats.total === 1
                 ? "{count} call recorded on this computer. "
