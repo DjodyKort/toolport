@@ -9,29 +9,6 @@
     "byDay": [
       {
         "byModel": {
-          "claude-sonnet-4": 0.5
-        },
-        "cost": {
-          "badge": "Measured",
-          "estimatedUsd": 0.0,
-          "usd": 0.5
-        },
-        "key": "2026-12-01",
-        "requests": 0,
-        "sessions": 1,
-        "share": 0.803,
-        "tokens": {
-          "badge": "Measured",
-          "cacheCreation": 500,
-          "cacheRead": 8000,
-          "fromTranscript": 0,
-          "input": 1000,
-          "output": 200,
-          "total": 9700
-        }
-      },
-      {
-        "byModel": {
           "claude-sonnet-4": 0.122775
         },
         "cost": {
@@ -42,7 +19,7 @@
         "key": "2027-01-15",
         "requests": 1,
         "sessions": 2,
-        "share": 0.197,
+        "share": 1.0,
         "tokens": {
           "badge": "Measured",
           "cacheCreation": 600,
@@ -59,20 +36,20 @@
         "cost": {
           "badge": "Estimate",
           "estimatedUsd": 0.002775,
-          "usd": 0.622775
+          "usd": 0.122775
         },
         "key": "claude-sonnet-4",
         "requests": 1,
-        "sessions": 3,
+        "sessions": 2,
         "share": 1.0,
         "tokens": {
           "badge": "Measured",
-          "cacheCreation": 1100,
-          "cacheRead": 18000,
+          "cacheCreation": 600,
+          "cacheRead": 10000,
           "fromTranscript": 2460,
-          "input": 2300,
-          "output": 460,
-          "total": 21860
+          "input": 1300,
+          "output": 260,
+          "total": 12160
         }
       }
     ],
@@ -81,20 +58,20 @@
         "cost": {
           "badge": "Measured",
           "estimatedUsd": 0.0,
-          "usd": 0.62
+          "usd": 0.12
         },
         "key": "/work/alpha",
         "requests": 0,
-        "sessions": 2,
-        "share": 0.996,
+        "sessions": 1,
+        "share": 0.977,
         "tokens": {
           "badge": "Measured",
-          "cacheCreation": 1000,
-          "cacheRead": 16000,
+          "cacheCreation": 500,
+          "cacheRead": 8000,
           "fromTranscript": 0,
-          "input": 2000,
-          "output": 400,
-          "total": 19400
+          "input": 1000,
+          "output": 200,
+          "total": 9700
         }
       },
       {
@@ -106,7 +83,7 @@
         "key": "/work/beta",
         "requests": 1,
         "sessions": 1,
-        "share": 0.004,
+        "share": 0.023,
         "tokens": {
           "badge": "Measured",
           "cacheCreation": 100,
@@ -123,26 +100,26 @@
         "cost": {
           "badge": "Estimate",
           "estimatedUsd": 0.002775,
-          "usd": 0.622775
+          "usd": 0.122775
         },
         "key": "Interactive",
         "requests": 1,
-        "sessions": 3,
+        "sessions": 2,
         "share": 1.0,
         "tokens": {
           "badge": "Measured",
-          "cacheCreation": 1100,
-          "cacheRead": 18000,
+          "cacheCreation": 600,
+          "cacheRead": 10000,
           "fromTranscript": 2460,
-          "input": 2300,
-          "output": 460,
-          "total": 21860
+          "input": 1300,
+          "output": 260,
+          "total": 12160
         }
       }
     ],
     "cacheShare": {
       "badge": "Measured",
-      "value": 0.841
+      "value": 0.84
     },
     "mcpPart": {
       "compression": {
@@ -172,8 +149,8 @@
     "model": "claude-sonnet-4",
     "notes": ["Spend is never added to upstream's saved-tokens number"],
     "previous": {
-      "costDelta": null,
-      "tokensDelta": null
+      "costDelta": -0.754,
+      "tokensDelta": 0.254
     },
     "prices": {
       "cacheReadFactor": 0.1,
@@ -209,32 +186,6 @@
         "cost": {
           "badge": "Measured",
           "estimatedUsd": 0.0,
-          "usd": 0.5
-        },
-        "key": "s-old",
-        "lengthMs": 0,
-        "model": "claude-sonnet-4",
-        "modelCount": 1,
-        "requests": 0,
-        "sessions": 1,
-        "share": 0.803,
-        "source": "otel",
-        "start": "<TIME>",
-        "task": "Interactive",
-        "tokens": {
-          "badge": "Measured",
-          "cacheCreation": 500,
-          "cacheRead": 8000,
-          "fromTranscript": 0,
-          "input": 1000,
-          "output": 200,
-          "total": 9700
-        }
-      },
-      {
-        "cost": {
-          "badge": "Measured",
-          "estimatedUsd": 0.0,
           "usd": 0.12
         },
         "key": "s-a",
@@ -243,7 +194,7 @@
         "modelCount": 1,
         "requests": 0,
         "sessions": 1,
-        "share": 0.193,
+        "share": 0.977,
         "source": "otel",
         "start": "<TIME>",
         "task": "Interactive",
@@ -269,7 +220,7 @@
         "modelCount": 1,
         "requests": 1,
         "sessions": 1,
-        "share": 0.004,
+        "share": 0.023,
         "source": "transcript",
         "start": "<TIME>",
         "task": "Interactive",
@@ -286,7 +237,7 @@
     ],
     "since": "<masked>",
     "sources": {
-      "estimatedShare": 0.004,
+      "estimatedShare": 0.023,
       "otelSessions": 4,
       "transcriptSessions": 1
     },
@@ -337,57 +288,57 @@
         "cost": {
           "badge": "Estimate",
           "estimatedUsd": 0.002775,
-          "usd": 0.622775
+          "usd": 0.122775
         },
-        "costDelta": null,
+        "costDelta": -0.754,
         "days": 30,
         "estimatedDays": 1,
-        "previousUsd": 0.0,
-        "tokens": 21860
+        "previousUsd": 0.5,
+        "tokens": 12160
       },
       "7d": {
         "cost": {
           "badge": "Estimate",
           "estimatedUsd": 0.002775,
-          "usd": 0.622775
+          "usd": 0.122775
         },
         "costDelta": null,
         "days": 7,
         "estimatedDays": 1,
         "previousUsd": 0.0,
-        "tokens": 21860
+        "tokens": 12160
       },
       "today": {
         "cost": {
           "badge": "Estimate",
           "estimatedUsd": 0.002775,
-          "usd": 0.622775
+          "usd": 0.122775
         },
         "costDelta": null,
         "days": 1,
         "estimatedDays": 1,
         "previousUsd": 0.0,
-        "tokens": 21860
+        "tokens": 12160
       }
     },
     "totals": {
       "cost": {
         "badge": "Estimate",
         "estimatedUsd": 0.002775,
-        "usd": 0.622775
+        "usd": 0.122775
       },
       "key": "total",
       "requests": 1,
-      "sessions": 3,
+      "sessions": 2,
       "share": 1.0,
       "tokens": {
         "badge": "Measured",
-        "cacheCreation": 1100,
-        "cacheRead": 18000,
+        "cacheCreation": 600,
+        "cacheRead": 10000,
         "fromTranscript": 2460,
-        "input": 2300,
-        "output": 460,
-        "total": 21860
+        "input": 1300,
+        "output": 260,
+        "total": 12160
       }
     }
   },

@@ -4728,7 +4728,13 @@ fn run_case(case: &Case) {
     if let Some(prepare) = case.prepare {
         prepare(&world);
     }
-    let mut client = Client::spawn(&world, &[FAKE_SECRET, SECRET_KEY, SET_SENTINEL]);
+    // The spend data sits at fixed instants, so the server reads the same fixed clock.
+    let clock: &[(&str, &str)] = if case.tool.starts_with("spend_") {
+        &[("TOOLPORT_PLUS_NOW", common::spend_world::NOW_SECONDS)]
+    } else {
+        &[]
+    };
+    let mut client = Client::spawn_with(&world, &[FAKE_SECRET, SECRET_KEY, SET_SENTINEL], clock);
     client.handshake();
     for call in case.calls {
         if let Some(prepare) = call.hook {

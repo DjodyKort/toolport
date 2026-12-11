@@ -25,6 +25,11 @@ pub struct Client {
 impl Client {
     /// `forbidden` strings must appear in no line the server writes.
     pub fn spawn(world: &World, forbidden: &[&str]) -> Self {
+        Self::spawn_with(world, forbidden, &[])
+    }
+
+    /// `spawn` with extra environment on top of the world's, such as a fixed clock.
+    pub fn spawn_with(world: &World, forbidden: &[&str], extra: &[(&str, &str)]) -> Self {
         let stderr = world.base.with_extension("selfmcp-stderr");
         let mut command = Command::new(env!("CARGO_BIN_EXE_toolport-selfmcp"));
         command
@@ -36,6 +41,9 @@ impl Client {
                 std::fs::File::create(&stderr).expect("create the stderr capture"),
             ));
         for (key, value) in world.env() {
+            command.env(key, value);
+        }
+        for (key, value) in extra {
             command.env(key, value);
         }
         let mut child = command.spawn().expect("spawn toolport-selfmcp");
