@@ -421,3 +421,60 @@ fn claude_allowed_tools_are_quoted_only_when_yaml_would_misread_them() {
         );
     }
 }
+
+#[test]
+fn hooks_install_applies_a_changed_matcher_to_the_hook_it_installed() {
+    let t = Tmp::new("hooks-matcher");
+    let first = skill(&t.0, "h", HOOKED, "B");
+    let dst = t.0.join(".claude/skills/h/scripts");
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(dst.join("b.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(t.0.join(".claude/settings.json"), FOREIGN_SETTINGS).unwrap();
+    let ct = claude_code::ClaudeCode;
+    let store = MemoryHost::default();
+    ct.install_hooks(&first, &t.0, &store).unwrap();
+    let changed = skill(
+        &t.0,
+        "h",
+        &HOOKED.replace("matcher: auto", "matcher: manual"),
+        "B",
+    );
+    ct.install_hooks(&changed, &t.0, &store).unwrap();
+    let entries = settings(&t.0)["hooks"]["PreCompact"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(
+        entries[0]["matcher"], "*",
+        "the hook that is not ours keeps its matcher"
+    );
+    assert_eq!(entries[1]["matcher"], "manual");
+}
+
+#[test]
+fn hooks_install_moves_its_hook_out_of_an_entry_it_shares_when_the_matcher_changes() {
+    let t = Tmp::new("hooks-shared");
+    let s = skill(&t.0, "h", HOOKED, "B");
+    let ct = claude_code::ClaudeCode;
+    let store = MemoryHost::default();
+    let ids = ct.install_hooks(&s, &t.0, &store).unwrap();
+    let ours = ids.iter().find(|id| id.ends_with("b.sh")).unwrap();
+    let shared = format!(
+        "{{\"hooks\": {{\"PreCompact\": [{{\"matcher\": \"*\", \"hooks\": [{{\"type\": \"command\", \"command\": \"/u/keep.sh\"}}, {{\"type\": \"command\", \"command\": {ours:?}}}]}}]}}}}"
+    );
+    fs::write(t.0.join(".claude/settings.json"), shared).unwrap();
+    ct.install_hooks(&s, &t.0, &store).unwrap();
+    let entries = settings(&t.0)["hooks"]["PreCompact"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        entries[0]["hooks"].as_array().unwrap().len(),
+        1,
+        "{entries:?}"
+    );
+    assert_eq!(entries[0]["hooks"][0]["command"], "/u/keep.sh");
+    assert_eq!(entries[1]["matcher"], "auto");
+    assert_eq!(entries[1]["hooks"][0]["command"], ours.as_str());
+}

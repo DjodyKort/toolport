@@ -195,11 +195,26 @@ impl Transpiler for ClaudeCode {
             let Some(entries) = entry_slot(events, event, json!([])).as_array_mut() else {
                 return Err(format!("settings.json: hooks.{event} is not a list"));
             };
-            if !entries.iter().any(|e| entry_has_command(e, &cmd)) {
-                entries.push(json!({
-                    "matcher": hook.matcher,
-                    "hooks": [{"type": hook.hook_type, "command": cmd}],
-                }));
+            let ours = json!({
+                "matcher": hook.matcher,
+                "hooks": [{"type": hook.hook_type, "command": cmd}],
+            });
+            match entries.iter().position(|e| entry_has_command(e, &cmd)) {
+                None => entries.push(ours),
+                Some(at) if entries[at]["matcher"] == ours["matcher"] => {}
+                // The skill changed the matcher: an entry that holds only this hook takes the new
+                // one; from an entry shared with other hooks, this hook moves to an entry of its own.
+                Some(at) => {
+                    let shared = entries[at]["hooks"].as_array().is_some_and(|h| h.len() > 1);
+                    if shared {
+                        if let Some(hooks) = entries[at]["hooks"].as_array_mut() {
+                            hooks.retain(|h| h["command"].as_str() != Some(cmd.as_str()));
+                        }
+                        entries.push(ours);
+                    } else {
+                        entries[at]["matcher"] = ours["matcher"].clone();
+                    }
+                }
             }
             ensure_executable(&target);
             installed.push(cmd);
