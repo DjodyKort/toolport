@@ -21,6 +21,8 @@ pub mod zipio;
 #[cfg(test)]
 mod export_safety_tests;
 #[cfg(test)]
+mod repos_tests;
+#[cfg(test)]
 mod restore_safety_tests;
 #[cfg(test)]
 mod restore_tests;

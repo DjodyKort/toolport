@@ -24,6 +24,7 @@ pub struct Remote {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchAhead {
     pub branch: String,
+    /// Commits of the branch that no remote-tracking ref of any remote contains.
     pub ahead: u64,
 }
 
@@ -60,8 +61,12 @@ pub struct Repo {
     pub dirty: u64,
     pub untracked: u64,
     pub stashes: u64,
-    /// Branches with commits that are not on their upstream.
+    /// Branches with an upstream that hold commits no remote has.
     pub unpushed: Vec<BranchAhead>,
+    /// The commits of those branches that no remote has, each counted once however many
+    /// branches contain it.
+    #[serde(default)]
+    pub unpushed_total: u64,
     /// Branches without an upstream whose commits are on no remote branch.
     pub never_pushed: Vec<String>,
     pub no_remote: bool,
@@ -86,9 +91,9 @@ impl Repo {
             .map(|r| r.url.as_str())
     }
 
-    /// The commit count nobody else has: ahead of the upstream on every branch.
+    /// The commit count nobody else has: on a branch with an upstream and on no remote.
     pub fn unpushed_commits(&self) -> u64 {
-        self.unpushed.iter().map(|b| b.ahead).sum()
+        self.unpushed_total
     }
 }
 
@@ -201,16 +206,32 @@ fn read_remotes(dir: &Path) -> Vec<Remote> {
         .collect()
 }
 
-fn read_branches(dir: &Path, has_remote: bool) -> (Vec<BranchAhead>, Vec<String>) {
+/// Commits reachable from `tips` that no remote-tracking ref of any remote contains.
+fn on_no_remote(dir: &Path, tips: &[&str]) -> u64 {
+    if tips.is_empty() {
+        return 0;
+    }
+    let mut args = vec!["rev-list", "--count"];
+    args.extend(tips);
+    args.extend(["--not", "--remotes"]);
+    run(dir, &args)
+        .ok()
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Branches with an upstream and commits on no remote, the commits of them all counted once,
+/// and the branches without an upstream whose commits are on no remote.
+fn read_branches(dir: &Path, has_remote: bool) -> (Vec<BranchAhead>, u64, Vec<String>) {
     let Ok(text) = run(
         dir,
         &[
             "for-each-ref",
-            "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track,nobracket)",
+            "--format=%(refname:short)%09%(upstream:short)",
             "refs/heads",
         ],
     ) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), 0, Vec::new());
     };
     let mut unpushed = Vec::new();
     let mut never = Vec::new();
@@ -220,30 +241,24 @@ fn read_branches(dir: &Path, has_remote: bool) -> (Vec<BranchAhead>, Vec<String>
             continue;
         };
         let upstream = parts.next().unwrap_or("");
-        let track = parts.next().unwrap_or("");
-        if upstream.is_empty() {
-            if has_remote
-                && run(dir, &["rev-list", "--count", branch, "--not", "--remotes"])
-                    .ok()
-                    .and_then(|n| n.trim().parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
-            {
-                never.push(branch.to_string());
-            }
+        let ahead = on_no_remote(dir, &[branch]);
+        if ahead == 0 {
             continue;
         }
-        let ahead = track
-            .split(',')
-            .find_map(|part| part.trim().strip_prefix("ahead ")?.parse::<u64>().ok())
-            .unwrap_or(0);
-        if ahead > 0 {
+        if upstream.is_empty() {
+            if has_remote {
+                never.push(branch.to_string());
+            }
+        } else {
             unpushed.push(BranchAhead {
                 branch: branch.to_string(),
                 ahead,
             });
         }
     }
-    (unpushed, never)
+    let tips: Vec<&str> = unpushed.iter().map(|b| b.branch.as_str()).collect();
+    let total = on_no_remote(dir, &tips);
+    (unpushed, total, never)
 }
 
 fn read_worktrees(dir: &Path, home: &Path) -> Vec<Worktree> {
@@ -408,7 +423,7 @@ pub fn read(dir: &Path, home: &Path, with_ignored_names: bool) -> Repo {
         }
     }
     repo.stashes = run(dir, &["stash", "list"]).map_or(0, |t| lines(&t).count() as u64);
-    (repo.unpushed, repo.never_pushed) = read_branches(dir, !repo.no_remote);
+    (repo.unpushed, repo.unpushed_total, repo.never_pushed) = read_branches(dir, !repo.no_remote);
     repo.worktrees = read_worktrees(dir, home);
     repo.submodules = read_submodules(dir);
     if with_ignored_names {

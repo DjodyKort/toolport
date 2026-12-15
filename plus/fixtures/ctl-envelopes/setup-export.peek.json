@@ -39,6 +39,7 @@
                   "stashes": 0,
                   "submodules": [],
                   "unpushed": [],
+                  "unpushedTotal": 0,
                   "untracked": 0,
                   "upstream": "origin/main",
                   "worktrees": []
@@ -58,6 +59,7 @@
                   "stashes": 0,
                   "submodules": [],
                   "unpushed": [],
+                  "unpushedTotal": 0,
                   "untracked": 0,
                   "upstream": null,
                   "worktrees": []
@@ -87,6 +89,7 @@
                       "branch": "main"
                     }
                   ],
+                  "unpushedTotal": 1,
                   "untracked": 2,
                   "upstream": "origin/main",
                   "worktrees": []
