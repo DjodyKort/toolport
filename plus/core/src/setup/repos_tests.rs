@@ -137,3 +137,77 @@ fn test05_a_branch_without_an_upstream_stays_in_never_pushed_and_out_of_the_comm
     assert_eq!(read.never_pushed, ["wip"]);
     assert_eq!(read.unpushed_commits(), 0);
 }
+
+fn server_at(name: &str, cwd: &Path) -> toolport_plus_api::ServerRecord {
+    let mut record = toolport_plus_api::ServerRecord {
+        id: format!("srv-{name}"),
+        name: name.into(),
+        enabled: true,
+        ..Default::default()
+    };
+    record.extra.insert("transport".into(), "stdio".into());
+    record.extra.insert("command".into(), "node".into());
+    record
+        .extra
+        .insert("cwd".into(), cwd.to_string_lossy().as_ref().into());
+    record
+}
+
+fn lone_repo(world: &World, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    world.git(dir, &["init", "-q", "-b", "main"]);
+    commit(world, dir, "a.txt");
+}
+
+fn default_repo_names(world: &World) -> Vec<String> {
+    let roots = super::search_roots(&world.ctx(), &[]);
+    repos::find(&roots)
+        .iter()
+        .map(|dir| repos::read(dir, &world.home, false).name)
+        .collect()
+}
+
+#[test]
+fn test06_the_default_roots_include_the_checkouts_local_servers_run_from() {
+    let world = World::new();
+    tracked(&world, "web");
+    let server = world.home.join(".claude/servers/alpha-mcp");
+    lone_repo(&world, &server);
+    world
+        .host
+        .registry
+        .servers
+        .borrow_mut()
+        .push(server_at("alpha", &server));
+    let names = default_repo_names(&world);
+    assert!(names.contains(&"web".to_string()), "{names:?}");
+    assert!(names.contains(&"alpha-mcp".to_string()), "{names:?}");
+}
+
+#[test]
+fn test07_the_default_roots_include_the_skills_library_clone() {
+    let world = World::new();
+    tracked(&world, "web");
+    let library = world.data.join("skills_repo");
+    lone_repo(&world, &library);
+    world.put(
+        &world.data.join("skills_sync.json"),
+        &format!("{{\"local_path\": {:?}}}", library.to_str().unwrap()),
+    );
+    let names = default_repo_names(&world);
+    assert!(names.contains(&"skills_repo".to_string()), "{names:?}");
+}
+
+#[test]
+fn test08_a_server_checkout_below_a_root_that_is_searched_anyway_is_listed_once() {
+    let world = World::new();
+    let repo = tracked(&world, "web");
+    world
+        .host
+        .registry
+        .servers
+        .borrow_mut()
+        .push(server_at("web", &repo));
+    let names = default_repo_names(&world);
+    assert_eq!(names.iter().filter(|n| *n == "web").count(), 1, "{names:?}");
+}

@@ -240,7 +240,8 @@ impl<'a> Ctx<'a> {
 }
 
 /// The folders searched for repositories: the ones named, else those of `sources root ls`, else
-/// the usual places for checkouts that exist.
+/// the usual places for checkouts that exist, plus the checkouts of the local servers and the
+/// skills library wherever they are.
 pub fn search_roots(ctx: &Ctx<'_>, named: &[PathBuf]) -> Vec<PathBuf> {
     if !named.is_empty() {
         return named.to_vec();
@@ -269,6 +270,28 @@ pub fn search_roots(ctx: &Ctx<'_>, named: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
+    let checkouts = server_checkouts(ctx)
+        .into_iter()
+        .chain(crate::library::remote::locate().ok());
+    let canonical = |path: &PathBuf| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    let mut searched: Vec<PathBuf> = repos::find(&roots).iter().map(canonical).collect();
+    for checkout in checkouts {
+        let real = canonical(&checkout);
+        if !searched.contains(&real) {
+            searched.push(real);
+            roots.push(checkout);
+        }
+    }
     roots.dedup();
     roots
+}
+
+/// The git checkouts the registry's local servers run from: what a reset loses when they sit
+/// outside the usual folders.
+fn server_checkouts(ctx: &Ctx<'_>) -> Vec<PathBuf> {
+    crate::servers::repo::repos(ctx.host)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|repo| repo.state.root)
+        .collect()
 }
