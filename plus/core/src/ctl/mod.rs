@@ -1320,7 +1320,8 @@ pub fn run_with(
         Err(message) => return emit_usage(want_json, "", &message, out, err),
     };
     if parsed.help || (parsed.positional.is_empty() && !parsed.version) {
-        let _ = write!(out, "{}", usage());
+        let text = commands_json::help_for(&parsed.positional).unwrap_or_else(usage);
+        let _ = write!(out, "{text}");
         return if parsed.help { EXIT_OK } else { EXIT_USAGE };
     }
     if parsed.version {

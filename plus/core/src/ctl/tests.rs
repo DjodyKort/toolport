@@ -300,3 +300,73 @@ fn the_registry_counts_what_the_tables_hold() {
     );
     assert_eq!(row_of("mcp call").map(|r| r.surface), Some(Surface::Screen));
 }
+
+fn help_text(argv: &[&str]) -> (i32, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with(&host(), &strings(argv), &mut out, &mut err);
+    assert!(err.is_empty());
+    (code, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn a_command_help_shows_that_commands_usage_and_flags_not_the_overall_usage() {
+    for argv in [
+        &["setup", "export", "--help"][..],
+        &["--help", "setup", "export"],
+        &["setup", "export", "-h"],
+    ] {
+        let (code, text) = help_text(argv);
+        assert_eq!(code, 0);
+        assert!(text.starts_with("toolportctl setup export:"), "{text}");
+        assert!(text.contains("Usage: toolportctl setup export"), "{text}");
+        assert!(text.contains("--roots"), "{text}");
+        assert!(!text.contains("Exit codes:"), "{text}");
+    }
+    let (_, text) = help_text(&["context", "bundle", "add", "--help"]);
+    assert!(
+        text.starts_with("toolportctl context bundle add:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_group_help_lists_its_commands_and_an_unknown_command_gets_the_overall_usage() {
+    let (code, text) = help_text(&["setup", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("setup export") && text.contains("setup check"),
+        "{text}"
+    );
+    let (code, text) = help_text(&["context", "bundle", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("context bundle add") && !text.contains("Exit codes:"),
+        "{text}"
+    );
+    let (code, text) = help_text(&["nope", "--help"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("Exit codes:"), "{text}");
+}
+
+#[test]
+fn every_leaf_command_has_a_help_that_names_its_flags() {
+    let all = registry();
+    for command in all["commands"].as_array().unwrap() {
+        let id = command["id"].as_str().unwrap();
+        let argv: Vec<&str> = id.split(' ').chain(["--help"]).collect();
+        let (code, text) = help_text(&argv);
+        assert_eq!(code, 0, "{id}");
+        assert!(
+            text.starts_with(&format!("toolportctl {id}:")),
+            "{id}: {text}"
+        );
+        if command["kind"] == "command" {
+            for flag in command["flags"].as_array().unwrap() {
+                if flag["hidden"] != true {
+                    let name = flag["name"].as_str().unwrap();
+                    assert!(text.contains(name), "{id} help lacks {name}: {text}");
+                }
+            }
+        }
+    }
+}

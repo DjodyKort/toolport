@@ -902,6 +902,129 @@ pub fn registry() -> Value {
     })
 }
 
+fn flag_help(flag: &Value) -> String {
+    let mut name = flag["name"].as_str().unwrap_or("").to_string();
+    for alias in flag["aliases"].as_array().into_iter().flatten() {
+        name = format!("{}, {name}", alias.as_str().unwrap_or(""));
+    }
+    let value = match flag["valueType"].as_str().unwrap_or("bool") {
+        "bool" => String::new(),
+        "choice" => {
+            let choices: Vec<&str> = flag["choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            format!(" <{}>", choices.join("|"))
+        }
+        other => format!(" <{other}>"),
+    };
+    let mut notes = Vec::new();
+    if flag["required"] == true {
+        notes.push("required");
+    }
+    if flag["repeatable"] == true && !flag["effect"].as_str().unwrap_or("").contains("repeatable") {
+        notes.push("repeatable");
+    }
+    let note = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    format!(
+        "  {:<28} {}{note}\n",
+        format!("{name}{value}"),
+        flag["effect"].as_str().unwrap_or("")
+    )
+}
+
+/// `toolportctl <command> --help`: the usage of the command (or group) named by `positional`,
+/// from the same rows `toolportctl commands` prints. `None` when nothing matches, so the caller
+/// falls back to the overall usage.
+pub fn help_for(positional: &[String]) -> Option<String> {
+    let all = entries();
+    let listing = |path: &[&str], summary: Option<&str>| {
+        let id = path.join(" ");
+        let mut text = match summary {
+            Some(summary) => format!("toolportctl {id}: {summary}\n\n"),
+            None => format!("toolportctl {id}\n\n"),
+        };
+        text.push_str(&format!(
+            "Usage: toolportctl {id} <command> [args]\n\nCommands:\n"
+        ));
+        for sub in all
+            .iter()
+            .filter(|e| e.path.len() > path.len() && e.path.starts_with(path))
+        {
+            text.push_str(&format!("  {:<28} {}\n", sub.id, sub.summary));
+        }
+        text
+    };
+    let Some(entry) = all
+        .iter()
+        .filter(|e| {
+            positional.len() >= e.path.len()
+                && e.path.iter().zip(positional).all(|(a, b)| *a == b.as_str())
+        })
+        .max_by_key(|e| e.path.len())
+    else {
+        let path: Vec<&str> = positional.iter().map(String::as_str).collect();
+        let is_group = !path.is_empty()
+            && all
+                .iter()
+                .any(|e| e.path.len() > path.len() && e.path.starts_with(&path));
+        return is_group.then(|| listing(&path, None));
+    };
+    let data = command_json(entry, &all);
+    if data["kind"] == "group" {
+        return Some(listing(&entry.path, Some(entry.summary)));
+    }
+    let mut text = format!("toolportctl {}: {}\n\n", entry.id, entry.summary);
+    let mut usage = format!("Usage: toolportctl {}", entry.id);
+    for operand in data["operands"].as_array().into_iter().flatten() {
+        let name = operand["name"].as_str().unwrap_or("");
+        let dots = if operand["variadic"] == true {
+            "..."
+        } else {
+            ""
+        };
+        usage.push_str(&if operand["required"] == true {
+            format!(" <{name}>{dots}")
+        } else {
+            format!(" [<{name}>{dots}]")
+        });
+    }
+    let flags: Vec<&Value> = data["flags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["hidden"] != true)
+        .collect();
+    if !flags.is_empty() {
+        usage.push_str(" [flags]");
+    }
+    text.push_str(&usage);
+    text.push('\n');
+    let preview = if data["dryRun"] == true {
+        " (--dry-run previews it)"
+    } else {
+        ""
+    };
+    text.push_str(&format!(
+        "Tier: {}{preview}\n",
+        data["tier"].as_str().unwrap_or("")
+    ));
+    if !flags.is_empty() {
+        text.push_str("\nFlags:\n");
+        for flag in flags {
+            text.push_str(&flag_help(flag));
+        }
+    }
+    text.push_str("\n--json and --data-dir <dir> go before or after the command; `toolportctl --help` lists every command.\n");
+    Some(text)
+}
+
 pub fn run(_: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
     no_args(rest)?;
     let data = registry();
