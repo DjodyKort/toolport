@@ -262,27 +262,60 @@ pub fn pull(repo: &Path, dry_run: bool) -> Result<Value, OpError> {
 
 static REPORTS: AtomicUsize = AtomicUsize::new(0);
 
+/// What one gitleaks run looks at. Never the whole working tree: a commit or push is judged on
+/// what it adds, not on files that were already committed.
 enum Mode<'a> {
-    Worktree,
+    /// The changes of tracked files, unstaged or (`staged`) in the index.
+    Diff {
+        staged: bool,
+    },
+    /// One untracked file, by path relative to the repository.
+    File(&'a str),
     Commits(&'a str),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The gitleaks binary the current test thread uses; the environment variable is shared by
+    /// every test thread.
+    pub(super) static TEST_GITLEAKS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn gitleaks_bin() -> String {
+    #[cfg(test)]
+    if let Some(bin) = TEST_GITLEAKS.with(|bin| bin.borrow().clone()) {
+        return bin;
+    }
+    std::env::var("TOOLPORT_GITLEAKS_BIN").unwrap_or_else(|_| "gitleaks".into())
+}
+
 fn gitleaks(repo: &Path, mode: Mode) -> Result<Vec<Finding>, String> {
-    let bin = std::env::var("TOOLPORT_GITLEAKS_BIN").unwrap_or_else(|_| "gitleaks".into());
+    let bin = gitleaks_bin();
     let report = std::env::temp_dir().join(format!(
         "toolport-gitleaks-{}-{}.json",
         std::process::id(),
         REPORTS.fetch_add(1, Ordering::Relaxed)
     ));
     let mut cmd = Command::new(&bin);
-    cmd.args(["detect", "--no-banner", "--redact", "--exit-code", "2"])
-        .args(["--report-format", "json", "--report-path"])
-        .arg(&report)
-        .arg("--source")
-        .arg(repo);
     match mode {
-        Mode::Worktree => cmd.arg("--no-git"),
-        Mode::Commits(range) => cmd.arg("--log-opts").arg(range),
+        Mode::Diff { staged } => {
+            cmd.args(["git", "--pre-commit"]);
+            if staged {
+                cmd.arg("--staged");
+            }
+        }
+        Mode::File(_) | Mode::Commits(_) => {
+            cmd.arg("detect");
+        }
+    }
+    cmd.args(["--no-banner", "--redact", "--exit-code", "2"])
+        .args(["--report-format", "json", "--report-path"])
+        .arg(&report);
+    match mode {
+        Mode::Diff { .. } => cmd.arg(repo),
+        Mode::File(name) => cmd.arg("--no-git").arg("--source").arg(repo.join(name)),
+        Mode::Commits(range) => cmd.arg("--source").arg(repo).arg("--log-opts").arg(range),
     };
     let result = run_command(cmd, GIT_TIMEOUT);
     let text = std::fs::read_to_string(&report).unwrap_or_default();
@@ -297,7 +330,7 @@ fn gitleaks(repo: &Path, mode: Mode) -> Result<Vec<Finding>, String> {
                 .iter()
                 .map(|r| Finding {
                     rule: r["RuleID"].as_str().unwrap_or("unknown").to_string(),
-                    file: r["File"].as_str().unwrap_or("").to_string(),
+                    file: relative_to(repo, r["File"].as_str().unwrap_or("")),
                     line: r["StartLine"].as_u64().unwrap_or(0),
                     commit: r["Commit"]
                         .as_str()
@@ -308,6 +341,27 @@ fn gitleaks(repo: &Path, mode: Mode) -> Result<Vec<Finding>, String> {
         }
         Ok(_) => Err("failed".into()),
     }
+}
+
+/// A path gitleaks reports for a file it was handed by absolute path, relative to the repository
+/// again.
+fn relative_to(repo: &Path, file: &str) -> String {
+    Path::new(file)
+        .strip_prefix(repo)
+        .map_or_else(|_| file.to_string(), |rest| rest.display().to_string())
+}
+
+/// The untracked files a commit would add that are small enough to scan.
+fn untracked_files(repo: &Path) -> Vec<String> {
+    git_out(repo, &["ls-files", "--others", "--exclude-standard"])
+        .unwrap_or_default()
+        .lines()
+        .filter(|name| {
+            std::fs::metadata(repo.join(name))
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= SCAN_FILE_LIMIT)
+        })
+        .map(String::from)
+        .collect()
 }
 
 fn scan_untracked(repo: &Path) -> Vec<Finding> {
@@ -409,9 +463,16 @@ fn run_checks(repo: &Path, state: &LocalState) -> Checks {
     }
     let mut leaks = Vec::new();
     let mut gitleaks_state = json!({"available": true, "ran": true, "error": null});
+    let untracked = if state.uncommitted > 0 {
+        untracked_files(repo)
+    } else {
+        Vec::new()
+    };
     let mut runs = Vec::new();
     if state.uncommitted > 0 {
-        runs.push(Mode::Worktree);
+        runs.push(Mode::Diff { staged: false });
+        runs.push(Mode::Diff { staged: true });
+        runs.extend(untracked.iter().map(|name| Mode::File(name)));
     }
     if state.ahead > 0 || (state.upstream.is_none() && range.is_some()) {
         if let Some(range) = &range {

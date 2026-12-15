@@ -446,3 +446,96 @@ fn the_first_push_to_an_empty_remote_sets_the_upstream_and_sends_the_history() {
     let sent = remote::git_out(&empty, &["log", "-1", "--format=%s", "main"]).unwrap();
     assert_eq!(sent, "Add mine");
 }
+
+/// A token-shaped line that both the built-in rules and gitleaks' defaults flag.
+fn old_fixture() -> String {
+    format!("fixture = \"{}{}{}\"\n", "gh", "p_", "Q1w2E3r4".repeat(5))
+}
+
+fn use_gitleaks(bin: &str) {
+    sync::TEST_GITLEAKS.with(|b| *b.borrow_mut() = Some(bin.to_string()));
+}
+
+/// A gitleaks stand-in that only writes its command line to `log`.
+fn recording_gitleaks(base: &Path, log: &Path) -> PathBuf {
+    let script = base.join("fake-gitleaks.sh");
+    put(
+        script.clone(),
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", log.display()),
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn test01_gitleaks_never_scans_the_whole_working_tree_for_a_commit() {
+    let world = World::new("scope-fake");
+    let _paths = world.enter();
+    identity(&world.lib);
+    let log = world.base.join("gitleaks.log");
+    use_gitleaks(recording_gitleaks(&world.base, &log).to_str().unwrap());
+    put(world.lib.join("skills/extra/SKILL.md"), &skill("extra"));
+    put(
+        world.lib.join("skills/review/SKILL.md"),
+        &format!("{}more\n", skill("review")),
+    );
+    connect::commit(&world.lib, "Change", false).unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let lib = world.lib.display().to_string();
+    let whole_tree = |call: &&str| {
+        let words: Vec<&str> = call.split_whitespace().collect();
+        words.contains(&"--no-git")
+            && words
+                .windows(2)
+                .any(|pair| pair[0] == "--source" && pair[1] == lib)
+    };
+    assert!(
+        calls.lines().find(whole_tree).is_none(),
+        "a whole-tree scan: {calls}"
+    );
+    assert!(calls.contains("git --pre-commit"), "{calls}");
+    assert!(
+        calls.contains(&format!("--no-git --source {lib}/skills/extra/SKILL.md")),
+        "{calls}"
+    );
+}
+
+#[test]
+fn test02_an_old_committed_fixture_does_not_block_a_commit_or_a_push_of_something_else() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        return;
+    }
+    let world = World::new("scope-real");
+    let _paths = world.enter();
+    identity(&world.lib);
+    put(world.lib.join("tests/fixture.py"), &old_fixture());
+    git(&world.lib, &["add", "-A"]);
+    git(&world.lib, &["commit", "-q", "-m", "Add the fixture"]);
+    git(&world.lib, &["push", "-q", "origin", "main"]);
+    use_gitleaks("gitleaks");
+    let nothing = sync::push(&world.lib, None, false).unwrap();
+    assert_eq!(nothing["pushed"], false, "nothing ahead does not block");
+    put(world.lib.join("skills/extra/SKILL.md"), &skill("extra"));
+    connect::commit(&world.lib, "Add extra", false).unwrap();
+    put(world.lib.join("skills/more/SKILL.md"), &skill("more"));
+    let pushed = sync::push(&world.lib, Some("Add more"), false).unwrap();
+    assert_eq!(pushed["pushed"], true);
+}
+
+#[test]
+fn test03_a_secret_in_a_new_file_still_blocks_the_commit_with_gitleaks() {
+    if Command::new("gitleaks").arg("version").output().is_err() {
+        return;
+    }
+    let world = World::new("scope-new");
+    let _paths = world.enter();
+    identity(&world.lib);
+    use_gitleaks("gitleaks");
+    put(world.lib.join("skills/leaky/notes.txt"), &old_fixture());
+    let refused = connect::commit(&world.lib, "Add leaky", false).unwrap_err();
+    assert!(
+        refused.message.contains("skills/leaky/notes.txt:1"),
+        "{refused:?}"
+    );
+}
