@@ -111,6 +111,13 @@ export interface SyncData {
   kept: number;
   plan: SyncPlan;
   held: HeldRow[];
+  /** Skills, agents and styles whose file could not be read; absent when every file read. */
+  unreadable?: Array<{
+    kind: "skill" | "agent" | "style";
+    name: string;
+    path: string;
+    reason: string;
+  }>;
   snapshot: SnapshotInfo | null;
   verify: VerifyData | null;
   syncedAt: string;

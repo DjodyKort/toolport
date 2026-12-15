@@ -188,6 +188,22 @@ const HOOK_REASON: &str = "new-hook";
 /// whether the library and the installed copies match.
 fn outcome_lines(data: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let unreadable: &[Value] = data["unreadable"].as_array().map_or(&[], Vec::as_slice);
+    if !unreadable.is_empty() {
+        lines.push(format!(
+            "Not synced, the file cannot be read ({}):",
+            unreadable.len()
+        ));
+        for row in unreadable {
+            lines.push(format!(
+                "  {:<8} {} ({}): {}",
+                str_of(row, "kind"),
+                str_of(row, "name"),
+                str_of(row, "path"),
+                str_of(row, "reason")
+            ));
+        }
+    }
     let held: &[Value] = data["held"].as_array().map_or(&[], Vec::as_slice);
     if !held.is_empty() {
         lines.push(format!(
@@ -531,5 +547,23 @@ mod tests {
         removal_only["held"].as_array_mut().unwrap().remove(0);
         let text = sync_text(&removal_only);
         assert!(!text.contains("settings.json"), "{text}");
+    }
+
+    #[test]
+    fn sync_text_lists_the_files_it_cannot_read() {
+        let report = json!({
+            "dryRun": true,
+            "globalMode": true,
+            "clientCount": 1,
+            "entries": [{"name": "ok", "type": "skill", "clientsSynced": ["claude-code"], "warnings": []}],
+            "unreadable": [{"kind": "skill", "name": "toolong", "path": "skills/toolong/SKILL.md", "reason": "description must be 1-1536 characters"}],
+        });
+        let text = sync_text(&report);
+        let row = text.lines().find(|l| l.contains("toolong")).expect("named");
+        assert!(
+            row.contains("skills/toolong/SKILL.md") && row.contains("1536"),
+            "{text}"
+        );
+        assert!(text.contains("cannot be read (1)"), "{text}");
     }
 }

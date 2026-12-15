@@ -125,6 +125,14 @@
       "syncedAt": "<TIME>",
       "targetedClients": ["claude-code"],
       "unattended": false,
+      "unreadable": [
+        {
+          "kind": "skill",
+          "name": "broken",
+          "path": "skills/broken/SKILL.md",
+          "reason": "invalid YAML: did not find expected ',' or ']' at line 3 column 1, while parsing a flow sequence at line 2 column 14"
+        }
+      ],
       "verify": {
         "clean": true,
         "matched": 8,

@@ -603,3 +603,58 @@ fn test22_the_skill_page_reports_the_combined_length_with_its_parts() {
     assert_eq!(data["description"]["whenToUse"], 300);
     assert_eq!(data["description"]["limit"], 1536);
 }
+
+#[test]
+fn test23_sync_names_the_skills_agents_and_styles_it_cannot_read() {
+    let w = World::new("unreadable");
+    let long = "x".repeat(1600);
+    w.put(
+        "skills/toolong/SKILL.md",
+        &format!("---\nname: toolong\ndescription: Use when {long}\n---\nbody\n"),
+    );
+    w.put(
+        "agents/broken/AGENT.md",
+        "---\nname: broken\ndescription: Use when: it breaks\n---\nbody\n",
+    );
+    w.put(
+        "styles/broken/STYLE.md",
+        "---\nname: broken\ndescription: Use when: it breaks\n---\nbody\n",
+    );
+    let data = api::sync(&w.args(), Some(&MemoryHost::default())).unwrap();
+    let rows: Vec<(&str, &str, &str)> = data["unreadable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap(),
+                r["name"].as_str().unwrap(),
+                r["path"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("skill", "toolong", "skills/toolong/SKILL.md"),
+            ("agent", "broken", "agents/broken/AGENT.md"),
+            ("style", "broken", "styles/broken/STYLE.md"),
+        ]
+    );
+    assert!(data["unreadable"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("1536"));
+    assert!(data["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["name"] != "toolong"));
+}
+
+#[test]
+fn test24_a_sync_without_unreadable_files_reports_no_unreadable_rows() {
+    let w = World::new("readable");
+    let data = api::sync(&w.args(), Some(&MemoryHost::default())).unwrap();
+    assert!(data.get("unreadable").is_none());
+}

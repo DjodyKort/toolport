@@ -3,13 +3,14 @@
 //! `plus.skills.*` handlers and the self-MCP skills tools only translate their input into
 //! [`Args`] and render or wrap the result; they share nothing else.
 
-use super::agents::discover_agents;
+use super::agents::{discover_agents, AgentKind};
 use super::assets::compute_skill_hash;
 use super::auto;
 use super::client_scope::{self, default_clients, ClientSource};
 use super::clock::Clock;
 use super::fix::chmod_hooks;
 use super::frontmatter::frontmatter_accepted;
+use super::kind::discover_report;
 use super::lint::{
     lint_description_lengths, lint_files, lint_outputs, lint_parse_failures, lint_skills,
     LintMessage, LintResult, FIX_CHMOD,
@@ -25,7 +26,7 @@ use super::parser::{
     DESCRIPTION_LIMIT, SPEC_DESCRIPTION_LIMIT,
 };
 use super::snapshot::{self, Journal, Recording};
-use super::styles::discover_styles;
+use super::styles::{discover_styles, StyleKind};
 use super::sync_extras::{verify_extras, Extras};
 use super::sync_report::sync_report;
 use super::transpiler::TranspilerRegistry;
@@ -638,10 +639,28 @@ fn run_sync(args: &Args, settings: Option<&dyn SettingsStore>) -> Result<Value, 
         args.migrate = Some(false);
     }
     let repo = resolve_repo(args.repo.as_deref())?;
-    let skills = discover_skills(&repo);
+    let Discovery {
+        skills,
+        failures: skill_failures,
+        ..
+    } = discover_skills_report(&repo);
+    let agents = discover_report::<AgentKind>(&repo);
+    let styles = discover_report::<StyleKind>(&repo);
+    let unreadable_rows: Vec<Value> = [
+        ("skill", skill_failures),
+        ("agent", agents.failures),
+        ("style", styles.failures),
+    ]
+    .into_iter()
+    .flat_map(|(kind, failures)| {
+        failures
+            .into_iter()
+            .map(move |f| json!({"kind": kind, "name": f.name, "path": f.path, "reason": f.reason}))
+    })
+    .collect();
     let extras = Extras {
-        agents: discover_agents(&repo),
-        styles: discover_styles(&repo),
+        agents: agents.items,
+        styles: styles.items,
     };
     let global = args.global;
     let output_root = if global { home()? } else { repo.clone() };
@@ -735,6 +754,9 @@ fn run_sync(args: &Args, settings: Option<&dyn SettingsStore>) -> Result<Value, 
     });
     if let Some(fields) = data.as_object_mut() {
         fields.extend(sync_report(&result));
+        if !unreadable_rows.is_empty() {
+            fields.insert("unreadable".into(), Value::Array(unreadable_rows));
+        }
     }
     Ok(data)
 }
