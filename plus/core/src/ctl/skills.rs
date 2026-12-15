@@ -181,6 +181,9 @@ fn sync_text(data: &Value) -> String {
     text
 }
 
+/// The `reason` of a held row that is a hook not yet in the client's settings.
+const HOOK_REASON: &str = "new-hook";
+
 /// What a run that wrote tells beyond the files: what waits, the snapshot to undo it with and
 /// whether the library and the installed copies match.
 fn outcome_lines(data: &Value) -> Vec<String> {
@@ -192,11 +195,25 @@ fn outcome_lines(data: &Value) -> Vec<String> {
             held.len()
         ));
         for row in held {
+            let hook = str_of(row, "reason") == HOOK_REASON;
             lines.push(format!(
-                "  {:<8} {} ({})",
+                "  {:<8} {} ({}){}",
                 str_of(row, "reason"),
                 str_of(row, "path"),
-                str_of(row, "skill")
+                str_of(row, "skill"),
+                if hook { " -- held, not installed" } else { "" }
+            ));
+        }
+        if held.iter().any(|row| str_of(row, "reason") == HOOK_REASON) {
+            let scope = if data["globalMode"] != json!(true) {
+                " --project"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "New hooks are not written to settings.json until you run \
+                 `toolportctl skills sync{scope} --apply-held` (add --allow-tap-hooks for \
+                 hooks of skills from a tap)."
             ));
         }
     }
@@ -468,4 +485,51 @@ pub fn keep(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
         .collect::<Vec<_>>()
         .join("\n");
     Ok(Output::new(data, human))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held_hook_report(dry_run: bool) -> Value {
+        json!({
+            "dryRun": dry_run,
+            "globalMode": true,
+            "clientCount": 1,
+            "entries": [{"name": "gate", "type": "skill", "clientsSynced": ["claude-code"], "warnings": []}],
+            "held": [
+                {"skill": "gate", "client": "claude-code", "path": "hook:gate:pre", "op": "hook", "reason": "new-hook"},
+                {"skill": "old", "client": "claude-code", "path": "old/SKILL.md", "op": "remove", "reason": "removal"}
+            ],
+        })
+    }
+
+    #[test]
+    fn a_held_new_hook_says_it_is_not_installed_and_names_the_command_that_installs_it() {
+        for dry_run in [false, true] {
+            let text = sync_text(&held_hook_report(dry_run));
+            let hook = text
+                .lines()
+                .find(|l| l.contains("hook:gate:pre"))
+                .expect("the held hook is listed");
+            assert!(hook.contains("held, not installed"), "{hook}");
+            assert!(
+                text.contains("`toolportctl skills sync --apply-held`"),
+                "{text}"
+            );
+            let removal = text.lines().find(|l| l.contains("old/SKILL.md")).unwrap();
+            assert!(!removal.contains("not installed"), "{removal}");
+        }
+    }
+
+    #[test]
+    fn the_install_hint_names_project_scope_and_stays_away_without_a_held_hook() {
+        let mut project = held_hook_report(false);
+        project["globalMode"] = json!(false);
+        assert!(sync_text(&project).contains("`toolportctl skills sync --project --apply-held`"));
+        let mut removal_only = held_hook_report(false);
+        removal_only["held"].as_array_mut().unwrap().remove(0);
+        let text = sync_text(&removal_only);
+        assert!(!text.contains("settings.json"), "{text}");
+    }
 }
