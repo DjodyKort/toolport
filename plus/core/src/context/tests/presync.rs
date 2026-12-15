@@ -366,3 +366,29 @@ fn test15_a_configured_command_that_fails_reports_its_own_output() {
         .unwrap()
         .contains("/nonexistent/org-pull"));
 }
+
+#[test]
+fn test16_inside_the_interval_a_new_worktree_still_gets_its_bound_bundle() {
+    let w = world("presync-new-worktree");
+    w.write(
+        ".config/mcpm/skills_repo/profiles/odoo-work.yaml",
+        "format: 1\nname: odoo-work\ndescription: d\nmemory:\n  off: true\nbind:\n- ~/odh/worktrees/*/*\n",
+    );
+    w.write(".config/mcpm/context.json", "{\"bundleAutoApply\": true}\n");
+    presync::run(&w.host, &Noop, Opts::default()).unwrap();
+    let before = fs::read(w.data.join("plus/context-presync.json")).unwrap();
+    w.write("odh/worktrees/acme/feature-x/.git", "gitdir: elsewhere\n");
+    w.host.now.set(1_800_000_060);
+    let out = presync::run(&w.host, &Noop, Opts::default()).unwrap();
+    assert_eq!(out["ran"], false);
+    assert_eq!(out["bundles"][0]["applied"], true);
+    assert!(w
+        .read("odh/worktrees/acme/feature-x/.claude/settings.local.json")
+        .contains("\"autoMemoryEnabled\": false"));
+    assert_eq!(
+        fs::read(w.data.join("plus/context-presync.json")).unwrap(),
+        before
+    );
+    let again = presync::run(&w.host, &Noop, Opts::default()).unwrap();
+    assert!(again["bundles"].is_null());
+}

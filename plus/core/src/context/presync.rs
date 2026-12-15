@@ -1,6 +1,7 @@
 //! What runs before a `claude` launch: the org file pull when its interval has passed, then
-//! `context sync`. A failure is recorded and only warns; Claude starts regardless. The record in
-//! the data directory is what the Rules and launch tab shows as the last run.
+//! `context sync`. Inside the interval only the bound bundles of new folders are applied. A
+//! failure is recorded and only warns; Claude starts regardless. The record in the data directory
+//! is what the Rules and launch tab shows as the last run.
 
 use super::bundle_io;
 use super::fsx;
@@ -252,7 +253,15 @@ pub fn run(host: &dyn Host, tool: &dyn OrgTool, opts: Opts) -> Result<Value, OpE
         let next = previous
             .and_then(|r| r.last_ok_at)
             .map(|at| at + interval as i64);
-        return Ok(json!({ "ran": false, "reason": "interval not passed", "nextAfter": next }));
+        // A worktree or client made since the last sync must get its bundle (memory off) before
+        // this launch, not hours later; only folders without their bundle are touched.
+        let bundles = ops::sync_bundles(host, false).filter(|rows| rows != &json!([]));
+        return Ok(json!({
+            "ran": false,
+            "reason": "interval not passed",
+            "nextAfter": next,
+            "bundles": bundles,
+        }));
     }
 
     let started = Instant::now();
