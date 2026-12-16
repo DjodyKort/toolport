@@ -156,6 +156,7 @@ export function budgetRows(stored: Record<string, number>): BudgetRow[] {
 
 export interface Values {
   mode: ServerInfoData["mode"];
+  via: ServerInfoData["via"];
   declareClientCapabilities: boolean;
   forwardInstructions: boolean;
   serial: boolean;
@@ -166,6 +167,7 @@ export interface Values {
 export function valuesOf(info: ServerInfoData): Values {
   return {
     mode: info.mode,
+    via: info.via,
     declareClientCapabilities: info.declareClientCapabilities,
     forwardInstructions: info.forwardInstructions,
     serial: info.serial,
@@ -177,6 +179,7 @@ export function valuesOf(info: ServerInfoData): Values {
 export function changedCount(values: Values): number {
   return (
     (values.mode === "auto" ? 0 : 1) +
+    (values.via === "gateway" ? 0 : 1) +
     (values.declareClientCapabilities ? 1 : 0) +
     (values.forwardInstructions ? 1 : 0) +
     (values.serial ? 1 : 0) +
@@ -199,6 +202,7 @@ export function summaryLine(
       ? "no interop switches"
       : `${switches} ${switches === 1 ? "switch" : "switches"} on`,
   ];
+  if (values.via === "direct") parts.push("direct entries only");
   if (values.serial) parts.push("one call at a time");
   const budgets = Object.keys(values.toolBudgets).length;
   if (local && budgets > 0) parts.push(plural(budgets, "tool budget"));

@@ -1799,6 +1799,19 @@ const CASES: &[Case] = &[
         ],
     ),
     case(
+        "server via",
+        &[
+            apply("direct", &["server", "via", "alpha", "direct"]),
+            apply("unchanged", &["server", "via", "alpha", "direct"]),
+            read("ls", &["server", "ls"]),
+            read("info", &["server", "info", "alpha"]),
+            apply("back", &["server", "via", "alpha", "gateway"]),
+            usage("unknown-via", &["server", "via", "alpha", "search"]),
+            usage("usage", &["server", "via", "alpha"]),
+            read("unknown", &["server", "via", "no-such-server", "direct"]).exit(1),
+        ],
+    ),
+    case(
         "server uninstall",
         &[read(
             "preview",

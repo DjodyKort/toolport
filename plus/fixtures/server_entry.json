@@ -20,5 +20,6 @@
   "toolBudgets": { "job_wait": 600, "quick": 1.5 },
   "serial": true,
   "serverMode": "search",
+  "via": "direct",
   "fieldFromNewerUpstream": { "nested": [1, 2, 3] }
 }

@@ -361,6 +361,10 @@ pub(super) const ROWS: &[Row] = &[
         .spec(&[&server::MODE])
         .args(&[req("server"), req("mode")])
         .skip("changes how a server is listed; plus_ctl_contract round trip in a scratch registry"),
+    row("server via", W)
+        .spec(&[&server::VIA])
+        .args(&[req("server"), req("via")])
+        .skip("switches a server between the gateway and direct entries; plus_ctl_contract round trip in a scratch registry"),
     row("server update", W)
         .dry()
         .spec(&[&server_update::UPDATE])
@@ -1295,6 +1299,7 @@ pub(super) const TOOL_ROWS: &[ToolRow] = &[
     maps("servers_install_catalog", W, "server install").on(),
     maps("servers_update_config", W, "server edit"),
     maps("servers_set_mode", W, "server mode"),
+    maps("servers_set_via", W, "server via"),
     maps("servers_uninstall", D, "server uninstall").on(),
     maps("access_set_ls", R, "access-set ls"),
     maps("access_set_add", W, "access-set add").on(),

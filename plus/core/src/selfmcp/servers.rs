@@ -12,7 +12,7 @@ use crate::access::{finish, note, step, Draft};
 use crate::args::{flag, flag_or, list, str_arg};
 use crate::servers::env::{Change, Refusal};
 use crate::servers::restart::{self, RestartArgs};
-use crate::servers::{self, mode, Patch, ServerError, UninstallArgs};
+use crate::servers::{self, mode, via, Patch, ServerError, UninstallArgs};
 
 type Outcome = Result<Value, ToolError>;
 
@@ -419,6 +419,12 @@ pub(super) fn set_mode(host: &dyn Host, args: &Value) -> Outcome {
     let server = load(host, args)?;
     let requested = mode::parse(str_arg(args, "mode").unwrap_or_default()).map_err(invalid)?;
     mode::apply(host, &server, requested).map_err(server_error)
+}
+
+pub(super) fn set_via(host: &dyn Host, args: &Value) -> Outcome {
+    let server = load(host, args)?;
+    let requested = via::parse(str_arg(args, "via").unwrap_or_default()).map_err(invalid)?;
+    via::apply(host, &server, requested).map_err(server_error)
 }
 
 pub(super) fn uninstall(host: &dyn Host, args: &Value) -> Outcome {

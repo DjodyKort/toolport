@@ -11,6 +11,7 @@ export interface ServerListRow {
   name: string;
   enabled: boolean;
   transport: ServerTransport;
+  via: "gateway" | "direct";
 }
 
 export interface ServerListData {
@@ -56,6 +57,9 @@ export interface ServerInfoData {
   inheritEnv: boolean;
   /** `search` keeps the server's tools out of a Full tool list; they stay callable and searchable. */
   mode: "auto" | "search";
+  /** `direct`: no gateway connects to the server; clients get it as a direct entry. Set with
+   * `server via`. */
+  via: "gateway" | "direct";
   declareClientCapabilities: boolean;
   forwardInstructions: boolean;
   /** Longest a call to a local server may run while it reports progress; `null` means the default. */
@@ -77,6 +81,14 @@ export interface ModeData {
   id: string;
   name: string;
   mode: "auto" | "search";
+  changed: boolean;
+}
+
+export interface ServerViaData {
+  id: string;
+  name: string;
+  via: "gateway" | "direct";
+  enabled: boolean;
   changed: boolean;
 }
 

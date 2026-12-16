@@ -1544,6 +1544,14 @@ pub const TOOLS: &[ToolDef] = &[
         servers::set_mode
     ),
     tool!(
+        "servers_set_via",
+        3,
+        Always,
+        "Choose whether clients use a server via the gateway or only via a direct client entry (direct: the gateway leaves it switched off and alone; give it to a client with client direct add). For a remote server the gateway cannot sign in to",
+        [NAME, p("via", Ty::Str, true, "gateway or direct")],
+        servers::set_via
+    ),
+    tool!(
         "clients_reach",
         1,
         None,

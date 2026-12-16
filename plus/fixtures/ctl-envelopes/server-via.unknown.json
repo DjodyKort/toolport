@@ -1,0 +1,13 @@
+{
+  "argv": ["server", "via", "no-such-server", "direct"],
+  "envelope": {
+    "command": "server via",
+    "error": {
+      "code": "not_found",
+      "message": "no server 'no-such-server'"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

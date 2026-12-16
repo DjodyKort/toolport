@@ -1,0 +1,13 @@
+{
+  "argv": ["server", "via", "alpha"],
+  "envelope": {
+    "command": "server via",
+    "error": {
+      "code": "usage",
+      "message": "usage: server via <id|name> gateway|direct"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 2
+}

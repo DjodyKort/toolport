@@ -1,0 +1,16 @@
+{
+  "arguments": {
+    "confirm": true,
+    "name": "alpha",
+    "via": "gateway"
+  },
+  "isError": false,
+  "result": {
+    "changed": true,
+    "enabled": true,
+    "id": "srv-alpha",
+    "name": "alpha",
+    "via": "gateway"
+  },
+  "tool": "servers_set_via"
+}

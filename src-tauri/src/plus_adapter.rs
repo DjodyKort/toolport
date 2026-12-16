@@ -489,6 +489,10 @@ impl RegistryTx for TxView<'_> {
         self.fork_fields(server_id, |fields| fields.serial = enabled.then_some(true))
     }
 
+    fn set_via(&mut self, server_id: &str, via: Option<&str>) -> Result<(), String> {
+        self.fork_fields(server_id, |fields| fields.via = via.map(String::from))
+    }
+
     fn set_declare_client_capabilities(
         &mut self,
         server_id: &str,
@@ -1033,6 +1037,7 @@ fn setup_fork_switches(server: &crate::registry::ServerEntry) -> Value {
         fields.max_request_timeout_ms.map(Value::from),
     );
     put("serverMode", fields.server_mode.map(Value::from));
+    put("via", fields.via.map(Value::from));
     put("mcpmOauth", fields.mcpm_oauth.map(Value::from));
     put("mcpmTags", fields.mcpm_tags.map(Value::from));
     Value::Object(switches)
@@ -1094,6 +1099,9 @@ fn apply_fork_switches(fields: &mut ForkServerFields, switches: &Value) {
     }
     if let Some(mode) = switches["serverMode"].as_str() {
         fields.server_mode = Some(mode.to_string());
+    }
+    if let Some(via) = switches["via"].as_str() {
+        fields.via = Some(via.to_string());
     }
     if let Some(on) = switches["mcpmOauth"].as_bool() {
         fields.mcpm_oauth = Some(on);

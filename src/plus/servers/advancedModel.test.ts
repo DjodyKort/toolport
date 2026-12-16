@@ -39,6 +39,7 @@ function info(extra: Partial<ServerInfoData> = {}): ServerInfoData {
     env: [],
     inheritEnv: false,
     mode: "auto",
+    via: "gateway",
     declareClientCapabilities: false,
     forwardInstructions: false,
     maxRequestTimeoutMs: null,
@@ -55,6 +56,7 @@ function info(extra: Partial<ServerInfoData> = {}): ServerInfoData {
 
 const defaults: Values = {
   mode: "auto",
+  via: "gateway",
   declareClientCapabilities: false,
   forwardInstructions: false,
   serial: false,
@@ -159,6 +161,7 @@ describe("the collapsed line", () => {
   it("test10_lists_what_differs_in_the_order_of_the_open_row", () => {
     const changed: Values = {
       mode: "search",
+      via: "direct",
       declareClientCapabilities: true,
       forwardInstructions: true,
       serial: true,
@@ -166,9 +169,9 @@ describe("the collapsed line", () => {
       toolBudgets: { job_wait: 600, run_export: 120 },
     };
     expect(summaryLine(changed, interop, true)).toBe(
-      "Search only · 2 switches on · one call at a time · 2 tool budgets · calls up to 1 h 30 min",
+      "Search only · 2 switches on · direct entries only · one call at a time · 2 tool budgets · calls up to 1 h 30 min",
     );
-    expect(changedCount(changed)).toBe(6);
+    expect(changedCount(changed)).toBe(7);
     expect(summaryLine({ ...defaults, forwardInstructions: true }, interop, false)).toBe(
       "All tools listed · 1 switch on",
     );

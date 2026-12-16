@@ -8,9 +8,9 @@ use toolport_plus_api::{Host, ServerRecord};
 use super::flags::{switch, value, Flags, Operands, Spec};
 use super::output::{CtlError, Output};
 use crate::servers::env::{self, Change};
-use crate::servers::mode;
 use crate::servers::restart::{self, RestartArgs};
 use crate::servers::{self, Patch, ServerError, UninstallArgs};
+use crate::servers::{mode, via};
 
 const INSTALL_USAGE: &str = "usage: server install <catalog name> [--offline]";
 const NEW_USAGE: &str = "usage: server new <name> (--command <cmd> [--arg <a>]... [--env <KEY=VALUE>]... | --url <url> [--transport http|sse]) [--cwd <dir>] [--inherit-env on|off]";
@@ -19,6 +19,7 @@ const INFO_USAGE: &str = "usage: server info <id|name>";
 const UNINSTALL_USAGE: &str =
     "usage: server uninstall <id|name> [--dry-run] [--keep-clients] [--keep-secrets]";
 const MODE_USAGE: &str = "usage: server mode <id|name> auto|search";
+const VIA_USAGE: &str = "usage: server via <id|name> gateway|direct";
 const RESTART_USAGE: &str =
     "usage: server restart <id|name> [--dry-run] [--wait <seconds>] [--if-idle]";
 
@@ -70,6 +71,10 @@ pub(super) const MODE: Spec = Spec {
     operands: Operands::Max(2, MODE_USAGE),
     ..Spec::PLAIN
 };
+pub(super) const VIA: Spec = Spec {
+    operands: Operands::Max(2, VIA_USAGE),
+    ..Spec::PLAIN
+};
 pub(super) const RESTART: Spec = Spec {
     flags: &[switch("--dry-run"), value("--wait"), switch("--if-idle")],
     ..Spec::PLAIN
@@ -95,7 +100,7 @@ pub fn ls(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
             .map(|row| {
                 format!(
                     "{:<10} {:<24} {:<6} {}",
-                    if row["enabled"] == true { "on" } else { "off" },
+                    switch_label(row),
                     row["name"].as_str().unwrap_or(""),
                     row["transport"].as_str().unwrap_or(""),
                     row["id"].as_str().unwrap_or(""),
@@ -105,6 +110,16 @@ pub fn ls(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
             .join("\n")
     };
     Ok(Output::new(data, human))
+}
+
+/// The first column of `server ls`: a direct server is off on purpose, so it says so.
+fn switch_label(row: &serde_json::Value) -> &'static str {
+    match (row["via"] == via::DIRECT, row["enabled"] == true) {
+        (true, false) => "direct",
+        (true, true) => "direct+on",
+        (false, true) => "on",
+        (false, false) => "off",
+    }
 }
 
 pub fn info(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
@@ -182,6 +197,13 @@ pub fn info(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
             .map(|(tool, seconds)| format!("{tool}={seconds}s"))
             .collect();
         human.push_str(&format!("\nTool budgets: {}", listed.join(", ")));
+    }
+    if data["via"] == via::DIRECT {
+        human.push_str(if server.enabled {
+            "\nVia:          direct, but switched on again: the gateway connects to it (server via <server> direct)"
+        } else {
+            "\nVia:          direct: no gateway connects; clients get it with client direct add"
+        });
     }
     if data["mode"] != mode::AUTO {
         human.push_str(&format!(
@@ -428,6 +450,29 @@ pub fn mode(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
         format!("{} is now {requested}.", server.name)
     } else {
         format!("{} is already {requested}.", server.name)
+    };
+    Ok(Output::new(done, human))
+}
+
+pub fn via(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
+    let flags = VIA.parse(rest)?;
+    let [key, requested] = flags.operands() else {
+        return Err(CtlError::usage(VIA_USAGE));
+    };
+    let requested = via::parse(requested).map_err(CtlError::usage)?;
+    let all = servers::read_servers(host)?;
+    let server = resolve(&all, key)?;
+    let done = via::apply(host, server, requested)
+        .map_err(|error| CtlError::failed("input", describe(&error)))?;
+    let how = if requested == via::DIRECT {
+        "reached only through direct client entries; the gateway leaves it alone"
+    } else {
+        "reached through the gateway and switched on"
+    };
+    let human = if done["changed"] == true {
+        format!("{} is now {how}.", server.name)
+    } else {
+        format!("{} is already {how}.", server.name)
     };
     Ok(Output::new(done, human))
 }

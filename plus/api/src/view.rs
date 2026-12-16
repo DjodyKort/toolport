@@ -185,6 +185,9 @@ pub trait RegistryTx: RegistryView {
     /// Off removes the key.
     fn set_serial(&mut self, server_id: &str, enabled: bool) -> Result<(), String>;
 
+    /// Stores where the server is reached; `None` is through the gateway.
+    fn set_via(&mut self, server_id: &str, via: Option<&str>) -> Result<(), String>;
+
     /// Off removes the key.
     fn set_declare_client_capabilities(
         &mut self,

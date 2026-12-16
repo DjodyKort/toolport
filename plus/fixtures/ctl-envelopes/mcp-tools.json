@@ -3540,6 +3540,33 @@
           "tier": 3
         },
         {
+          "description": "Choose whether clients use a server via the gateway or only via a direct client entry (direct: the gateway leaves it switched off and alone; give it to a client with client direct add). For a remote server the gateway cannot sign in to",
+          "dryRunDefault": false,
+          "gate": "always",
+          "name": "servers_set_via",
+          "params": [
+            {
+              "description": "Server id or name",
+              "name": "name",
+              "required": true,
+              "type": "string"
+            },
+            {
+              "description": "gateway or direct",
+              "name": "via",
+              "required": true,
+              "type": "string"
+            },
+            {
+              "description": "Must be true to run this tool",
+              "name": "confirm",
+              "required": false,
+              "type": "boolean"
+            }
+          ],
+          "tier": 3
+        },
+        {
           "description": "Show which access sets, clients and folder mappings reach each server, the servers no access set reaches, and where a folder mapping outranks a client's own set",
           "dryRunDefault": false,
           "gate": "none",

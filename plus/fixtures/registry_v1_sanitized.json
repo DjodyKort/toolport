@@ -37,6 +37,7 @@
     {
       "id": "srv-npx",
       "name": "Synthetic npx",
+      "via": "direct",
       "transport": "stdio",
       "command": "npx",
       "args": ["-y", "@synthetic/package"],

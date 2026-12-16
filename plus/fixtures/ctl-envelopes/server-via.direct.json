@@ -1,0 +1,16 @@
+{
+  "argv": ["server", "via", "alpha", "direct"],
+  "envelope": {
+    "command": "server via",
+    "data": {
+      "changed": true,
+      "enabled": false,
+      "id": "srv-alpha",
+      "name": "alpha",
+      "via": "direct"
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

@@ -110,6 +110,10 @@ pub struct ForkServerFields {
     /// `toolport_plus::servers::mode`). Absent means `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_mode: Option<String>,
+    /// `direct`: no gateway connects to the server; clients get it only as a direct entry (see
+    /// `toolport_plus::servers::via`). Absent means through the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Seconds as they are stored: a whole number stays one, so a round trip leaves it as written.
@@ -122,9 +126,10 @@ pub fn budget_number(seconds: f64) -> Result<Number, String> {
 
 impl ForkServerFields {
     pub const SERVER_MODE_KEY: &'static str = "serverMode";
+    pub const VIA_KEY: &'static str = "via";
 
     /// The registry keys these fields occupy on a server entry.
-    pub const KEYS: [&'static str; 10] = [
+    pub const KEYS: [&'static str; 11] = [
         "plus",
         "mcpmSource",
         "mcpmOauth",
@@ -135,6 +140,7 @@ impl ForkServerFields {
         "toolBudgets",
         "serial",
         Self::SERVER_MODE_KEY,
+        Self::VIA_KEY,
     ];
 
     /// Reads the fork keys out of a server entry's unknown fields. Fails, and
@@ -378,6 +384,7 @@ mod tests {
             tool_budgets: Some(BTreeMap::from([("sleep".to_string(), Number::from(2))])),
             serial: Some(true),
             server_mode: Some("search".into()),
+            via: Some("direct".into()),
         };
         let Value::Object(written) = serde_json::to_value(&full).unwrap() else {
             panic!("not an object")

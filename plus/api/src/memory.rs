@@ -624,6 +624,11 @@ impl RegistryTx for MemoryState {
         Ok(())
     }
 
+    fn set_via(&mut self, server_id: &str, via: Option<&str>) -> Result<(), String> {
+        self.server_mut(server_id)?.fork.via = via.map(String::from);
+        Ok(())
+    }
+
     fn set_declare_client_capabilities(
         &mut self,
         server_id: &str,

@@ -46,7 +46,8 @@
         "job_wait": 600
       },
       "transport": "stdio",
-      "url": null
+      "url": null,
+      "via": "gateway"
     },
     "ok": true,
     "schemaVersion": 1

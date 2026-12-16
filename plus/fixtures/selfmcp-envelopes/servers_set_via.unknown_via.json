@@ -1,0 +1,16 @@
+{
+  "arguments": {
+    "confirm": true,
+    "name": "alpha",
+    "via": "search"
+  },
+  "isError": true,
+  "result": {
+    "error": {
+      "kind": "invalid_arguments",
+      "message": "via must be gateway or direct"
+    }
+  },
+  "text": "invalid_arguments: via must be gateway or direct",
+  "tool": "servers_set_via"
+}

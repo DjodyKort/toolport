@@ -88,6 +88,7 @@ const open = async () => {
 };
 const edits = () => ranArgv().filter((argv) => argv[1] === "edit");
 const modes = () => ranArgv().filter((argv) => argv[1] === "mode");
+const vias = () => ranArgv().filter((argv) => argv[1] === "via");
 const lastToast = () => vi.mocked(toast.success).mock.calls.at(-1)!;
 const undo = () => {
   const action = lastToast()[1]?.action as unknown as { onClick: () => void };
@@ -125,11 +126,12 @@ describe("servers.advanced-mode", () => {
     expect(screen.queryByText(/need you/)).not.toBeInTheDocument();
   });
 
-  it("test02_the_open_row_has_six_settings_with_a_plain_label_and_the_registry_key", async () => {
+  it("test02_the_open_row_has_seven_settings_with_a_plain_label_and_the_registry_key", async () => {
     setup();
     const row = await open();
     for (const [label, key] of [
       ["Tool listing", "mode"],
+      ["Connection", "via"],
       ["Let the server ask me questions", "declareClientCapabilities"],
       ["Pass the server's instructions to the model", "forwardInstructions"],
       ["Run calls one at a time", "serial"],
@@ -140,7 +142,7 @@ describe("servers.advanced-mode", () => {
       expect(within(heading).getByText(key).tagName).toBe("CODE");
     }
     expect(row.getByText(/31 tools in the list/)).toBeInTheDocument();
-    expect(row.getAllByText("When to change it")).toHaveLength(4);
+    expect(row.getAllByText("When to change it")).toHaveLength(5);
   });
 
   it("test03_a_switch_applies_at_once_and_its_toast_undoes_it", async () => {
@@ -200,6 +202,28 @@ describe("servers.advanced-mode", () => {
       expect(modes().at(-1)).toEqual(["server", "mode", "srv-bravo", "auto"]),
     );
     await waitFor(() => expect(row.getByRole("radio", { name: "Auto" })).toBeChecked());
+  });
+
+  it("test04b_direct_entry_only_switches_the_server_off_and_undo_brings_it_back", async () => {
+    setup();
+    const row = await open();
+    await userEvent.click(row.getByRole("radio", { name: "Direct entry only" }));
+    await waitFor(() =>
+      expect(vias()).toEqual([["server", "via", "srv-bravo", "direct"]]),
+    );
+    expect(lastToast()[0]).toBe(
+      "bravo-build: direct entry only. The gateway leaves it switched off.",
+    );
+    expect(await row.findByText(/No gateway connects to it/)).toBeInTheDocument();
+    expect(row.getByRole("radio", { name: "Direct entry only" })).toBeChecked();
+
+    await undo();
+    await waitFor(() =>
+      expect(vias().at(-1)).toEqual(["server", "via", "srv-bravo", "gateway"]),
+    );
+    await waitFor(() =>
+      expect(row.getByRole("radio", { name: "Gateway" })).toBeChecked(),
+    );
   });
 
   it("test05_the_call_limit_is_explained_while_typing_and_saves_only_a_valid_new_value", async () => {

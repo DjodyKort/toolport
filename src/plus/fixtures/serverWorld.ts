@@ -8,6 +8,7 @@ import type {
   InteropData,
   MembershipData,
   ModeData,
+  ServerViaData,
   RestartData,
   RestartGateway,
   ServerInfoData,
@@ -34,6 +35,7 @@ export interface WorldServer {
   env: Array<{ key: string; secret: boolean }>;
   inheritEnv: boolean;
   mode: "auto" | "search";
+  via?: "gateway" | "direct";
   declareClientCapabilities: boolean;
   forwardInstructions: boolean;
   maxRequestTimeoutMs: number | null;
@@ -312,6 +314,7 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
       env: server.env,
       inheritEnv: server.inheritEnv,
       mode: server.mode,
+      via: server.via ?? "gateway",
       declareClientCapabilities: server.declareClientCapabilities,
       forwardInstructions: server.forwardInstructions,
       maxRequestTimeoutMs: server.maxRequestTimeoutMs,
@@ -339,6 +342,26 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
         mode: requested,
         changed,
       } satisfies ModeData,
+    };
+  }
+
+  function via(server: WorldServer, requested: string | undefined): CtlReply {
+    if (requested !== "gateway" && requested !== "direct") {
+      return fail("usage", "via must be gateway or direct");
+    }
+    const direct = requested === "direct";
+    const changed = (server.via ?? "gateway") !== requested || server.enabled === direct;
+    server.via = requested;
+    server.enabled = !direct;
+    return {
+      ok: true,
+      data: {
+        id: server.id,
+        name: server.name,
+        via: requested,
+        enabled: !direct,
+        changed,
+      } satisfies ServerViaData,
     };
   }
 
@@ -767,11 +790,12 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
       if (verb === "ls") {
         const data: ServerListData = {
           defaultAccess,
-          servers: servers.map(({ id, name, enabled, transport }) => ({
+          servers: servers.map(({ id, name, enabled, transport, via }) => ({
             id,
             name,
             enabled,
             transport,
+            via: via ?? "gateway",
           })),
         };
         return { ok: true, data };
@@ -783,6 +807,7 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
       if (verb === "restart") return restart(server, argv);
       if (verb === "uninstall") return uninstall(server, argv);
       if (verb === "mode") return mode(server, argv[3]);
+      if (verb === "via") return via(server, argv[3]);
       if (verb === "edit") return edit(server, argv);
       return fail("usage", `unsupported in the fixture: server ${verb}`);
     },

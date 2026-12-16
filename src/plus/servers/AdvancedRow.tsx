@@ -26,6 +26,7 @@ import {
   setInteropSwitch,
   setSerial,
   setToolListing,
+  setVia,
   type InteropSwitch,
 } from "./commands";
 import type { ServerInfoData } from "./data";
@@ -100,6 +101,66 @@ function ToolListing({
         fallback="Auto"
         change="One server has hundreds of tools that crowd the model's context before you ask anything. Search only keeps them out of the way until they are needed."
         takes="With the next tool list a client asks for. No restart. A client that is already running may need to reconnect to see the change."
+      />
+    </Setting>
+  );
+}
+
+function Connection({
+  value,
+  busy,
+  onChange,
+}: {
+  value: Values["via"];
+  busy: boolean;
+  onChange: (via: Values["via"]) => void;
+}) {
+  const id = useId();
+  const options: Array<[Values["via"], string]> = [
+    ["gateway", "Gateway"],
+    ["direct", "Direct entry only"],
+  ];
+  return (
+    <Setting
+      title="Connection"
+      registryKey="via"
+      titleId={id}
+      control={
+        <div
+          role="radiogroup"
+          aria-labelledby={id}
+          className="inline-flex rounded-md border border-border p-0.5"
+        >
+          {options.map(([via, label]) => (
+            <button
+              key={via}
+              type="button"
+              role="radio"
+              aria-checked={value === via}
+              disabled={busy}
+              onClick={() => value !== via && onChange(via)}
+              className={cn(
+                "h-7 rounded-sm px-2.5 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-60",
+                value === via
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-muted",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      <p className="text-meta text-muted-foreground" aria-live="polite">
+        {value === "direct"
+          ? "No gateway connects to it, so it stays off here. A client gets it as its own entry (client direct add) and signs in to it by itself."
+          : "Clients reach it through the gateway, like any other server."}
+      </p>
+      <Help
+        fallback="Gateway"
+        change="The server refuses Toolport's sign-in, for example Figma, which only admits the clients it approved. Direct entry only keeps the gateway from trying, and the client connects to it itself."
+        takes="At once: the server is switched off, or on again when you go back to Gateway. Access sets, approvals and search do not cover a direct entry."
       />
     </Setting>
   );
@@ -483,6 +544,19 @@ export function AdvancedRow({ server, enabled, health, info }: AdvancedRowProps)
     );
   }
 
+  function chooseVia(via: Values["via"]) {
+    const before = values.via;
+    void applyChange(
+      "the connection",
+      { via },
+      () => setVia(serverId, via),
+      () => chooseVia(before),
+      via === "direct"
+        ? `${server.name}: direct entry only. The gateway leaves it switched off.`
+        : `${server.name}: through the gateway again, and switched on.`,
+    );
+  }
+
   function chooseSwitch(name: InteropSwitch, on: boolean) {
     if (name === "declareClientCapabilities" && running) {
       const current = told && !restartedSince(told.at) ? told : null;
@@ -577,6 +651,7 @@ export function AdvancedRow({ server, enabled, health, info }: AdvancedRowProps)
         busy={busy !== null}
         onChange={chooseMode}
       />
+      <Connection value={values.via} busy={busy !== null} onChange={chooseVia} />
       <SwitchSetting
         name="declareClientCapabilities"
         on={values.declareClientCapabilities}

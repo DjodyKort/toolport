@@ -8,6 +8,7 @@ pub mod mode;
 pub mod package;
 pub mod repo;
 pub mod restart;
+pub mod via;
 
 use serde_json::{json, Value};
 use toolport_plus_api::{
@@ -561,6 +562,7 @@ pub fn list_value(view: Option<&dyn RegistryView>, with_source: bool) -> Result<
                 "name": s.name,
                 "transport": s.text("transport").unwrap_or("stdio"),
                 "enabled": s.enabled,
+                "via": via::of(s),
             });
             if with_source {
                 row["source"] = json!(s.text("source"));
@@ -660,6 +662,7 @@ pub fn info_value(
         "forwardInstructions": server.fork.forward_instructions.unwrap_or(false),
         "serial": server.fork.serial.unwrap_or(false),
         "mode": mode::normalize(server.fork.server_mode.as_deref()),
+        "via": via::of(server),
         "maxRequestTimeoutMs": server.fork.max_request_timeout_ms,
         "toolBudgets": server.fork.tool_budgets.clone().unwrap_or_default(),
         "requestTimeoutMs": timeouts_of(server).request_timeout_ms,

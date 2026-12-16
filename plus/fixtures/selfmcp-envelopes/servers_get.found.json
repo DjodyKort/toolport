@@ -38,7 +38,8 @@
     "source": null,
     "toolBudgets": {},
     "transport": "stdio",
-    "url": null
+    "url": null,
+    "via": "gateway"
   },
   "tool": "servers_get"
 }

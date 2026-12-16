@@ -1,0 +1,7 @@
+{
+  "command": "server via",
+  "dryRun": "none",
+  "name": "servers_set_via",
+  "tier": "write",
+  "toolTier": 3
+}

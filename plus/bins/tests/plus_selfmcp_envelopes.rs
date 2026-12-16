@@ -1080,6 +1080,38 @@ const CASES: &[Case] = &[
             ),
         ],
     ),
+    case(
+        "servers_set_via",
+        &[
+            refused(
+                "refused",
+                "servers_set_via",
+                r#"{"name":"alpha","via":"direct"}"#,
+            ),
+            fails(
+                "unknown_via",
+                "invalid_arguments",
+                "servers_set_via",
+                r#"{"name":"alpha","via":"search","confirm":true}"#,
+            ),
+            fails(
+                "missing",
+                "not_found",
+                "servers_set_via",
+                r#"{"name":"nope","via":"direct","confirm":true}"#,
+            ),
+            write(
+                "direct",
+                "servers_set_via",
+                r#"{"name":"alpha","via":"direct","confirm":true}"#,
+            ),
+            write(
+                "back_to_gateway",
+                "servers_set_via",
+                r#"{"name":"alpha","via":"gateway","confirm":true}"#,
+            ),
+        ],
+    ),
     prepared(
         "access_set_ls",
         folder_routing_world,

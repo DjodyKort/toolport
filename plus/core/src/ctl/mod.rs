@@ -146,6 +146,11 @@ pub const COMMANDS: &[Command] = &[
         server::mode,
     ),
     cmd(
+        &["server", "via"],
+        "Choose whether clients use a server via the gateway or only via a direct client entry, for a server the gateway cannot sign in to: <server> gateway|direct",
+        server::via,
+    ),
+    cmd(
         &["server", "update"],
         "Move servers to another version of their pinned package or GitHub release: the plan shows the exact change, then the pin is rewritten and the server restarts <server>... or --all [--to <version>] [--fetch] [--dry-run] [--plan-hash] [--allow-unverified] [--restart-now|--no-restart], or --undo",
         server_update::run,

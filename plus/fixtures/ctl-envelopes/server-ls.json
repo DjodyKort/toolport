@@ -9,13 +9,15 @@
           "enabled": true,
           "id": "srv-alpha",
           "name": "alpha",
-          "transport": "stdio"
+          "transport": "stdio",
+          "via": "gateway"
         },
         {
           "enabled": false,
           "id": "srv-beta",
           "name": "beta",
-          "transport": "http"
+          "transport": "http",
+          "via": "gateway"
         }
       ]
     },

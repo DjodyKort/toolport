@@ -1,0 +1,47 @@
+{
+  "argv": ["server", "info", "alpha"],
+  "envelope": {
+    "command": "server info",
+    "data": {
+      "accessSets": ["default"],
+      "args": [],
+      "command": "<MOCK>",
+      "cwd": null,
+      "declareClientCapabilities": false,
+      "disabledTools": [],
+      "enabled": false,
+      "env": [
+        {
+          "key": "API_KEY",
+          "secret": true
+        }
+      ],
+      "forwardInstructions": false,
+      "id": "srv-alpha",
+      "inheritEnv": true,
+      "interop": {
+        "bridgeBaseMs": 600000,
+        "bridgeCeilingMs": 600000,
+        "bridgeGraceMs": 60000,
+        "bridgeSetBy": null,
+        "defaultLimitMs": 3600000,
+        "defaultRequestTimeoutMs": 30000,
+        "otherLongest": null,
+        "pendingRedeclare": false
+      },
+      "maxRequestTimeoutMs": null,
+      "mode": "auto",
+      "name": "alpha",
+      "requestTimeoutMs": null,
+      "serial": false,
+      "source": null,
+      "toolBudgets": {},
+      "transport": "stdio",
+      "url": null,
+      "via": "direct"
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

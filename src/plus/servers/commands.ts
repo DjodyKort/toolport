@@ -13,6 +13,7 @@ import type {
   PackageUpdatePlanData,
   ProbeData,
   ReachData,
+  ServerViaData,
   RepoCheckData,
   RepoDoneData,
   RepoPlanData,
@@ -65,6 +66,9 @@ const SWITCH_FLAG: Record<InteropSwitch, string> = {
 
 export const setToolListing = (key: string, mode: "auto" | "search") =>
   ctlData<ModeData>(["server", "mode", key, mode]);
+
+export const setVia = (key: string, via: "gateway" | "direct") =>
+  ctlData<ServerViaData>(["server", "via", key, via]);
 
 export const setInteropSwitch = (key: string, name: InteropSwitch, on: boolean) =>
   ctlData<EditData>(["server", "edit", key, SWITCH_FLAG[name], on ? "on" : "off"]);
