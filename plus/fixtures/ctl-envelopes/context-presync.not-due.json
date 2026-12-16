@@ -3,6 +3,7 @@
   "envelope": {
     "command": "context presync",
     "data": {
+      "bundles": null,
       "nextAfter": 0,
       "ran": false,
       "reason": "interval not passed"
