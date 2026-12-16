@@ -83,7 +83,10 @@ supports and keep the returned secret in the vault. This does not unblock Figma.
 3. Figma set up with it: `figma-cf` and `figma-personal` direct to Claude Code, `odoo-work`
    on `figma: cf`; sign in to each with `claude mcp login <name>` in a terminal.
 4. google-docs renamed onto the model.
-5. The registration side fix.
+5. The registration side fix: when a server's metadata leaves `none` out of
+   `token_endpoint_auth_methods_supported`, dynamic registration asks for a confidential
+   client (`client_secret_post`, else `client_secret_basic`). The issued secret is kept in
+   the vaulted OAuth state and sent on the code exchange and every refresh. Done.
 
 ## Decisions
 

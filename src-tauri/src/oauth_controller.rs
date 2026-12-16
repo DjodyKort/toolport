@@ -429,6 +429,7 @@ pub(crate) fn authenticate_with(
                 result.scope,
                 result.issued_at,
                 result.expires_at,
+                result.client_secret,
             )
             .map_err(|error| could_not_finish_sign_in(&error))?;
             crate::secrets::set_secret(

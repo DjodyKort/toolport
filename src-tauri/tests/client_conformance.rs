@@ -277,6 +277,7 @@ fn downstream_oauth_expiry_refreshes_once_and_revocation_fails_closed() {
         None,
         1,
         None,
+        None,
     )
     .unwrap();
     let mut downstream = remote::connect_remote(&server).unwrap();

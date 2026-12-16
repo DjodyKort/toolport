@@ -13,7 +13,7 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Shared cancellation gate. Holding the gate across browser launch or credential
@@ -90,6 +90,44 @@ pub struct AuthResult {
     /// Scope set requested for this authorization. Persisted so a later runtime
     /// challenge can add to it without dropping previously granted access.
     pub scope: Option<String>,
+    /// Set when dynamic registration made a confidential client, because the server
+    /// accepts no public one; every later token request must carry it.
+    pub client_secret: Option<RegisteredSecret>,
+}
+
+/// The secret a dynamic registration issued, with the method the server accepts it by.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RegisteredSecret {
+    pub secret: String,
+    /// RFC 8414 identifier: `client_secret_post` or `client_secret_basic`.
+    pub method: String,
+}
+
+impl RegisteredSecret {
+    fn method(&self) -> Result<ClientAuthMethod, String> {
+        ClientAuthMethod::parse(&self.method)
+            .filter(|m| m.is_implemented())
+            .ok_or_else(|| format!("unsupported stored client auth method {}", self.method))
+    }
+}
+
+/// Token-request fields for the client: only `client_id` for a public client, or
+/// the registered secret by its method.
+fn client_fields<'a>(
+    client_id: &'a str,
+    secret: Option<&'a RegisteredSecret>,
+) -> Result<ClientAuthentication<'a>, String> {
+    match secret {
+        None => Ok(ClientAuthentication {
+            authorization: None,
+            form_fields: vec![("client_id", client_id)],
+        }),
+        Some(registered) => Ok(client_authentication(
+            registered.method()?,
+            client_id,
+            &registered.secret,
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1207,14 +1245,35 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
 #[derive(Deserialize)]
 struct DcrResponse {
     client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+/// How to register: as a public client (`None`), unless the server advertises
+/// token-endpoint methods and `none` is not among them. Then a confidential
+/// client by a secret method it does accept, post preferred over basic.
+fn registration_auth_method(advertised: Option<&[String]>) -> Option<ClientAuthMethod> {
+    let list = advertised.filter(|list| !list.is_empty())?;
+    if list.iter().any(|m| m.trim() == "none") {
+        return None;
+    }
+    [
+        ClientAuthMethod::ClientSecretPost,
+        ClientAuthMethod::ClientSecretBasic,
+    ]
+    .into_iter()
+    .find(|wanted| list.iter().any(|m| m.trim() == wanted.as_str()))
 }
 
 fn register_client(
     registration_endpoint: &str,
     redirect_uri: &str,
+    method: Option<ClientAuthMethod>,
     block_private: bool,
-) -> Result<String, String> {
-    let body = dcr_request_body(redirect_uri);
+) -> Result<(String, Option<RegisteredSecret>), String> {
+    let body = dcr_request_body(redirect_uri, method);
     let resp: DcrResponse = agent_no_redirect(block_private)
         .post(registration_endpoint)
         .send_json(body)
@@ -1225,16 +1284,49 @@ fn register_client(
         .limit(MAX_RESPONSE_BYTES)
         .read_json()
         .map_err(|e| e.to_string())?;
-    Ok(resp.client_id)
+    let secret = registered_secret(resp.client_secret, resp.token_endpoint_auth_method, method)?;
+    Ok((resp.client_id, secret))
 }
 
-fn dcr_request_body(redirect_uri: &str) -> serde_json::Value {
+/// The secret to keep from a registration response. The server may answer with
+/// another method than asked (RFC 7591 §3.2.1); a confidential registration that
+/// comes back without a secret cannot be used.
+fn registered_secret(
+    secret: Option<String>,
+    granted: Option<String>,
+    asked: Option<ClientAuthMethod>,
+) -> Result<Option<RegisteredSecret>, String> {
+    let granted = granted
+        .as_deref()
+        .map(str::trim)
+        .or(asked.map(ClientAuthMethod::as_str))
+        .unwrap_or("none");
+    if granted == "none" {
+        return Ok(None);
+    }
+    let method = ClientAuthMethod::parse(granted)
+        .filter(|m| m.is_implemented())
+        .ok_or_else(|| {
+            format!("dynamic registration granted {granted}, which Toolport cannot use")
+        })?;
+    match secret.filter(|s| !s.is_empty()) {
+        Some(secret) => Ok(Some(RegisteredSecret {
+            secret,
+            method: method.as_str().to_string(),
+        })),
+        None => Err(format!(
+            "dynamic registration granted {granted} but returned no client_secret"
+        )),
+    }
+}
+
+fn dcr_request_body(redirect_uri: &str, method: Option<ClientAuthMethod>) -> serde_json::Value {
     serde_json::json!({
         "client_name": "Toolport",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": method.map_or("none", ClientAuthMethod::as_str),
         // Toolport uses an RFC 8252 loopback redirect with an OS-assigned port,
         // so it is a native public client rather than an OIDC web client.
         "application_type": "native"
@@ -1336,32 +1428,40 @@ fn requested_scope(advertised: Option<String>) -> Option<String> {
     advertised
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exchange_code(
     token_endpoint: &str,
     client_id: &str,
+    client_secret: Option<&RegisteredSecret>,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
     resource: &str,
     block_private: bool,
 ) -> Result<Tokens, String> {
-    let resp: TokenResponse = agent_no_redirect(block_private)
-        .post(token_endpoint)
-        .send_form([
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", client_id),
-            ("code_verifier", verifier),
-            ("resource", resource),
-        ])
+    let client = client_fields(client_id, client_secret)?;
+    let hide = |e: String| redact_secret(&e, client_secret.map_or("", |s| s.secret.as_str()));
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+        ("resource", resource),
+    ];
+    form.extend_from_slice(&client.form_fields);
+    let mut request = agent_no_redirect(block_private).post(token_endpoint);
+    if let Some(header) = &client.authorization {
+        request = request.set_header("Authorization", header);
+    }
+    let resp: TokenResponse = request
+        .send_form(form)
         .retain_status_body()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| hide(e.to_string()))?
         .into_body()
         .with_config()
         .limit(MAX_RESPONSE_BYTES)
         .read_json()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| hide(e.to_string()))?;
     debug_log(&format!(
         "token response: refresh_token={} expires_in={:?}",
         resp.refresh_token.is_some(),
@@ -1376,6 +1476,7 @@ fn exchange_code(
 pub fn refresh(
     token_endpoint: &str,
     client_id: &str,
+    client_secret: Option<&RegisteredSecret>,
     refresh_token: &str,
     resource: Option<&str>,
     block_private: bool,
@@ -1384,16 +1485,20 @@ pub fn refresh(
     // public boundary so legacy vaulted state and direct callers cannot bypass
     // the TLS rule enforced during discovery.
     require_https(token_endpoint, "token endpoint")?;
+    let client = client_fields(client_id, client_secret)?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
-        ("client_id", client_id),
     ];
+    form.extend_from_slice(&client.form_fields);
     if let Some(r) = resource {
         form.push(("resource", r));
     }
-    let resp: TokenResponse = agent_no_redirect(block_private)
-        .post(token_endpoint)
+    let mut request = agent_no_redirect(block_private).post(token_endpoint);
+    if let Some(header) = &client.authorization {
+        request = request.set_header("Authorization", header);
+    }
+    let resp: TokenResponse = request
         .send_form(form)
         .retain_status_body()
         .map_err(|e| match e {
@@ -1421,7 +1526,10 @@ pub fn refresh(
                     "OAuth token endpoint returned status code 400".to_string()
                 }
             }
-            other => other.to_string(),
+            other => redact_secret(
+                &other.to_string(),
+                client_secret.map_or("", |s| s.secret.as_str()),
+            ),
         })?
         .into_body()
         .with_config()
@@ -1858,11 +1966,14 @@ pub(crate) fn authenticate_cancellable(
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     debug_log(&format!("callback listening on {redirect_uri}"));
 
-    let client_id = match select_client_registration(&endpoints)? {
-        ClientRegistration::MetadataDocument => CLIENT_ID_METADATA_URL.to_string(),
-        ClientRegistration::Dynamic(registration_endpoint) => {
-            register_client(registration_endpoint, &redirect_uri, block_private)?
-        }
+    let (client_id, client_secret) = match select_client_registration(&endpoints)? {
+        ClientRegistration::MetadataDocument => (CLIENT_ID_METADATA_URL.to_string(), None),
+        ClientRegistration::Dynamic(registration_endpoint) => register_client(
+            registration_endpoint,
+            &redirect_uri,
+            registration_auth_method(endpoints.token_endpoint_auth_methods_supported.as_deref()),
+            block_private,
+        )?,
     };
     debug_log(&format!(
         "client_id='{client_id}' (len {})",
@@ -1911,6 +2022,7 @@ pub(crate) fn authenticate_cancellable(
     let tokens = match exchange_code(
         &endpoints.token_endpoint,
         &client_id,
+        client_secret.as_ref(),
         &redirect_uri,
         &code,
         &verifier,
@@ -1936,6 +2048,7 @@ pub(crate) fn authenticate_cancellable(
         client_id,
         issuer: endpoints.issuer,
         scope,
+        client_secret,
     })
 }
 
@@ -2286,8 +2399,85 @@ mod tests {
     }
 
     #[test]
+    fn registration_stays_public_unless_the_server_refuses_public_clients() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(registration_auth_method(None), None);
+        assert_eq!(registration_auth_method(Some(&[])), None);
+        assert_eq!(
+            registration_auth_method(Some(&list(&["none", "client_secret_post"]))),
+            None
+        );
+        assert_eq!(
+            registration_auth_method(Some(&list(&["client_secret_basic", "client_secret_post"]))),
+            Some(ClientAuthMethod::ClientSecretPost)
+        );
+        assert_eq!(
+            registration_auth_method(Some(&list(&["client_secret_basic"]))),
+            Some(ClientAuthMethod::ClientSecretBasic)
+        );
+        assert_eq!(
+            registration_auth_method(Some(&list(&["private_key_jwt"]))),
+            None
+        );
+        let body = dcr_request_body(
+            "http://127.0.0.1:1/callback",
+            Some(ClientAuthMethod::ClientSecretPost),
+        );
+        assert_eq!(body["token_endpoint_auth_method"], "client_secret_post");
+    }
+
+    #[test]
+    fn a_registration_keeps_the_secret_by_the_method_the_server_granted() {
+        let post = Some(ClientAuthMethod::ClientSecretPost);
+        assert!(registered_secret(None, None, None).unwrap().is_none());
+        assert!(
+            registered_secret(Some("s".into()), Some("none".into()), post)
+                .unwrap()
+                .is_none()
+        );
+        let kept = registered_secret(Some("s".into()), Some("client_secret_basic".into()), post)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.secret.as_str(), kept.method.as_str()),
+            ("s", "client_secret_basic")
+        );
+        let kept = registered_secret(Some("s".into()), None, post)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.method, "client_secret_post");
+        let Err(error) = registered_secret(None, None, post) else {
+            panic!("a confidential registration without a secret must fail");
+        };
+        assert!(error.contains("no client_secret"), "{error}");
+    }
+
+    #[test]
+    fn a_confidential_client_sends_its_secret_and_a_public_one_only_its_id() {
+        let public = client_fields("id", None).unwrap();
+        assert_eq!(public.form_fields, vec![("client_id", "id")]);
+        assert!(public.authorization.is_none());
+        let post = RegisteredSecret {
+            secret: "s".into(),
+            method: "client_secret_post".into(),
+        };
+        let fields = client_fields("id", Some(&post)).unwrap();
+        assert_eq!(
+            fields.form_fields,
+            vec![("client_id", "id"), ("client_secret", "s")]
+        );
+        let basic = RegisteredSecret {
+            secret: "s".into(),
+            method: "client_secret_basic".into(),
+        };
+        let fields = client_fields("id", Some(&basic)).unwrap();
+        assert!(fields.form_fields.is_empty());
+        assert!(fields.authorization.unwrap().starts_with("Basic "));
+    }
+
+    #[test]
     fn dcr_identifies_the_loopback_client_as_native() {
-        let body = dcr_request_body("http://127.0.0.1:41789/callback");
+        let body = dcr_request_body("http://127.0.0.1:41789/callback", None);
         assert_eq!(body["application_type"], "native");
         assert_eq!(body["token_endpoint_auth_method"], "none");
         assert_eq!(
@@ -3367,6 +3557,7 @@ mod tests {
         let err = match refresh(
             "http://auth.example.com/token",
             "client",
+            None,
             "refresh-token-value",
             None,
             true,

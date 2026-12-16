@@ -63,6 +63,10 @@ struct OAuthState {
     /// Optional because OAuth providers are allowed to omit the lifetime.
     #[serde(default)]
     expires_at: Option<u64>,
+    /// Secret of a confidential client from dynamic registration, for a server
+    /// that accepts no public client. Lives in the vaulted state like the refresh token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<oauth::RegisteredSecret>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,6 +124,7 @@ pub fn store_oauth_state(
     scope: Option<String>,
     issued_at: u64,
     expires_at: Option<u64>,
+    client_secret: Option<oauth::RegisteredSecret>,
 ) -> Result<(), String> {
     let state = OAuthState {
         issuer,
@@ -130,6 +135,7 @@ pub fn store_oauth_state(
         scope,
         issued_at: Some(issued_at),
         expires_at,
+        client_secret,
     };
     let json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
     secrets::set_secret(server_id, STATE_KEY, &json)
@@ -853,6 +859,7 @@ fn refresh_token_under_lock(
     let tokens = oauth::refresh(
         token_endpoint,
         &state.client_id,
+        state.client_secret.as_ref(),
         rt,
         state.resource.as_deref(),
         block_private,
@@ -893,6 +900,7 @@ fn refresh_token_under_lock(
         scope: state.scope,
         issued_at: Some(tokens.issued_at),
         expires_at: tokens.expires_at,
+        client_secret: state.client_secret,
     };
     let json = serde_json::to_string(&new_state).map_err(|e| e.to_string())?;
     let token = RefreshedToken {
@@ -998,6 +1006,7 @@ fn reauthorize_for_scope(
         result.scope,
         result.issued_at,
         result.expires_at,
+        result.client_secret,
     )?;
     secrets::set_secret(server_id, secrets::HTTP_AUTH_KEY, &result.access_token)?;
     Ok(RefreshedToken {
@@ -2614,6 +2623,7 @@ mod tests {
             scope: None,
             issued_at: Some(1_000),
             expires_at,
+            client_secret: None,
         }
     }
 
@@ -2867,6 +2877,7 @@ mod tests {
                 scope: None,
                 issued_at: Some(1),
                 expires_at: Some(2),
+                client_secret: None,
             };
             secrets::set_secret(
                 "rotation",
@@ -2936,6 +2947,7 @@ mod tests {
                                 None,
                                 10,
                                 Some(u64::MAX / 2),
+                                None,
                             )
                             .unwrap();
                             secrets::set_secret("rotation", secrets::HTTP_AUTH_KEY, "signed-in")
@@ -3877,7 +3889,7 @@ mod tests {
                     .respond(tiny_http::Response::from_string(body).with_status_code(code))
                     .unwrap();
             });
-            let error = oauth::refresh(&url, "client", "secret-token", None, false)
+            let error = oauth::refresh(&url, "client", None, "secret-token", None, false)
                 .err()
                 .unwrap();
             worker.join().unwrap();
@@ -4077,6 +4089,7 @@ mod tests {
             scope: Some("files:read".into()),
             issued_at: Some(1_000),
             expires_at,
+            client_secret: None,
         }
     }
 
