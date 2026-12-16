@@ -1,7 +1,6 @@
 # Design: accounts per server
 
-Status: approved 2026-12-16. Phases 1 (`via`) and 2 (`account`, bundle `accounts`) are built;
-the phases below say what follows.
+Status: approved 2026-12-16. All five phases are built.
 
 ## Problem
 
@@ -81,8 +80,11 @@ supports and keep the returned secret in the vault. This does not unblock Figma.
 2. `account` on servers and `accounts:` in bundles, with lint (invalid names) and apply notes
    (unknown group or account, a gateway account). Done.
 3. Figma set up with it: `figma-cf` and `figma-personal` direct to Claude Code, `odoo-work`
-   on `figma: cf`; sign in to each with `claude mcp login <name>` in a terminal.
-4. google-docs renamed onto the model.
+   on `figma: cf`; sign in to each with `claude mcp login <name>` in a terminal. Done; the
+   sign-ins are the user's.
+4. google-docs onto the model: `google-docs-mcp` is named `google-docs-personal` (id and
+   token kept), accounts `google-docs/personal` and `google-docs/cf`. Both stay on the
+   gateway, so no bundle picks between them per folder. Done.
 5. The registration side fix: when a server's metadata leaves `none` out of
    `token_endpoint_auth_methods_supported`, dynamic registration asks for a confidential
    client (`client_secret_post`, else `client_secret_basic`). The issued secret is kept in
