@@ -1,0 +1,21 @@
+{
+  "argv": [
+    "server",
+    "edit",
+    "gamma",
+    "--account",
+    "none"
+  ],
+  "envelope": {
+    "command": "server edit",
+    "data": {
+      "changed": [
+        "account"
+      ],
+      "id": "gamma"
+    },
+    "ok": true,
+    "schemaVersion": 1
+  },
+  "exitCode": 0
+}

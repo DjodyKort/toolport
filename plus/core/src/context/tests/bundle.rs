@@ -256,3 +256,29 @@ fn add_from_a_folder_reads_only_the_keys_a_bundle_owns() {
     assert_eq!(edit.agents_off, list(&["bot"]));
     assert!(edit.description.is_none() && edit.bind.is_none());
 }
+
+#[test]
+fn accounts_parse_per_group_and_lint_refuses_an_invalid_name() {
+    let parsed = bundle::parse(
+        "work",
+        "format: 1\naccounts:\n  figma: cf\n  google-docs: cf\n",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.accounts,
+        vec![
+            ("figma".to_string(), "cf".to_string()),
+            ("google-docs".to_string(), "cf".to_string())
+        ]
+    );
+    assert!(bundle::lint("work", "format: 1\naccounts:\n  figma: cf\n").is_empty());
+    let issues = bundle::lint("work", "format: 1\naccounts:\n  figma: Codeforward\n");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        (issues[0].level, issues[0].key.as_str()),
+        ("error", "accounts.figma")
+    );
+    assert!(bundle::parse("work", "accounts: [figma]\n")
+        .unwrap_err()
+        .contains("figma: cf"));
+}

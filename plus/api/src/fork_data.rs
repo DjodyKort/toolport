@@ -114,6 +114,11 @@ pub struct ForkServerFields {
     /// `toolport_plus::servers::via`). Absent means through the gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// `<group>/<name>`, e.g. `figma/cf`: the server is one account of a service that has
+    /// several (see `toolport_plus::servers::account`). A bundle's `accounts` picks one per
+    /// folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Seconds as they are stored: a whole number stays one, so a round trip leaves it as written.
@@ -127,9 +132,10 @@ pub fn budget_number(seconds: f64) -> Result<Number, String> {
 impl ForkServerFields {
     pub const SERVER_MODE_KEY: &'static str = "serverMode";
     pub const VIA_KEY: &'static str = "via";
+    pub const ACCOUNT_KEY: &'static str = "account";
 
     /// The registry keys these fields occupy on a server entry.
-    pub const KEYS: [&'static str; 11] = [
+    pub const KEYS: [&'static str; 12] = [
         "plus",
         "mcpmSource",
         "mcpmOauth",
@@ -141,6 +147,7 @@ impl ForkServerFields {
         "serial",
         Self::SERVER_MODE_KEY,
         Self::VIA_KEY,
+        Self::ACCOUNT_KEY,
     ];
 
     /// Reads the fork keys out of a server entry's unknown fields. Fails, and
@@ -385,6 +392,7 @@ mod tests {
             serial: Some(true),
             server_mode: Some("search".into()),
             via: Some("direct".into()),
+            account: Some("figma/cf".into()),
         };
         let Value::Object(written) = serde_json::to_value(&full).unwrap() else {
             panic!("not an object")

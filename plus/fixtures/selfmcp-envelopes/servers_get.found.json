@@ -5,6 +5,7 @@
   "isError": false,
   "result": {
     "accessSets": ["default"],
+    "account": null,
     "args": [],
     "command": "<MOCK>",
     "cwd": null,

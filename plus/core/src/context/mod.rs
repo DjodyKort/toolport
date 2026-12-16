@@ -2,6 +2,7 @@
 //! explicit roots, a data directory and the host, so tests run in temp dirs and nothing reads `$HOME`.
 
 pub mod bundle;
+pub mod bundle_accounts;
 pub mod bundle_apply;
 pub mod bundle_controls;
 pub mod bundle_io;

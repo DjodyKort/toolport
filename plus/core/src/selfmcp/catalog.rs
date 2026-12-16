@@ -1523,7 +1523,7 @@ pub const TOOLS: &[ToolDef] = &[
         "servers_update_config",
         3,
         Always,
-        "Patch a server's configuration, including plain env entries, inheritEnv and maxRequestTimeoutMs (milliseconds, 1 to 86400000; null restores the default) and toolBudgets (seconds per tool name, 0 to 86400 exclusive; null removes one) and serial (true: the gateway sends the server one call at a time)",
+        "Patch a server's configuration, including plain env entries, inheritEnv and maxRequestTimeoutMs (milliseconds, 1 to 86400000; null restores the default) and toolBudgets (seconds per tool name, 0 to 86400 exclusive; null removes one) and serial (true: the gateway sends the server one call at a time) and account (<group>/<name> such as figma/cf when the server is one of several accounts of a service; null or none removes it)",
         [
             NAME,
             p(

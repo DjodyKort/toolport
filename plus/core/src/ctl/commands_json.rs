@@ -351,6 +351,7 @@ pub(super) const META: &[(&str, Meta)] = &[
     ("server edit", m("--max-request-timeout-ms", Str, "Longest a call to a local server may run while it keeps reporting progress, in milliseconds (1 to 86400000), or default")),
     ("server edit", m("--serial", Bool, "Send this server one call at a time, in the order they arrive (for a server that cannot interleave calls)")),
     ("server edit", m("--no-serial", Bool, "Let calls to this server run at the same time again")),
+    ("server edit", m("--account", Str, "Mark the server as one account of a service with several, as <group>/<name> such as figma/cf; a bundle's accounts picks one per folder. none removes it")),
     ("server edit", m("--tool-budget", Str, "Longest a call to one tool may run, as <tool>=<seconds> (up to 86400), or <tool>=default to remove it (repeatable)").repeats()),
     ("compression presets", m("--refresh", Bool, "Re-snapshot the presets from the installed engine")),
     ("compression presets", m("--dry-run", Bool, "Show the plan and change nothing")),

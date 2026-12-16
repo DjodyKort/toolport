@@ -6,6 +6,7 @@
       "defaultAccess": null,
       "servers": [
         {
+          "account": null,
           "enabled": true,
           "id": "srv-alpha",
           "name": "alpha",
@@ -13,6 +14,7 @@
           "via": "gateway"
         },
         {
+          "account": null,
           "enabled": false,
           "id": "srv-beta",
           "name": "beta",

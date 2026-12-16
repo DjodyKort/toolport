@@ -4,6 +4,7 @@
     "command": "server info",
     "data": {
       "accessSets": ["default"],
+      "account": null,
       "args": ["y"],
       "command": "/bin/true",
       "cwd": null,

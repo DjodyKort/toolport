@@ -3,6 +3,7 @@
 //! implements them); what this layer adds is the plain-env rules, `inherit_env`, access-set
 //! membership and the restart through the gateway.
 
+pub mod account;
 pub mod env;
 pub mod mode;
 pub mod package;
@@ -130,6 +131,8 @@ pub struct Patch {
     pub max_request_timeout_ms: Option<Option<u64>>,
     /// Seconds per original tool name; `None` removes that tool's entry.
     pub tool_budgets: Vec<(String, Option<f64>)>,
+    /// `Some(None)` removes the account; a value is already in stored form (`account::parse`).
+    pub account: Option<Option<String>>,
 }
 
 /// The call limit as a surface gives it: milliseconds, or `default` for none.
@@ -363,6 +366,19 @@ fn apply_switches(
         tx.set_declare_client_capabilities(server_id, on)
             .map_err(ServerError::Rejected)?;
     }
+    if let Some(account) = &patch.account {
+        if let Some(wanted) = account {
+            let all = tx.servers().map_err(ServerError::Rejected)?;
+            if let Some(other) = account::holder(&all, wanted, server_id) {
+                return Err(ServerError::Rejected(format!(
+                    "account {wanted} is already {}'s; give this server another name in the group",
+                    other.name
+                )));
+            }
+        }
+        tx.set_account(server_id, account.as_deref())
+            .map_err(ServerError::Rejected)?;
+    }
     Ok(())
 }
 
@@ -563,6 +579,7 @@ pub fn list_value(view: Option<&dyn RegistryView>, with_source: bool) -> Result<
                 "transport": s.text("transport").unwrap_or("stdio"),
                 "enabled": s.enabled,
                 "via": via::of(s),
+                "account": s.fork.account,
             });
             if with_source {
                 row["source"] = json!(s.text("source"));
@@ -663,6 +680,7 @@ pub fn info_value(
         "serial": server.fork.serial.unwrap_or(false),
         "mode": mode::normalize(server.fork.server_mode.as_deref()),
         "via": via::of(server),
+        "account": server.fork.account,
         "maxRequestTimeoutMs": server.fork.max_request_timeout_ms,
         "toolBudgets": server.fork.tool_budgets.clone().unwrap_or_default(),
         "requestTimeoutMs": timeouts_of(server).request_timeout_ms,

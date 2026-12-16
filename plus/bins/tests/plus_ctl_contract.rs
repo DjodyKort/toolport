@@ -1279,6 +1279,24 @@ const CASES: &[Case] = &[
                 "serial-removed",
                 &["server", "edit", "gamma", "--no-serial"],
             ),
+            apply(
+                "account",
+                &["server", "edit", "gamma", "--account", "figma/cf"],
+            ),
+            read("account-info", &["server", "info", "gamma"]),
+            usage(
+                "account-invalid",
+                &["server", "edit", "gamma", "--account", "Figma"],
+            ),
+            read(
+                "account-taken",
+                &["server", "edit", "alpha", "--account", "figma/cf"],
+            )
+            .exit(1),
+            apply(
+                "account-removed",
+                &["server", "edit", "gamma", "--account", "none"],
+            ),
             usage("usage", &["server", "edit"]),
         ],
     ),

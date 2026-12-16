@@ -40,6 +40,7 @@ function info(extra: Partial<ServerInfoData> = {}): ServerInfoData {
     inheritEnv: false,
     mode: "auto",
     via: "gateway",
+    account: null,
     declareClientCapabilities: false,
     forwardInstructions: false,
     maxRequestTimeoutMs: null,

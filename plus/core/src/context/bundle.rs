@@ -12,7 +12,7 @@ pub const FORMAT: u64 = 1;
 /// Per plugin id, its knobs as text pairs.
 pub type PluginKnobs = Vec<(String, Vec<(String, String)>)>;
 
-const TOP_KEYS: [&str; 12] = [
+const TOP_KEYS: [&str; 13] = [
     "format",
     "name",
     "description",
@@ -25,6 +25,7 @@ const TOP_KEYS: [&str; 12] = [
     "agents",
     "memory",
     "bind",
+    "accounts",
 ];
 const SKILLS_KEYS: [&str; 3] = ["off", "name_only", "allow"];
 const PLUGINS_KEYS: [&str; 2] = ["off", "config"];
@@ -55,6 +56,9 @@ pub struct Bundle {
     /// `memory.off`: auto memory is turned off in the folder (`autoMemoryEnabled: false`).
     pub memory_off: bool,
     pub bind: Vec<String>,
+    /// `accounts`: per group, the one account this folder uses (`figma: cf`). The direct entries
+    /// of the group's other accounts are denied here (see `bundle_accounts`).
+    pub accounts: Vec<(String, String)>,
     /// `skills:` was the plain list of the old `default.yaml`, read as `skills.allow`.
     pub legacy_list: bool,
     pub doc: Mapping,
@@ -149,6 +153,21 @@ pub fn plugins_config(node: Option<&Yaml>) -> Result<PluginKnobs, String> {
     Ok(out)
 }
 
+fn accounts(doc: &Mapping) -> Result<Vec<(String, String)>, String> {
+    const SHAPE: &str = "accounts maps a group to one account name, such as figma: cf";
+    match doc.get(key("accounts")) {
+        None | Some(Yaml::Null) => Ok(Vec::new()),
+        Some(Yaml::Mapping(map)) => map
+            .iter()
+            .map(|(group, name)| match (group, name) {
+                (Yaml::String(group), Yaml::String(name)) => Ok((group.clone(), name.clone())),
+                _ => Err(SHAPE.to_string()),
+            })
+            .collect(),
+        Some(_) => Err(SHAPE.to_string()),
+    }
+}
+
 pub fn parse(name: &str, text: &str) -> Result<Bundle, String> {
     let value: Yaml = serde_yaml::from_str(text).map_err(|e| format!("not valid YAML: {e}"))?;
     let doc = match value {
@@ -209,6 +228,7 @@ pub fn parse(name: &str, text: &str) -> Result<Bundle, String> {
             Some(_) => return Err("memory.off must be true or false".into()),
         },
         bind: strings(&doc, &["bind"])?,
+        accounts: accounts(&doc)?,
         legacy_list,
         doc,
     })
@@ -374,6 +394,11 @@ pub fn lint_with(name: &str, text: &str, registry: &Registry) -> Vec<Issue> {
                 "dirs.add",
                 format!("{dir} must be an absolute path or start with ~/"),
             ));
+        }
+    }
+    for (group, name) in &bundle.accounts {
+        if let Err(e) = crate::servers::account::parse(&format!("{group}/{name}")) {
+            out.push(issue("error", &format!("accounts.{group}"), e));
         }
     }
     repeated(&bundle.mcp_deny, "mcp.deny", &mut out);

@@ -1,6 +1,7 @@
 # Design: accounts per server
 
-Status: approved 2026-12-16. Phase 1 (`via`) is built; the phases below say what follows.
+Status: approved 2026-12-16. Phases 1 (`via`) and 2 (`account`, bundle `accounts`) are built;
+the phases below say what follows.
 
 ## Problem
 
@@ -51,12 +52,16 @@ Small, on top of what exists; no new storage for tokens.
    switches it on. `server ls` shows it as `direct`, or `direct+on` when someone switched it
    on again. The name is `via` because "reach" already means which access sets and clients
    reach a server (`client reach`).
-2. **`account` on a server.** An optional pair `{group, name}`, e.g. `figma`/`cf`. Entry
-   and server names stay `<group>-<name>`. `server ls` groups by it, and `context status`
-   reports per folder which account of each group it reaches.
-3. **Bundles name accounts, not entries.** `accounts: {figma: cf}` in a bundle denies every
-   other account of the group in that folder (`mcp.deny` underneath, so nothing new is
-   written to Claude Code). `odoo-work` gets `figma: cf`, `google-docs: cf`.
+2. **`account` on a server.** `<group>/<name>`, e.g. `figma/cf`, set with
+   `server edit --account figma/cf` (`none` removes it) or `servers_update_config` with
+   `account`. One account belongs to one server: a second claim is refused. `server ls` and
+   `server info` show it. Server names stay free; `<group>-<name>` is the convention.
+3. **Bundles name accounts, not entries.** `accounts: {figma: cf}` in a bundle denies the
+   Claude Code direct entries of every other account of the group in that folder
+   (`deniedMcpServers`, the key `mcp.deny` already writes; the entry names come from
+   `plus.directEntries.claude-code`, else the server name). A gateway account cannot be
+   denied per folder: apply says so and points at the folder's access set. Unknown groups
+   and accounts are reported, not guessed. `odoo-work` gets `figma: cf`.
 4. **The default outside bundles.** Denies cannot be undone per folder, so the personal
    account is the user-wide default and work folders deny it through their bundle; the
    Codeforward account is reachable everywhere. If that is too loose: the Codeforward
@@ -73,8 +78,8 @@ supports and keep the returned secret in the vault. This does not unblock Figma.
 
 1. `via: direct` (registry field, switched off so no gateway connects, CLI, self-MCP and the
    Advanced row, tests). Done.
-2. `account` on servers and `accounts:` in bundles, with lint (unknown group, two accounts
-   reachable, none reachable), tests.
+2. `account` on servers and `accounts:` in bundles, with lint (invalid names) and apply notes
+   (unknown group or account, a gateway account). Done.
 3. Figma set up with it: `figma-cf` and `figma-personal` direct to Claude Code, `odoo-work`
    on `figma: cf`; sign in to each with `claude mcp login <name>` in a terminal.
 4. google-docs renamed onto the model.

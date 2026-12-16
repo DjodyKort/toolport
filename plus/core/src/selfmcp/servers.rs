@@ -12,13 +12,13 @@ use crate::access::{finish, note, step, Draft};
 use crate::args::{flag, flag_or, list, str_arg};
 use crate::servers::env::{Change, Refusal};
 use crate::servers::restart::{self, RestartArgs};
-use crate::servers::{self, mode, via, Patch, ServerError, UninstallArgs};
+use crate::servers::{self, account, mode, via, Patch, ServerError, UninstallArgs};
 
 type Outcome = Result<Value, ToolError>;
 
 const MAX_RESTART_WAIT: Duration = Duration::from_secs(60);
 
-const CONFIG_KEYS: [&str; 12] = [
+const CONFIG_KEYS: [&str; 13] = [
     "command",
     "args",
     "env",
@@ -31,6 +31,7 @@ const CONFIG_KEYS: [&str; 12] = [
     "maxRequestTimeoutMs",
     "toolBudgets",
     "serial",
+    "account",
 ];
 
 fn invalid(message: impl Into<String>) -> ToolError {
@@ -318,7 +319,18 @@ fn patch_from(
         max_request_timeout_ms: config_call_limit(cfg)?,
         tool_budgets: config_tool_budgets(cfg)?,
         serial: config_switch(cfg, "serial")?,
+        account: config_account(cfg)?,
     })
+}
+
+/// A `<group>/<name>` string, or null or `none` to remove it.
+fn config_account(cfg: &Map<String, Value>) -> Result<Option<Option<String>>, ToolError> {
+    match cfg.get("account") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(raw)) => account::parse(raw).map(Some).map_err(invalid),
+        Some(_) => Err(invalid("account must be a string or null")),
+    }
 }
 
 pub(super) fn install(host: &dyn Host, args: &Value) -> Outcome {

@@ -629,6 +629,11 @@ impl RegistryTx for MemoryState {
         Ok(())
     }
 
+    fn set_account(&mut self, server_id: &str, account: Option<&str>) -> Result<(), String> {
+        self.server_mut(server_id)?.fork.account = account.map(String::from);
+        Ok(())
+    }
+
     fn set_declare_client_capabilities(
         &mut self,
         server_id: &str,

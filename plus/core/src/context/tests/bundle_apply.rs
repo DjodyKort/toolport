@@ -987,3 +987,31 @@ fn memory_off_must_be_a_boolean() {
         "{unknown:?}"
     );
 }
+
+#[test]
+fn accounts_deny_the_other_direct_account_and_undo_removes_the_deny() {
+    let fx = Fx::new("bundle-apply-accounts");
+    put(
+        &fx.data.join("registry.json"),
+        &json!({
+            "servers": [
+                {"id": "srv-cf", "name": "figma-cf", "enabled": false, "via": "direct", "account": "figma/cf"},
+                {"id": "srv-me", "name": "figma-personal", "enabled": false, "via": "direct", "account": "figma/personal"}
+            ]
+        })
+        .to_string(),
+    );
+    put(
+        &fx.roots.skills_repo_path().join("profiles/work.yaml"),
+        "format: 1\nname: work\naccounts:\n  figma: cf\n",
+    );
+    fx.apply("work");
+    let file: Value =
+        serde_json::from_str(&fx.text(".claude/settings.local.json").unwrap()).unwrap();
+    assert_eq!(
+        file["deniedMcpServers"],
+        json!([{"serverName": "figma-personal"}])
+    );
+    fx.undo();
+    assert_eq!(fx.text(".claude/settings.local.json"), None);
+}

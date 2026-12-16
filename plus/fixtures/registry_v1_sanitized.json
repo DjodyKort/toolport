@@ -38,6 +38,7 @@
       "id": "srv-npx",
       "name": "Synthetic npx",
       "via": "direct",
+      "account": "synthetic/one",
       "transport": "stdio",
       "command": "npx",
       "args": ["-y", "@synthetic/package"],

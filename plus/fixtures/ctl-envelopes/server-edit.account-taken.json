@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "server",
+    "edit",
+    "alpha",
+    "--account",
+    "figma/cf"
+  ],
+  "envelope": {
+    "command": "server edit",
+    "error": {
+      "code": "input",
+      "message": "account figma/cf is already gamma's; give this server another name in the group"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 1
+}

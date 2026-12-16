@@ -586,3 +586,33 @@ fn test20_serial_is_switched_on_and_off_and_shown_in_the_info() {
     update(&host, "srv-a", &serial(false), &[]).unwrap();
     assert_eq!(stored(&host, "srv-a").fork.serial, None);
 }
+
+#[test]
+fn test21_the_account_is_stored_cleared_and_refused_when_another_server_holds_it() {
+    let host = host_with(vec![
+        base("srv-a", "figma-cf", "http"),
+        base("srv-b", "figma-me", "http"),
+    ]);
+    let account = |value: Option<Option<&str>>| Patch {
+        account: value.map(|v| v.map(String::from)),
+        ..Default::default()
+    };
+    update(&host, "srv-a", &account(Some(Some("figma/cf"))), &[]).unwrap();
+    assert_eq!(
+        stored(&host, "srv-a").fork.account.as_deref(),
+        Some("figma/cf")
+    );
+    let error = update(&host, "srv-b", &account(Some(Some("figma/cf"))), &[]).unwrap_err();
+    assert!(
+        matches!(&error, ServerError::Rejected(m) if m.contains("already figma-cf's")),
+        "{error:?}"
+    );
+    assert_eq!(stored(&host, "srv-b").fork.account, None);
+    update(&host, "srv-a", &account(None), &[]).unwrap();
+    assert_eq!(
+        stored(&host, "srv-a").fork.account.as_deref(),
+        Some("figma/cf")
+    );
+    update(&host, "srv-a", &account(Some(None)), &[]).unwrap();
+    assert_eq!(stored(&host, "srv-a").fork.account, None);
+}

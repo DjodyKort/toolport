@@ -10,11 +10,11 @@ use super::output::{CtlError, Output};
 use crate::servers::env::{self, Change};
 use crate::servers::restart::{self, RestartArgs};
 use crate::servers::{self, Patch, ServerError, UninstallArgs};
-use crate::servers::{mode, via};
+use crate::servers::{account, mode, via};
 
 const INSTALL_USAGE: &str = "usage: server install <catalog name> [--offline]";
 const NEW_USAGE: &str = "usage: server new <name> (--command <cmd> [--arg <a>]... [--env <KEY=VALUE>]... | --url <url> [--transport http|sse]) [--cwd <dir>] [--inherit-env on|off]";
-const EDIT_USAGE: &str = "usage: server edit <id|name> [--name <n>] [--command <cmd>] [--arg <a>]... [--env <KEY=VALUE>]... [--unset-env <KEY>]... [--url <url>] [--transport <t>] [--cwd <dir>] [--inherit-env on|off] [--declare-client-capabilities on|off] [--forward-instructions on|off] [--max-request-timeout-ms <ms>|default] [--tool-budget <tool>=<seconds>|<tool>=default]... [--serial|--no-serial]";
+const EDIT_USAGE: &str = "usage: server edit <id|name> [--name <n>] [--command <cmd>] [--arg <a>]... [--env <KEY=VALUE>]... [--unset-env <KEY>]... [--url <url>] [--transport <t>] [--cwd <dir>] [--inherit-env on|off] [--declare-client-capabilities on|off] [--forward-instructions on|off] [--max-request-timeout-ms <ms>|default] [--tool-budget <tool>=<seconds>|<tool>=default]... [--serial|--no-serial] [--account <group>/<name>|none]";
 const INFO_USAGE: &str = "usage: server info <id|name>";
 const UNINSTALL_USAGE: &str =
     "usage: server uninstall <id|name> [--dry-run] [--keep-clients] [--keep-secrets]";
@@ -56,6 +56,7 @@ pub(super) const EDIT: Spec = Spec {
         value("--tool-budget"),
         switch("--serial"),
         switch("--no-serial"),
+        value("--account"),
     ],
     ..Spec::PLAIN
 };
@@ -198,6 +199,9 @@ pub fn info(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
             .collect();
         human.push_str(&format!("\nTool budgets: {}", listed.join(", ")));
     }
+    if let Some(account) = data["account"].as_str() {
+        human.push_str(&format!("\nAccount:      {account}"));
+    }
     if data["via"] == via::DIRECT {
         human.push_str(if server.enabled {
             "\nVia:          direct, but switched on again: the gateway connects to it (server via <server> direct)"
@@ -279,6 +283,10 @@ fn patch_from(flags: &Flags, name: Option<&str>) -> Result<Patch, CtlError> {
             .transpose()?,
         tool_budgets: tool_budgets(flags)?,
         serial: serial_flag(flags)?,
+        account: flags
+            .one("--account")
+            .map(|raw| account::parse(raw).map_err(|e| CtlError::usage(format!("--account: {e}"))))
+            .transpose()?,
     })
 }
 
@@ -399,6 +407,13 @@ pub fn edit(host: &dyn Host, rest: &[String]) -> Result<Output, CtlError> {
             patch
                 .serial
                 .is_some_and(|on| on != (server.fork.serial == Some(true))),
+        ),
+        (
+            "account",
+            patch
+                .account
+                .as_ref()
+                .is_some_and(|account| account != &server.fork.account),
         ),
         (
             "maxRequestTimeoutMs",

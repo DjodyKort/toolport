@@ -188,6 +188,9 @@ pub trait RegistryTx: RegistryView {
     /// Stores where the server is reached; `None` is through the gateway.
     fn set_via(&mut self, server_id: &str, via: Option<&str>) -> Result<(), String>;
 
+    /// Stores the server's account (`<group>/<name>`); `None` removes it.
+    fn set_account(&mut self, server_id: &str, account: Option<&str>) -> Result<(), String>;
+
     /// Off removes the key.
     fn set_declare_client_capabilities(
         &mut self,

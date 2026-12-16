@@ -36,6 +36,7 @@ export interface WorldServer {
   inheritEnv: boolean;
   mode: "auto" | "search";
   via?: "gateway" | "direct";
+  account?: string | null;
   declareClientCapabilities: boolean;
   forwardInstructions: boolean;
   maxRequestTimeoutMs: number | null;
@@ -315,6 +316,7 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
       inheritEnv: server.inheritEnv,
       mode: server.mode,
       via: server.via ?? "gateway",
+      account: server.account ?? null,
       declareClientCapabilities: server.declareClientCapabilities,
       forwardInstructions: server.forwardInstructions,
       maxRequestTimeoutMs: server.maxRequestTimeoutMs,
@@ -790,12 +792,13 @@ export function createServerWorld(options: ServerWorldOptions = {}) {
       if (verb === "ls") {
         const data: ServerListData = {
           defaultAccess,
-          servers: servers.map(({ id, name, enabled, transport, via }) => ({
+          servers: servers.map(({ id, name, enabled, transport, via, account }) => ({
             id,
             name,
             enabled,
             transport,
             via: via ?? "gateway",
+            account: account ?? null,
           })),
         };
         return { ok: true, data };

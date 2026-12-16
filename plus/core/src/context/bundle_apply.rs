@@ -186,6 +186,13 @@ pub fn desired(w: &World, bundle: &Bundle, cwd: &Path) -> Desired {
     out.env = env;
     out.warnings.append(&mut notes);
     out.deny_servers = bundle.mcp_deny.clone();
+    let (denies, mut notes) = super::bundle_accounts::denies(w.data_dir, &bundle.accounts);
+    for name in denies {
+        if !out.deny_servers.contains(&name) {
+            out.deny_servers.push(name);
+        }
+    }
+    out.warnings.append(&mut notes);
     out
 }
 

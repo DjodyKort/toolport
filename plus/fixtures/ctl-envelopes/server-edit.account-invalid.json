@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "server",
+    "edit",
+    "gamma",
+    "--account",
+    "Figma"
+  ],
+  "envelope": {
+    "command": "server edit",
+    "error": {
+      "code": "usage",
+      "message": "--account: account must be <group>/<name> in lower case letters, digits, - and _, such as figma/cf, or none; got 'Figma'"
+    },
+    "ok": false,
+    "schemaVersion": 1
+  },
+  "exitCode": 2
+}

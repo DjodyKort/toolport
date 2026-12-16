@@ -47,7 +47,14 @@ describe("the server envelope types match the Rust goldens", () => {
     const [golden] = ctl("server-ls");
     const data = golden.envelope.data as ServerListData;
     expect(keys(data)).toEqual(["defaultAccess", "servers"]);
-    expect(keys(data.servers[0])).toEqual(["enabled", "id", "name", "transport", "via"]);
+    expect(keys(data.servers[0])).toEqual([
+      "account",
+      "enabled",
+      "id",
+      "name",
+      "transport",
+      "via",
+    ]);
   });
 
   it("test02_server_info_has_the_fields_the_runtime_row_reads", () => {
@@ -56,6 +63,7 @@ describe("the server envelope types match the Rust goldens", () => {
     expect(keys(data)).toEqual(
       [
         "accessSets",
+        "account",
         "args",
         "command",
         "cwd",

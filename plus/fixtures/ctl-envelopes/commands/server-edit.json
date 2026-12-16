@@ -171,6 +171,17 @@
       "required": false,
       "sensitive": false,
       "valueType": "bool"
+    },
+    {
+      "aliases": [],
+      "effect": "Mark the server as one account of a service with several, as <group>/<name> such as figma/cf; a bundle's accounts picks one per folder. none removes it",
+      "escalates": false,
+      "hidden": false,
+      "name": "--account",
+      "repeatable": false,
+      "required": false,
+      "sensitive": false,
+      "valueType": "string"
     }
   ],
   "group": "server",

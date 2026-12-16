@@ -12,6 +12,8 @@ export interface ServerListRow {
   enabled: boolean;
   transport: ServerTransport;
   via: "gateway" | "direct";
+  /** `<group>/<name>` when the server is one of several accounts of a service. */
+  account: string | null;
 }
 
 export interface ServerListData {
@@ -60,6 +62,8 @@ export interface ServerInfoData {
   /** `direct`: no gateway connects to the server; clients get it as a direct entry. Set with
    * `server via`. */
   via: "gateway" | "direct";
+  /** `<group>/<name>` such as `figma/cf`; set with `server edit --account`. */
+  account: string | null;
   declareClientCapabilities: boolean;
   forwardInstructions: boolean;
   /** Longest a call to a local server may run while it reports progress; `null` means the default. */
